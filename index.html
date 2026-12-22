@@ -22,8 +22,24 @@
       <!-- 挡风玻璃霜雪屏幕空间叠加层（仅车内视角生效） -->
       <canvas id="windshield-overlay" aria-hidden="true"></canvas>
 
+      <!-- 程序化电影世界启动加载屏（实时渲染构建进度提示） -->
+      <div id="loading-overlay" class="overlay-screen loading-screen">
+        <div class="loading-card">
+          <div class="intro-badge">SALTLINE-STYLE PROCEDURAL 3D ENGINE</div>
+          <h1 class="loading-title">雪夜驰行</h1>
+          <p class="loading-notice">请耐心等待，正在为你的设备实时构建高清 PBR 雪谷与电影光影…</p>
+          <div class="loading-bar-track">
+            <div id="loading-bar-fill" class="loading-bar-fill" style="width: 8%"></div>
+          </div>
+          <div class="loading-meta">
+            <span id="loading-stage">准备启动 WebGL 渲染管线…</span>
+            <span id="loading-percent">8%</span>
+          </div>
+        </div>
+      </div>
+
       <!-- 开屏电影感引导层 -->
-      <div id="intro-overlay" class="overlay-screen">
+      <div id="intro-overlay" class="overlay-screen hidden">
         <div class="intro-card">
           <div class="intro-badge">CHRISTMAS EVE · MIDNIGHT DRIVE</div>
           <h1 class="intro-title">雪夜驰行</h1>
@@ -55,7 +71,7 @@
             <span>🚗 点亮车灯 · 进入圣诞夜</span>
           </button>
 
-          <p class="intro-tip">
+          <p id="intro-tip" class="intro-tip">
             手机横屏视野更宽阔 · 竖屏同样流畅可玩 · 电脑支持 WASD + 鼠标环顾
           </p>
         </div>
@@ -219,7 +235,7 @@
             </div>
             <div class="segmented" id="quality-segmented">
               <button data-quality="smooth" type="button">流畅</button>
-              <button data-quality="cinematic" class="active" type="button">精致</button>
+              <button data-quality="cinematic" class="active" type="button">电影</button>
             </div>
           </div>
           <div class="setting-row">

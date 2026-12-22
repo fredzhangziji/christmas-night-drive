@@ -6,15 +6,21 @@ import {
   getSurfaceType,
   getTerrainHeight,
 } from '../world/terrain';
-import { createGlowTexture, DashboardTexture } from '../world/textures';
+import {
+  createContactShadowTexture,
+  createGlowTexture,
+  createLeatherPBR,
+  createWoodPBR,
+  DashboardTexture,
+} from '../world/textures';
 
-const TRACK_MAX = 140;
+const TRACK_MAX = 150;
 
 /**
- * 第一视角雪夜复古旅行越野车：
- * - 外部完整 3D 车身（下车回头能看到停在雪地里亮着双大灯、车顶绑着迷你圣诞树的实车！）
- * - 车内精细第一视角驾驶舱（真会转的方向盘、动态发光琥珀仪表盘、3D 雨刮臂、副驾迷你发光圣诞树）
- * - 冰湖漂移 / 雪路 / 深雪差异化物理手感 + 持久雪地双车辙印迹
+ * V3 精工版第一视角雪夜复古旅行越野车：
+ * - 真皮荔枝纹 PBR + 深胡桃木饰条 + 金属镀铬细边 + 暖光物理拨杆 + 1024×320 复古指针仪表盘
+ * - 车头大灯 SpotLight 支持实时柔和阴影投射（穿过森林/木屋时树影随车头扫动！）
+ * - 车漆吃进 PMREM 极光夜空反射 + 车底 Contact AO 接触阴影
  */
 export class SnowCar {
   root = new THREE.Group();
@@ -23,32 +29,29 @@ export class SnowCar {
   driverEyeAnchor = new THREE.Object3D();
   hoodEyeAnchor = new THREE.Object3D();
 
-  // 状态
   position = new THREE.Vector3(CAR_SPAWN.x, getTerrainHeight(CAR_SPAWN.x, CAR_SPAWN.z), CAR_SPAWN.z);
-  heading = CAR_SPAWN.heading; // 0 => 朝 -Z(北), +PI/2 => 朝 +X(东)
+  heading = CAR_SPAWN.heading;
   vx = 0;
   vz = 0;
-  forwardSpeed = 0; // m/s
-  lateralSpeed = 0; // m/s (冰湖漂移核心量)
+  forwardSpeed = 0;
+  lateralSpeed = 0;
   steerAngle = 0;
   surface: SurfaceType = 'road';
   driftingOnIce = false;
 
   headlightMode: HeadlightMode = 'high';
   wiperOn = true;
-  private wiperPhase = 0;
+  private wiperPhase = 2.0; // 开局让雨刮安静停靠在底边，第一眼视野完全通透！
   private pitchVisual = 0;
   private rollVisual = 0;
   private suspensionBob = 0;
 
-  // 车内部件引用
   private steeringWheelPivot!: THREE.Group;
   private wiperBladeL!: THREE.Group;
   private wiperBladeR!: THREE.Group;
   private miniTreeOrnament!: THREE.Group;
   private dashboard = new DashboardTexture();
 
-  // 车灯与体积光锥
   private mainSpotLight!: THREE.SpotLight;
   private spotTarget = new THREE.Object3D();
   private lightCones: THREE.Mesh[] = [];
@@ -56,14 +59,13 @@ export class SnowCar {
   private tailLightMeshes: THREE.Mesh[] = [];
   private tailLightGlows: THREE.Sprite[] = [];
 
-  // 雪地双车辙痕迹（高性能 InstancedMesh 环形缓冲）
   private trackMesh!: THREE.InstancedMesh;
   private trackCursor = 0;
   private lastTrackPos = new THREE.Vector3();
   private trackDummy = new THREE.Object3D();
 
   private onWiperSweep?: () => void;
-  private lastWiperSide = 1;
+  private lastWiperSide = -1;
 
   constructor(scene: THREE.Scene, callbacks?: { onWiperSweep?: () => void }) {
     this.onWiperSweep = callbacks?.onWiperSweep;
@@ -73,7 +75,6 @@ export class SnowCar {
     this.buildHeadlights();
     this.buildTireTracks(scene);
 
-    // 驾驶员眼睛基准点（坐在驾驶舱左前座，开阔视野看前挡风玻璃）
     this.driverEyeAnchor.position.set(-0.34, 1.38, 0.08);
     this.hoodEyeAnchor.position.set(0, 1.56, -1.05);
 
@@ -86,48 +87,78 @@ export class SnowCar {
     this.applyHeadlightState();
   }
 
-  private buildExterior(): void {
-    const paintMat = new THREE.MeshStandardMaterial({
-      color: 0x1a303f, // 深夜北欧墨青蓝车漆
-      roughness: 0.36,
-      metalness: 0.48,
-    });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0x181c22, roughness: 0.8 });
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: 0x263b52,
-      roughness: 0.15,
-      metalness: 0.2,
-      transparent: true,
-      opacity: 0.55,
-    });
-    const chromeMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e0, metalness: 0.7, roughness: 0.25 });
+  setShadowsEnabled(enabled: boolean): void {
+    this.mainSpotLight.castShadow = enabled;
+  }
 
-    // 下车身与机盖（朝向 -Z）
-    const lowerBody = new THREE.Mesh(new THREE.BoxGeometry(2.04, 0.72, 4.45), paintMat);
+  private buildExterior(): void {
+    const paintMat = new THREE.MeshPhysicalMaterial({
+      color: 0x162b3a,
+      roughness: 0.24,
+      metalness: 0.62,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.14,
+      envMapIntensity: 1.75,
+    });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0x151920, roughness: 0.82 });
+    const glassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x1e354c,
+      roughness: 0.08,
+      metalness: 0.22,
+      clearcoat: 1.0,
+      transparent: true,
+      opacity: 0.62,
+      envMapIntensity: 1.9,
+    });
+    const chromeMat = new THREE.MeshStandardMaterial({
+      color: 0xdce4ee,
+      metalness: 0.9,
+      roughness: 0.16,
+      envMapIntensity: 1.8,
+    });
+
+    // 车底柔和接触阴影贴花（下车回头看实车稳稳扎根雪地！）
+    const contactPlane = new THREE.Mesh(
+      new THREE.PlaneGeometry(3.4, 5.8),
+      new THREE.MeshBasicMaterial({
+        map: createContactShadowTexture(),
+        transparent: true,
+        opacity: 0.82,
+        depthWrite: false,
+      }),
+    );
+    contactPlane.rotation.x = -Math.PI / 2;
+    contactPlane.position.y = 0.08;
+    this.exteriorGroup.add(contactPlane);
+
+    const lowerBody = new THREE.Mesh(new THREE.BoxGeometry(2.04, 0.72, 4.48), paintMat);
     lowerBody.position.set(0, 0.76, 0);
+    lowerBody.castShadow = true;
+    lowerBody.receiveShadow = true;
     this.exteriorGroup.add(lowerBody);
 
-    // 乘员舱顶棚（保留通透感，外部看是一台复古北欧旅行越野车）
-    const cabinUpper = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.68, 2.3), paintMat);
+    const cabinUpper = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.68, 2.34), paintMat);
     cabinUpper.position.set(0, 1.44, 0.35);
+    cabinUpper.castShadow = true;
     this.exteriorGroup.add(cabinUpper);
 
-    const glassBand = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.5, 2.1), glassMat);
+    const glassBand = new THREE.Mesh(new THREE.BoxGeometry(1.92, 0.5, 2.12), glassMat);
     glassBand.position.set(0, 1.42, 0.35);
     this.exteriorGroup.add(glassBand);
 
-    // 前后保险杠与格栅
-    const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(2.12, 0.24, 0.34), trimMat);
+    const frontBumper = new THREE.Mesh(new THREE.BoxGeometry(2.14, 0.24, 0.34), trimMat);
     frontBumper.position.set(0, 0.48, -2.26);
     const rearBumper = frontBumper.clone();
     rearBumper.position.z = 2.26;
-    const grille = new THREE.Mesh(new THREE.BoxGeometry(1.18, 0.34, 0.08), chromeMat);
-    grille.position.set(0, 0.78, -2.23);
+    const grille = new THREE.Mesh(new THREE.BoxGeometry(1.22, 0.34, 0.08), chromeMat);
+    grille.position.set(0, 0.78, -2.24);
     this.exteriorGroup.add(frontBumper, rearBumper, grille);
 
-    // 四个宽胎雪地轮
-    const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.32, 14);
+    // 雪地宽胎 + 金属轮毂
+    const wheelGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.32, 18);
     wheelGeo.rotateZ(Math.PI / 2);
+    const rimGeo = new THREE.CylinderGeometry(0.24, 0.24, 0.34, 14);
+    rimGeo.rotateZ(Math.PI / 2);
     const wheelPositions: [number, number, number][] = [
       [-1.02, 0.42, -1.36],
       [1.02, 0.42, -1.36],
@@ -137,28 +168,35 @@ export class SnowCar {
     for (const [wx, wy, wz] of wheelPositions) {
       const tire = new THREE.Mesh(wheelGeo, trimMat);
       tire.position.set(wx, wy, wz);
-      this.exteriorGroup.add(tire);
+      const hub = new THREE.Mesh(rimGeo, chromeMat);
+      hub.position.set(wx, wy, wz);
+      this.exteriorGroup.add(tire, hub);
     }
 
-    // 车顶行李架 + 绑在车顶的一棵迷你积雪圣诞树（下车回头看超有圣诞电影味！）
-    const rack = new THREE.Mesh(new THREE.BoxGeometry(1.45, 0.08, 1.65), trimMat);
+    // 车顶行李架 + 绑在车顶的迷你积雪圣诞树
+    const rack = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.08, 1.68), trimMat);
     rack.position.set(0, 1.84, 0.35);
     this.exteriorGroup.add(rack);
 
     const roofTree = new THREE.Mesh(
-      new THREE.ConeGeometry(0.46, 1.75, 8),
-      new THREE.MeshStandardMaterial({ color: 0x164a34, roughness: 0.85 }),
+      new THREE.ConeGeometry(0.46, 1.78, 10),
+      new THREE.MeshStandardMaterial({ color: 0x144530, roughness: 0.85 }),
     );
     roofTree.rotation.x = Math.PI / 2;
     roofTree.position.set(0, 2.15, 0.35);
     this.exteriorGroup.add(roofTree);
 
-    // 车尾红色尾灯与暖红光晕
+    // HDR 暖红尾灯
     const redGlowTex = createGlowTexture('#ff9c94', '#ff2d20');
     for (const side of [-0.74, 0.74]) {
-      const tailMat = new THREE.MeshBasicMaterial({ color: 0xc92a2a });
-      const tail = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.18, 0.08), tailMat);
-      tail.position.set(side, 0.86, 2.24);
+      const tailMat = new THREE.MeshStandardMaterial({
+        color: 0xff3b3b,
+        emissive: new THREE.Color('#ff2222'),
+        emissiveIntensity: 1.6,
+        roughness: 0.2,
+      });
+      const tail = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.18, 0.08), tailMat);
+      tail.position.set(side, 0.86, 2.25);
       this.exteriorGroup.add(tail);
       this.tailLightMeshes.push(tail);
 
@@ -166,12 +204,12 @@ export class SnowCar {
         new THREE.SpriteMaterial({
           map: redGlowTex,
           transparent: true,
-          opacity: 0.55,
+          opacity: 0.48,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         }),
       );
-      glow.position.set(side, 0.86, 2.38);
+      glow.position.set(side, 0.86, 2.4);
       glow.scale.set(1.6, 1.2, 1);
       this.exteriorGroup.add(glow);
       this.tailLightGlows.push(glow);
@@ -179,75 +217,166 @@ export class SnowCar {
   }
 
   private buildCockpit(): void {
-    const dashMat = new THREE.MeshStandardMaterial({ color: 0x141820, roughness: 0.85, metalness: 0.15 });
-    const leatherMat = new THREE.MeshStandardMaterial({ color: 0x26201c, roughness: 0.75 });
-    const trimAccentMat = new THREE.MeshStandardMaterial({ color: 0x4b3322, roughness: 0.65 });
-    const pillarMat = new THREE.MeshStandardMaterial({ color: 0x11151d, roughness: 0.9 });
+    const leatherPbr = createLeatherPBR();
+    const walnutPbr = createWoodPBR(0.76, 2, 1);
 
-    // 车头引擎盖轮廓（从驾驶舱望出去可见前方微反光雪夜引擎盖，极大增强第一视角车感！）
-    const hoodVisible = new THREE.Mesh(
-      new THREE.BoxGeometry(1.78, 0.12, 1.38),
-      new THREE.MeshStandardMaterial({ color: 0x1d3444, roughness: 0.38, metalness: 0.45 }),
-    );
-    hoodVisible.position.set(0, 1.03, -1.52);
-    hoodVisible.rotation.x = 0.04;
-    this.cockpitGroup.add(hoodVisible);
+    // 真皮荔枝纹材质（中控台主面与方向盘包裹）
+    const dashLeatherMat = new THREE.MeshStandardMaterial({
+      map: leatherPbr.map,
+      normalMap: leatherPbr.normalMap,
+      normalScale: new THREE.Vector2(1.1, 1.1),
+      roughnessMap: leatherPbr.roughnessMap,
+      roughness: 0.75,
+      metalness: 0.08,
+    });
+    const steeringLeatherMat = new THREE.MeshStandardMaterial({
+      map: leatherPbr.map,
+      normalMap: leatherPbr.normalMap,
+      normalScale: new THREE.Vector2(1.2, 1.2),
+      color: 0x3b2a20, // 复古干邑深棕真皮
+      roughness: 0.56,
+      metalness: 0.08,
+    });
+    const walnutMat = new THREE.MeshStandardMaterial({
+      map: walnutPbr.map,
+      normalMap: walnutPbr.normalMap,
+      roughness: 0.34,
+      metalness: 0.12,
+      envMapIntensity: 1.2,
+    });
+    const brushedMetalMat = new THREE.MeshStandardMaterial({
+      color: 0x768290,
+      metalness: 0.72,
+      roughness: 0.44,
+      envMapIntensity: 0.95,
+    });
+    const pillarMat = new THREE.MeshStandardMaterial({ color: 0x10141c, roughness: 0.88 });
 
-    // 引擎盖边缘微积雪装饰条
+    // 1) 车头金属漆引擎盖（带中央肌肉隆起线 + 清漆反光吃进极光与车灯光影！）
+    const hoodPaintMat = new THREE.MeshPhysicalMaterial({
+      color: 0x162e40,
+      roughness: 0.2,
+      metalness: 0.65,
+      clearcoat: 0.95,
+      clearcoatRoughness: 0.12,
+      envMapIntensity: 1.9,
+    });
+    const hoodBase = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.1, 1.42), hoodPaintMat);
+    hoodBase.position.set(0, 1.02, -1.56);
+    hoodBase.rotation.x = 0.045;
+    const hoodBulge = new THREE.Mesh(new THREE.BoxGeometry(0.92, 0.05, 1.28), hoodPaintMat);
+    hoodBulge.position.set(0, 1.07, -1.52);
+    hoodBulge.rotation.x = 0.045;
+    // 两侧前翼子板轮廓线
+    const fenderL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.06, 1.32), hoodPaintMat);
+    fenderL.position.set(-0.82, 1.06, -1.56);
+    fenderL.rotation.x = 0.04;
+    const fenderR = fenderL.clone();
+    fenderR.position.x = 0.82;
+    this.cockpitGroup.add(hoodBase, hoodBulge, fenderL, fenderR);
+
+    // 引擎盖前缘微积雪
     const hoodSnow = new THREE.Mesh(
-      new THREE.BoxGeometry(1.66, 0.02, 0.22),
-      new THREE.MeshStandardMaterial({ color: 0xd0e4f7, roughness: 0.9 }),
+      new THREE.BoxGeometry(1.56, 0.018, 0.16),
+      new THREE.MeshStandardMaterial({ color: 0xd0e4f7, roughness: 0.88 }),
     );
-    hoodSnow.position.set(0, 1.1, -2.02);
+    hoodSnow.position.set(0, 1.09, -2.06);
     this.cockpitGroup.add(hoodSnow);
 
-    // 宽敞低矮的中控台（不遮挡前方雪路风景）
-    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(1.82, 0.28, 0.54), dashMat);
-    dashBase.position.set(0, 0.9, -0.78);
+    // 2) 分层流线真皮中控台 + 深胡桃木饰条 + 镀铬金属边 + 暖光物理按键
+    const dashBase = new THREE.Mesh(new THREE.BoxGeometry(1.86, 0.28, 0.56), dashLeatherMat);
+    dashBase.position.set(0, 0.89, -0.78);
     this.cockpitGroup.add(dashBase);
 
-    const woodTrim = new THREE.Mesh(new THREE.BoxGeometry(1.76, 0.04, 0.06), trimAccentMat);
-    woodTrim.position.set(0, 1.03, -0.52);
-    this.cockpitGroup.add(woodTrim);
+    const dashTopLip = new THREE.Mesh(new THREE.CylinderGeometry(0.055, 0.055, 1.84, 12), dashLeatherMat);
+    dashTopLip.rotation.z = Math.PI / 2;
+    dashTopLip.position.set(0, 1.01, -0.52);
+    this.cockpitGroup.add(dashTopLip);
 
-    // 发光动态琥珀仪表盘屏幕（稳坐中控台上方，从方向盘上沿清晰可见）
-    const dashPod = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.21, 0.14), dashMat);
+    const woodTrim = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.055, 0.045), walnutMat);
+    woodTrim.position.set(0, 0.96, -0.49);
+    const chromeTrim = new THREE.Mesh(new THREE.BoxGeometry(1.78, 0.012, 0.052), brushedMetalMat);
+    chromeTrim.position.set(0, 0.992, -0.49);
+    this.cockpitGroup.add(woodTrim, chromeTrim);
+
+    // 两侧空调出风口格栅 + 副驾暖琥珀中控旋钮群
+    const ventMat = new THREE.MeshStandardMaterial({ color: 0x0b0e14, roughness: 0.7 });
+    for (const vx of [-0.72, 0.1, 0.24, 0.68]) {
+      const vent = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.065, 0.03), ventMat);
+      vent.position.set(vx, 0.955, -0.468);
+      const ventRim = new THREE.Mesh(new THREE.BoxGeometry(0.124, 0.078, 0.022), brushedMetalMat);
+      ventRim.position.set(vx, 0.955, -0.474);
+      this.cockpitGroup.add(ventRim, vent);
+    }
+
+    const knobGlowMat = new THREE.MeshStandardMaterial({
+      color: 0xffcf82,
+      emissive: new THREE.Color('#ffaa44'),
+      emissiveIntensity: 1.8,
+    });
+    for (let i = 0; i < 3; i++) {
+      const kx = 0.06 + i * 0.075;
+      const knob = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.018, 0.022, 12), brushedMetalMat);
+      knob.rotation.x = Math.PI / 2;
+      knob.position.set(kx, 0.895, -0.465);
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.018, 0.003, 6, 16), knobGlowMat);
+      ring.position.set(kx, 0.895, -0.474);
+      this.cockpitGroup.add(knob, ring);
+    }
+
+    // 3) 立体金属包边 + 1024×320 高清复古发光仪表盘
+    const dashPod = new THREE.Mesh(new THREE.BoxGeometry(0.61, 0.215, 0.14), dashLeatherMat);
     dashPod.position.set(-0.34, 1.12, -0.68);
     dashPod.rotation.x = -0.18;
-    this.cockpitGroup.add(dashPod);
+    const dashBezel = new THREE.Mesh(new THREE.BoxGeometry(0.585, 0.194, 0.02), brushedMetalMat);
+    dashBezel.position.set(-0.34, 1.123, -0.612);
+    dashBezel.rotation.x = -0.18;
 
     const screenMat = new THREE.MeshBasicMaterial({ map: this.dashboard.texture });
-    const dashScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.56, 0.175), screenMat);
-    dashScreen.position.set(-0.34, 1.125, -0.605);
+    const dashScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.562, 0.176), screenMat);
+    dashScreen.position.set(-0.34, 1.125, -0.601);
     dashScreen.rotation.x = -0.18;
-    this.cockpitGroup.add(dashScreen);
+    this.cockpitGroup.add(dashPod, dashBezel, dashScreen);
 
-    // 真实转动的复古三辐方向盘（位置略低，绝不挡住发光仪表盘）
+    // 4) 精工真皮三辐复古方向盘（带顶中心金色回正环 + 金属辐条）
     this.steeringWheelPivot = new THREE.Group();
     this.steeringWheelPivot.position.set(-0.34, 0.96, -0.35);
     this.steeringWheelPivot.rotation.x = -0.32;
 
-    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.168, 0.018, 10, 28), leatherMat);
-    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.046, 0.046, 0.03, 14), dashMat);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(0.168, 0.0185, 14, 36), steeringLeatherMat);
+    const topMarker = new THREE.Mesh(
+      new THREE.TorusGeometry(0.0195, 0.004, 8, 12),
+      new THREE.MeshStandardMaterial({ color: 0xf4c370, metalness: 0.6, roughness: 0.3 }),
+    );
+    topMarker.rotation.y = Math.PI / 2;
+    topMarker.position.set(0, 0.168, 0);
+
+    const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.032, 18), dashLeatherMat);
     hub.rotation.x = Math.PI / 2;
+    const hubRing = new THREE.Mesh(new THREE.TorusGeometry(0.044, 0.004, 8, 22), brushedMetalMat);
+    hubRing.position.z = 0.016;
     const emblem = new THREE.Mesh(
-      new THREE.CircleGeometry(0.02, 12),
-      new THREE.MeshBasicMaterial({ color: 0xffc873 }),
+      new THREE.CircleGeometry(0.018, 16),
+      new THREE.MeshStandardMaterial({
+        color: 0xffd280,
+        emissive: new THREE.Color('#ffaa42'),
+        emissiveIntensity: 0.9,
+      }),
     );
     emblem.position.z = 0.018;
 
-    const spokeL = new THREE.Mesh(new THREE.BoxGeometry(0.15, 0.022, 0.018), trimAccentMat);
+    const spokeL = new THREE.Mesh(new THREE.BoxGeometry(0.148, 0.024, 0.014), brushedMetalMat);
     spokeL.position.x = -0.084;
     const spokeR = spokeL.clone();
     spokeR.position.x = 0.084;
-    const spokeB = new THREE.Mesh(new THREE.BoxGeometry(0.024, 0.14, 0.018), trimAccentMat);
+    const spokeB = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.14, 0.014), brushedMetalMat);
     spokeB.position.y = -0.08;
 
-    this.steeringWheelPivot.add(rim, hub, emblem, spokeL, spokeR, spokeB);
+    this.steeringWheelPivot.add(rim, topMarker, hub, hubRing, emblem, spokeL, spokeR, spokeB);
     this.cockpitGroup.add(this.steeringWheelPivot);
 
-    // 纤细 A 柱 + 车顶前沿 + 后视镜（构图边框感极强，不挡视野）
-    const pillarGeo = new THREE.BoxGeometry(0.055, 0.92, 0.065);
+    // 5) 纤细 A 柱 + 车顶前沿 + 金属反光后视镜 + 精致小金星挂饰
+    const pillarGeo = new THREE.BoxGeometry(0.052, 0.92, 0.065);
     const pillarL = new THREE.Mesh(pillarGeo, pillarMat);
     pillarL.position.set(-0.92, 1.44, -0.68);
     pillarL.rotation.x = 0.44;
@@ -259,42 +388,79 @@ export class SnowCar {
     const roofHeader = new THREE.Mesh(new THREE.BoxGeometry(1.84, 0.08, 0.25), pillarMat);
     roofHeader.position.set(0, 1.84, -0.38);
 
-    // 精巧后视镜 + 迷你圣诞金星小挂件
-    const mirror = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.062, 0.026), dashMat);
-    mirror.position.set(0.04, 1.74, -0.48);
+    const mirrorHousing = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.062, 0.026), pillarMat);
+    mirrorHousing.position.set(0.04, 1.74, -0.48);
+    const mirrorGlass = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.22, 0.048),
+      new THREE.MeshStandardMaterial({ color: 0x3b4d63, metalness: 0.95, roughness: 0.05, envMapIntensity: 1.8 }),
+    );
+    mirrorGlass.position.set(0.04, 1.74, -0.465);
+
     const charmCord = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.0025, 0.0025, 0.08, 5),
+      new THREE.CylinderGeometry(0.0022, 0.0022, 0.08, 5),
       new THREE.MeshBasicMaterial({ color: 0xdab46c }),
     );
     charmCord.position.set(0.04, 1.67, -0.48);
     const charmStar = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.015),
-      new THREE.MeshBasicMaterial({ color: 0xffd778 }),
+      new THREE.OctahedronGeometry(0.014),
+      new THREE.MeshStandardMaterial({
+        color: 0xffe49c,
+        emissive: new THREE.Color('#ffbe55'),
+        emissiveIntensity: 1.8,
+        metalness: 0.6,
+      }),
     );
     charmStar.position.set(0.04, 1.62, -0.48);
-    this.cockpitGroup.add(pillarL, pillarR, roofHeader, mirror, charmCord, charmStar);
+    this.cockpitGroup.add(pillarL, pillarR, roofHeader, mirrorHousing, mirrorGlass, charmCord, charmStar);
 
-    // 副驾中控台上的迷你发光圣诞树摆件（随转向与路面微微晃动！）
+    // 6) 副驾台带小彩灯珠的迷你分层圣诞树摆件
     this.miniTreeOrnament = new THREE.Group();
-    this.miniTreeOrnament.position.set(0.32, 1.05, -0.66);
-    const mtCone = new THREE.Mesh(
-      new THREE.ConeGeometry(0.055, 0.14, 8),
-      new THREE.MeshStandardMaterial({ color: 0x1c6646, emissive: 0x0b2e1e, roughness: 0.7 }),
+    this.miniTreeOrnament.position.set(0.35, 1.04, -0.66);
+    const mtBase = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.038, 0.025, 10), walnutMat);
+    mtBase.position.y = 0.012;
+    const mtCone1 = new THREE.Mesh(
+      new THREE.ConeGeometry(0.058, 0.1, 10),
+      new THREE.MeshStandardMaterial({ color: 0x144f35, roughness: 0.78 }),
     );
-    mtCone.position.y = 0.07;
+    mtCone1.position.y = 0.068;
+    const mtCone2 = new THREE.Mesh(
+      new THREE.ConeGeometry(0.042, 0.085, 10),
+      new THREE.MeshStandardMaterial({ color: 0x1b6344, roughness: 0.75 }),
+    );
+    mtCone2.position.y = 0.125;
     const mtStar = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.017),
-      new THREE.MeshBasicMaterial({ color: 0xffe48c }),
+      new THREE.OctahedronGeometry(0.015),
+      new THREE.MeshStandardMaterial({
+        color: 0xfff0a6,
+        emissive: new THREE.Color('#ffcb5c'),
+        emissiveIntensity: 2.6,
+      }),
     );
-    mtStar.position.y = 0.155;
-    this.miniTreeOrnament.add(mtCone, mtStar);
+    mtStar.position.y = 0.175;
+    this.miniTreeOrnament.add(mtBase, mtCone1, mtCone2, mtStar);
+
+    // 迷你树上的 5 颗微发光彩灯珠
+    const miniCols = [0xff6b6b, 0xffdf7a, 0x7ce8ff, 0xffaa44, 0x7ff5b8];
+    for (let i = 0; i < 5; i++) {
+      const a = i * 1.3;
+      const b = new THREE.Mesh(
+        new THREE.SphereGeometry(0.006, 6, 6),
+        new THREE.MeshStandardMaterial({
+          color: miniCols[i],
+          emissive: new THREE.Color(miniCols[i]),
+          emissiveIntensity: 2.2,
+        }),
+      );
+      b.position.set(Math.cos(a) * 0.034, 0.065 + i * 0.018, Math.sin(a) * 0.034);
+      this.miniTreeOrnament.add(b);
+    }
     this.cockpitGroup.add(this.miniTreeOrnament);
 
-    // 纤细 3D 挡风玻璃双雨刮臂（贴合挡风玻璃底缘，间歇扫雪，绝不挡视野）
-    const wiperMat = new THREE.MeshStandardMaterial({ color: 0x101319, roughness: 0.65 });
+    // 7) 纤细双段 3D 雨刮臂（静息水平贴合风挡底缘）
+    const wiperMat = new THREE.MeshStandardMaterial({ color: 0x101319, roughness: 0.55, metalness: 0.4 });
     this.wiperBladeL = new THREE.Group();
     this.wiperBladeL.position.set(-0.56, 1.05, -1.02);
-    const bladeGeo = new THREE.BoxGeometry(0.009, 0.36, 0.01);
+    const bladeGeo = new THREE.BoxGeometry(0.0085, 0.36, 0.009);
     const bL = new THREE.Mesh(bladeGeo, wiperMat);
     bL.position.y = 0.18;
     this.wiperBladeL.add(bL);
@@ -307,60 +473,70 @@ export class SnowCar {
 
     this.cockpitGroup.add(this.wiperBladeL, this.wiperBladeR);
 
-    // 温暖微弱车内仪表氛围灯（让方向盘与中控台在深夜中有柔和反光）
-    const cabinGlow = new THREE.PointLight(0xffb463, 1.8, 3.2, 1.6);
-    cabinGlow.position.set(-0.1, 1.32, -0.2);
+    // 柔和暖琥珀车内漫反射氛围灯（照出真皮纹路与胡桃木光泽）
+    const cabinGlow = new THREE.PointLight(0xffb463, 2.4, 3.4, 1.5);
+    cabinGlow.position.set(-0.1, 1.34, -0.2);
     this.cockpitGroup.add(cabinGlow);
   }
 
   private buildHeadlights(): void {
-    // 1) 主真实聚光灯（真实照亮前方雪地、路边雪桩和森林树干）
-    this.mainSpotLight = new THREE.SpotLight(0xffe4b3, 145, 92, Math.PI / 4.2, 0.58, 1.25);
-    this.mainSpotLight.position.set(0, 1.05, -2.1);
-    this.spotTarget.position.set(0, -1.6, -24);
+    // 1) 主真实聚光灯 + 实时柔和阴影（PCFSoftShadowMap）：车头扫过松林/雪人/木屋实时拉出动感树影！
+    this.mainSpotLight = new THREE.SpotLight(0xffe5b8, 220, 108, Math.PI / 3.9, 0.62, 1.25);
+    this.mainSpotLight.position.set(0, 1.08, -2.05);
+    this.mainSpotLight.castShadow = true;
+    this.mainSpotLight.shadow.mapSize.set(1024, 1024);
+    this.mainSpotLight.shadow.camera.near = 1.2;
+    this.mainSpotLight.shadow.camera.far = 90;
+    this.mainSpotLight.shadow.bias = -0.0005;
+    this.mainSpotLight.shadow.normalBias = 0.04;
+
+    this.spotTarget.position.set(0, -1.7, -25);
     this.root.add(this.mainSpotLight, this.spotTarget);
     this.mainSpotLight.target = this.spotTarget;
 
-    // 2) 左右两道半透明暖光体积光锥（深夜雪雾中极其惊艳的电影感！）
-    const coneGeo = new THREE.ConeGeometry(3.2, 24, 18, 1, true);
-    coneGeo.translate(0, -12, 0);
+    // 2) 左右两道半透明体积光锥（深夜雾气散射层次）
+    const coneGeo = new THREE.ConeGeometry(3.3, 25, 20, 1, true);
+    coneGeo.translate(0, -12.5, 0);
     coneGeo.rotateX(Math.PI / 2);
 
     const coneMat = new THREE.MeshBasicMaterial({
       color: 0xffdf9e,
       transparent: true,
-      opacity: 0.055,
+      opacity: 0.044,
       side: THREE.DoubleSide,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
 
-    const glowTex = createGlowTexture('#fff0cc', '#ffbd59');
+    const glowTex = createGlowTexture('#fff2d2', '#ffbd59');
     for (const side of [-0.74, 0.74]) {
       const cone = new THREE.Mesh(coneGeo, coneMat.clone());
-      cone.position.set(side, 0.8, -2.25);
+      cone.position.set(side, 0.82, -2.25);
       cone.rotation.x = -0.05;
       this.root.add(cone);
       this.lightCones.push(cone);
 
-      // 车头灯具亮片 + 外部看时刺眼柔和的车灯光晕
       const lamp = new THREE.Mesh(
-        new THREE.BoxGeometry(0.36, 0.2, 0.08),
-        new THREE.MeshBasicMaterial({ color: 0xfff3d4 }),
+        new THREE.BoxGeometry(0.38, 0.2, 0.08),
+        new THREE.MeshStandardMaterial({
+          color: 0xfff5d8,
+          emissive: new THREE.Color('#ffe0a2'),
+          emissiveIntensity: 3.5,
+        }),
       );
-      lamp.position.set(side, 0.82, -2.24);
+      lamp.position.set(side, 0.82, -2.25);
       this.exteriorGroup.add(lamp);
 
       const halo = new THREE.Sprite(
         new THREE.SpriteMaterial({
           map: glowTex,
           transparent: true,
-          opacity: 0.88,
+          opacity: 0.72,
           blending: THREE.AdditiveBlending,
           depthWrite: false,
         }),
       );
-      halo.position.set(side, 0.82, -2.42);
+      halo.position.set(side, 0.82, -2.44);
       halo.scale.set(2.8, 2.2, 1);
       this.exteriorGroup.add(halo);
       this.headlightSprites.push(halo);
@@ -368,12 +544,12 @@ export class SnowCar {
   }
 
   private buildTireTracks(scene: THREE.Scene): void {
-    const geo = new THREE.PlaneGeometry(0.34, 1.35);
+    const geo = new THREE.PlaneGeometry(0.36, 1.35);
     geo.rotateX(-Math.PI / 2);
     const mat = new THREE.MeshBasicMaterial({
-      color: 0x162436,
+      color: 0x101c2c,
       transparent: true,
-      opacity: 0.36,
+      opacity: 0.42,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -399,7 +575,7 @@ export class SnowCar {
     for (const side of [-0.88, 0.88]) {
       const tx = this.position.x - fwdX * 1.35 + rightX * side;
       const tz = this.position.z - fwdZ * 1.35 + rightZ * side;
-      const ty = getTerrainHeight(tx, tz) + 0.13;
+      const ty = getTerrainHeight(tx, tz) + 0.12;
 
       this.trackDummy.position.set(tx, ty, tz);
       this.trackDummy.rotation.set(0, -this.heading, 0);
@@ -421,23 +597,23 @@ export class SnowCar {
 
   private applyHeadlightState(): void {
     if (this.headlightMode === 'high') {
-      this.mainSpotLight.intensity = 155;
-      this.mainSpotLight.distance = 96;
-      this.mainSpotLight.angle = Math.PI / 4.0;
+      this.mainSpotLight.intensity = 225;
+      this.mainSpotLight.distance = 108;
+      this.mainSpotLight.angle = Math.PI / 3.9;
       for (const c of this.lightCones) {
         c.visible = true;
         c.scale.set(1.05, 1.05, 1.15);
-        (c.material as THREE.MeshBasicMaterial).opacity = 0.052;
+        (c.material as THREE.MeshBasicMaterial).opacity = 0.044;
       }
       for (const s of this.headlightSprites) s.visible = true;
     } else if (this.headlightMode === 'low') {
-      this.mainSpotLight.intensity = 78;
-      this.mainSpotLight.distance = 58;
+      this.mainSpotLight.intensity = 105;
+      this.mainSpotLight.distance = 62;
       this.mainSpotLight.angle = Math.PI / 4.8;
       for (const c of this.lightCones) {
         c.visible = true;
         c.scale.set(0.82, 0.82, 0.72);
-        (c.material as THREE.MeshBasicMaterial).opacity = 0.032;
+        (c.material as THREE.MeshBasicMaterial).opacity = 0.026;
       }
       for (const s of this.headlightSprites) s.visible = true;
     } else {
@@ -448,8 +624,6 @@ export class SnowCar {
   }
 
   setCockpitVisible(showCockpit: boolean, isPlayerInside: boolean): void {
-    // 在车内且开启舱内视角：显示精细驾驶舱，隐藏外部铁壳免穿帮
-    // 下车散步时：显示完整外部实车，隐藏驾驶舱内部
     this.cockpitGroup.visible = isPlayerInside && showCockpit;
     this.exteriorGroup.visible = !isPlayerInside;
   }
@@ -467,10 +641,9 @@ export class SnowCar {
   }
 
   getWiperSweepValue(): number {
-    // 周期 4.2 秒：前 1.6 秒完整来回扫一次，后 2.6 秒乖乖横卧底边不挡风景
-    const cycle = this.wiperPhase % 4.2;
-    if (cycle < 1.6) {
-      return -Math.cos((cycle / 1.6) * Math.PI * 2); // -1 -> +1 -> -1
+    const cycle = this.wiperPhase % 4.4;
+    if (cycle < 1.55) {
+      return -Math.cos((cycle / 1.55) * Math.PI * 2);
     }
     return -1;
   }
@@ -485,17 +658,14 @@ export class SnowCar {
   ): void {
     this.surface = getSurfaceType(this.position.x, this.position.z, false);
 
-    // 车辆前向/右向单位向量（heading=0 时前向为 (0, -1)）
     const fwdX = Math.sin(this.heading);
     const fwdZ = -Math.cos(this.heading);
     const rightX = Math.cos(this.heading);
     const rightZ = Math.sin(this.heading);
 
-    // 当前速度投影到车身坐标系
     let vFwd = this.vx * fwdX + this.vz * fwdZ;
     let vLat = this.vx * rightX + this.vz * rightZ;
 
-    // 路面差异化物理参数：冰湖漂移 / 压实雪路 / 深雪
     const maxForward = this.surface === 'road' ? 19.5 : this.surface === 'ice' ? 21.5 : 13.8;
     const maxReverse = -7.5;
     const accelPower = this.surface === 'ice' ? 9.2 : this.surface === 'road' ? 11.5 : 8.4;
@@ -507,10 +677,8 @@ export class SnowCar {
     const brake = isDriving ? input.brake : 0;
     const targetSteer = isDriving ? input.steer : 0;
 
-    // 平滑转向输入
     this.steerAngle = THREE.MathUtils.lerp(this.steerAngle, targetSteer, Math.min(1, dt * 8.5));
 
-    // 动力与刹车/倒车逻辑
     if (gas > 0.01) {
       vFwd += accelPower * gas * dt;
     }
@@ -522,7 +690,6 @@ export class SnowCar {
       }
     }
 
-    // 未驾驶（下车停泊）自动拉起温和电子手刹
     if (!isDriving) {
       vFwd *= Math.max(0, 1 - dt * 5.2);
       vLat *= Math.max(0, 1 - dt * 6.0);
@@ -530,7 +697,6 @@ export class SnowCar {
       vFwd *= Math.max(0, 1 - rollingDrag * dt);
     }
 
-    // 柔和坡度重力影响（确保上雪山观景台动力充足不溜坡）
     const hAhead = getTerrainHeight(this.position.x + fwdX * 2.2, this.position.z + fwdZ * 2.2);
     const hBehind = getTerrainHeight(this.position.x - fwdX * 2.2, this.position.z - fwdZ * 2.2);
     const slope = (hAhead - hBehind) / 4.4;
@@ -540,17 +706,14 @@ export class SnowCar {
 
     vFwd = THREE.MathUtils.clamp(vFwd, maxReverse, maxForward);
 
-    // 转向角速度（速度越高转向越稳，倒车反打方向）
     const speedFactor = Math.min(1, Math.abs(vFwd) / 3.4);
     const dirSign = vFwd >= -0.05 ? 1 : -1;
     const turnRate = (this.surface === 'ice' ? 1.72 : 1.48) * speedFactor * dirSign;
     this.heading += this.steerAngle * turnRate * dt;
 
-    // 横向抓地力（冰湖上横向抓地力低 → 甩尾漂移！）
     vLat *= Math.max(0, 1 - lateralGrip * dt);
     this.driftingOnIce = this.surface === 'ice' && Math.abs(vLat) > 1.8 && Math.abs(vFwd) > 5.0;
 
-    // 合成新世界速度
     const nFwdX = Math.sin(this.heading);
     const nFwdZ = -Math.cos(this.heading);
     const nRightX = Math.cos(this.heading);
@@ -558,7 +721,6 @@ export class SnowCar {
     this.vx = nFwdX * vFwd + nRightX * vLat;
     this.vz = nFwdZ * vFwd + nRightZ * vLat;
 
-    // 推进位置并解算碰撞
     const nextX = this.position.x + this.vx * dt;
     const nextZ = this.position.z + this.vz * dt;
     const resolved = collisions.resolve(nextX, nextZ, 1.75, true);
@@ -575,7 +737,6 @@ export class SnowCar {
     this.forwardSpeed = vFwd;
     this.lateralSpeed = vLat;
 
-    // 车辆贴地俯仰与左右坡度滚转 + 加减速/转向机身微倾斜
     const hLeft = getTerrainHeight(this.position.x - nRightX * 1.1, this.position.z - nRightZ * 1.1);
     const hRight = getTerrainHeight(this.position.x + nRightX * 1.1, this.position.z + nRightZ * 1.1);
     const terrainPitch = Math.atan2(hAhead - hBehind, 4.4);
@@ -586,8 +747,7 @@ export class SnowCar {
     this.pitchVisual = THREE.MathUtils.lerp(this.pitchVisual, terrainPitch + accelPitch, Math.min(1, dt * 6));
     this.rollVisual = THREE.MathUtils.lerp(this.rollVisual, terrainRoll + turnRoll, Math.min(1, dt * 6));
 
-    // 行驶细微路面起伏震动
-    const bobAmp = Math.min(1, Math.abs(vFwd) / 15) * (this.surface === 'snow' ? 0.024 : 0.011);
+    const bobAmp = Math.min(1, Math.abs(vFwd) / 15) * (this.surface === 'snow' ? 0.022 : 0.01);
     this.suspensionBob = Math.sin(elapsed * 18) * bobAmp;
 
     this.root.position.set(this.position.x, this.position.y + this.suspensionBob, this.position.z);
@@ -596,7 +756,6 @@ export class SnowCar {
     this.root.rotation.x = this.pitchVisual;
     this.root.rotation.z = this.rollVisual;
 
-    // 方向盘真实旋转 + 迷你圣诞树摆件惯性微晃
     this.steeringWheelPivot.rotation.z = -this.steerAngle * 1.45;
     this.miniTreeOrnament.rotation.z = THREE.MathUtils.lerp(
       this.miniTreeOrnament.rotation.z,
@@ -604,11 +763,9 @@ export class SnowCar {
       dt * 6,
     );
 
-    // 3D 间歇式雨刮器摆动动画（扫完一次自动停卧在风挡底端，通透不挡视野）
     if (this.wiperOn) {
       this.wiperPhase += dt;
-      const sweep = this.getWiperSweepValue(); // -1 (底边休眠) .. +1 (扫到左侧顶点)
-      // -1.46 rad 几乎水平贴在风挡最底边；+0.68 rad 划过挡风玻璃
+      const sweep = this.getWiperSweepValue();
       const angle = THREE.MathUtils.lerp(-1.46, 0.68, (sweep + 1) * 0.5);
       this.wiperBladeL.rotation.z = angle;
       this.wiperBladeR.rotation.z = angle;
@@ -623,16 +780,14 @@ export class SnowCar {
       this.wiperBladeR.rotation.z = THREE.MathUtils.lerp(this.wiperBladeR.rotation.z, -1.48, dt * 6);
     }
 
-    // 刹车尾灯高亮反馈
     const braking = isDriving && brake > 0.1;
     for (const m of this.tailLightMeshes) {
-      (m.material as THREE.MeshBasicMaterial).color.setHex(braking ? 0xff4646 : 0xb02424);
+      (m.material as THREE.MeshStandardMaterial).emissiveIntensity = braking ? 3.8 : 1.5;
     }
     for (const g of this.tailLightGlows) {
-      (g.material as THREE.SpriteMaterial).opacity = braking ? 0.95 : 0.45;
+      g.material.opacity = braking ? 0.92 : 0.45;
     }
 
-    // 刷新发光仪表盘 Canvas 纹理
     this.dashboard.update(
       this.forwardSpeed * 3.6,
       this.surface,
@@ -643,7 +798,6 @@ export class SnowCar {
       this.forwardSpeed < -0.3,
     );
 
-    // 雪地/冰面留痕（每行驶 1.25m 印一次双车辙）
     if (this.position.distanceTo(this.lastTrackPos) > 1.25) {
       this.stampTireTracks();
       this.lastTrackPos.copy(this.position);

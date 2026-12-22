@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type {
   HeadlightMode,
   HudSnapshot,
@@ -21,12 +26,13 @@ import {
 } from '../world/terrain';
 import { AtmosphereSystem } from '../world/atmosphere';
 import { TownWorld } from '../world/town';
+import { buildNightEnvironmentMap, CinematicGradeShader } from '../world/shaders';
 import { SnowCar } from '../vehicle/car';
 import { RADIO_FULL_NAMES, SoundEngine } from '../audio/soundEngine';
 
 interface WindshieldFlake {
-  x: number; // 0..1
-  y: number; // 0..1
+  x: number;
+  y: number;
   r: number;
   alpha: number;
 }
@@ -37,14 +43,25 @@ export interface EngineCallbacks {
   onToast: (message: string) => void;
 }
 
+export type InitProgressCallback = (percent: number, stageText: string) => void;
+
+function nextPaintFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
 export class ChristmasNightEngine {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   renderer: THREE.WebGLRenderer;
-  atmosphere: AtmosphereSystem;
-  town: TownWorld;
-  car: SnowCar;
+  atmosphere!: AtmosphereSystem;
+  town!: TownWorld;
+  car!: SnowCar;
   sound = new SoundEngine();
+
+  private moonLight!: THREE.DirectionalLight;
+  private composer: EffectComposer | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+  private gradePass: ShaderPass | null = null;
 
   private sceneCanvas: HTMLCanvasElement;
   private windshieldCanvas: HTMLCanvasElement;
@@ -52,7 +69,8 @@ export class ChristmasNightEngine {
   private windshieldFlakes: WindshieldFlake[] = [];
   private callbacks: EngineCallbacks;
 
-  // 状态
+  ready = false;
+  initDurationMs = 0;
   started = false;
   mode: PlayMode = 'drive';
   cockpitView = true;
@@ -69,13 +87,11 @@ export class ChristmasNightEngine {
     sprint: false,
   };
 
-  // 视角偏移（开车可自由转头看风景，散步为自由偏航/俯仰）
   private lookYawOffset = 0;
   private lookPitch = -0.02;
   private lookTouchActive = false;
   private lookIdleTimer = 0;
 
-  // 散步状态
   private walkerPos = new THREE.Vector3();
   private walkerYaw = 0;
   private walkerPitch = 0;
@@ -84,7 +100,6 @@ export class ChristmasNightEngine {
   private walkerSurface: SurfaceType = 'snow';
   private wasInCabin = false;
 
-  // 开屏缓缓环绕展示动画
   private introAngle = 0.25;
   private rafId = 0;
   private lastTime = 0;
@@ -107,38 +122,66 @@ export class ChristmasNightEngine {
     this.windshieldCtx = windshieldCanvas.getContext('2d');
     this.callbacks = callbacks;
 
-    // 移动端默认自动判断画质：屏幕较小且内存偏低选 smooth，否则精致
-    const isSmallMobile = window.innerWidth < 430 && (navigator.hardwareConcurrency || 4) <= 4;
-    this.quality = isSmallMobile ? 'smooth' : 'cinematic';
+    // 默认开启电影级画质（含 PBR、PMREM、半分辨率 HDR Bloom 与柔和实时阴影），低端机可在设置里一键切流畅
+    this.quality = 'cinematic';
 
-    // Renderer（开启 preserveDrawingBuffer 以便一键拍明信片）
     this.renderer = new THREE.WebGLRenderer({
       canvas: sceneCanvas,
-      antialias: this.quality === 'cinematic',
+      antialias: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.18;
+    this.renderer.toneMappingExposure = 1.08;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-    // Scene & 深夜公路雪雾
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x060d19);
-    this.scene.fog = new THREE.FogExp2(0x081323, 0.0082);
+    this.scene.background = new THREE.Color(0x040a14);
+    this.scene.fog = new THREE.FogExp2(0x06101f, 0.0086);
 
     this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.08, 420);
+  }
 
-    // 深夜公路基础环境照明（冷蓝月夜天光 + 微微暖雪地面反射）
-    const hemi = new THREE.HemisphereLight(0x3a5b88, 0x101824, 0.88);
+  /**
+   * 异步分阶段构建 3D 电影雪夜世界（类似 Saltline 启动程序化装配，但不卡死浏览器，实时更新进度提示并精准计时）
+   */
+  async initAsync(onProgress?: InitProgressCallback): Promise<number> {
+    const t0 = performance.now();
+
+    onProgress?.(12, '正在初始化北欧深蓝雪夜光影与月光阴影…');
+    await nextPaintFrame();
+
+    // 高对比度北欧深夜基底光（压低平淡漫反射，突出暖灯与车头大灯戏剧张力）
+    const hemi = new THREE.HemisphereLight(0x284874, 0x090f19, 0.52);
     this.scene.add(hemi);
 
-    const moonLight = new THREE.DirectionalLight(0x88b0e6, 0.72);
-    moonLight.position.set(-80, 95, -140);
-    this.scene.add(moonLight);
+    this.moonLight = new THREE.DirectionalLight(0x8db8ee, 0.64);
+    this.moonLight.position.set(-48, 62, -68);
+    this.moonLight.castShadow = true;
+    this.moonLight.shadow.mapSize.set(1024, 1024);
+    this.moonLight.shadow.camera.near = 8;
+    this.moonLight.shadow.camera.far = 175;
+    const d = 56;
+    this.moonLight.shadow.camera.left = -d;
+    this.moonLight.shadow.camera.right = d;
+    this.moonLight.shadow.camera.top = d;
+    this.moonLight.shadow.camera.bottom = -d;
+    this.moonLight.shadow.bias = -0.0006;
+    this.moonLight.shadow.normalBias = 0.04;
+    this.scene.add(this.moonLight, this.moonLight.target);
 
-    // 构建世界、天空氛围与车辆
+    onProgress?.(32, '正在烘焙极光夜空 PMREM 物理环境反射…');
+    await nextPaintFrame();
+    this.scene.environment = buildNightEnvironmentMap(this.renderer);
+
+    onProgress?.(54, '正在程序化生成 512px PBR 雪地、湿滑公路、冰湖与冷杉森林…');
+    await nextPaintFrame();
     this.town = new TownWorld(this.scene);
+
+    onProgress?.(74, '正在编织动态流动极光、漫天飘雪与圣诞驯鹿雪橇…');
+    await nextPaintFrame();
     this.atmosphere = new AtmosphereSystem(this.scene, this.quality, {
       onFireworkBurst: (dist) => this.sound.playFireworkBurst(dist),
       onSantaPass: () => {
@@ -148,12 +191,18 @@ export class ChristmasNightEngine {
         }
       },
     });
+
+    onProgress?.(88, '正在精工装配真皮驾驶舱、双光束车灯与雪地车辙…');
+    await nextPaintFrame();
     this.car = new SnowCar(this.scene, {
       onWiperSweep: () => this.sound.playWiperSweep(),
     });
     this.car.setCockpitVisible(this.cockpitView, true);
 
-    // 初始化 5 处打卡点状态
+    onProgress?.(96, '正在组装电影级 HDR Bloom 与冷暖调色后处理管线…');
+    await nextPaintFrame();
+    this.setupPostProcessing();
+
     this.landmarks = LANDMARK_DEFS.map((def) => ({
       ...def,
       discovered: false,
@@ -168,21 +217,58 @@ export class ChristmasNightEngine {
     this.applyQuality(this.quality);
     window.addEventListener('resize', this.handleResize);
 
-    // 暴露便于本地/线上自动化核验的只读与测试接口
+    // 预渲染首帧以触发着色器编译，确保撤下加载屏时瞬间 100% 流畅无白闪
+    this.camera.position.set(22, 11.5, 92);
+    this.camera.lookAt(0, 7.2, 54);
+    this.renderCurrentFrame();
+
+    this.initDurationMs = Math.round(performance.now() - t0);
+    this.ready = true;
+    onProgress?.(100, `雪夜世界构建完成（耗时 ${(this.initDurationMs / 1000).toFixed(2)}s）`);
+
     (window as unknown as Record<string, unknown>).__xmasDrive = {
       getState: () => this.getHudSnapshot(),
+      getInitDurationMs: () => this.initDurationMs,
       teleportToLandmark: (id: string) => this.fastTravelToLandmark(id),
       setMode: (m: PlayMode) => (m === 'walk' ? this.exitCar() : this.enterCar()),
       discoverNearby: () => this.interactWithNearbyLandmark(),
       launchFirework: () => this.launchFirework(),
       summonSanta: () => this.summonSanta(),
     };
+
+    return this.initDurationMs;
+  }
+
+  private setupPostProcessing(): void {
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const composer = new EffectComposer(this.renderer);
+    composer.addPass(new RenderPass(this.scene, this.camera));
+
+    // 半分辨率 HDR Bloom（在 HDR 线性空间完成真实暖光晕散）
+    const bloom = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
+      0.42, // strength
+      0.56, // radius
+      0.82, // threshold
+    );
+    composer.addPass(bloom);
+
+    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出，再由电影调色 Pass 安全做 LDR 冷暖分离与暗角颗粒
+    composer.addPass(new OutputPass());
+    const grade = new ShaderPass(CinematicGradeShader);
+    composer.addPass(grade);
+
+    this.composer = composer;
+    this.bloomPass = bloom;
+    this.gradePass = grade;
   }
 
   startLoop(): void {
     this.lastTime = performance.now();
     const tick = (now: number) => {
       this.rafId = requestAnimationFrame(tick);
+      if (!this.ready) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
       this.lastTime = now;
       this.elapsed += dt;
@@ -199,16 +285,20 @@ export class ChristmasNightEngine {
     this.lookYawOffset = 0;
     this.lookPitch = -0.02;
     this.emitHud();
-    this.callbacks.onToast('💡 沿雪夜环湖路兜风，或随时停下步入雪地探索 5 处圣诞地标');
+    this.callbacks.onToast('💡 沿雪夜环湖路驰行，或随时下车踩雪探索 5 处圣诞地标');
   }
 
   applyQuality(q: QualityMode): void {
     this.quality = q;
-    const maxDpr = q === 'smooth' ? 1.25 : 1.85;
+    const isCinematic = q === 'cinematic';
+    const maxDpr = isCinematic ? 1.75 : 1.2;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
-    if (this.atmosphere) {
-      this.atmosphere.setQuality(q);
-    }
+
+    this.renderer.shadowMap.enabled = isCinematic;
+    if (this.moonLight) this.moonLight.castShadow = isCinematic;
+    if (this.car) this.car.setShadowsEnabled(isCinematic);
+    if (this.town) this.town.setShadowsEnabled(isCinematic);
+    if (this.atmosphere) this.atmosphere.setQuality(q);
     this.resize();
   }
 
@@ -222,16 +312,21 @@ export class ChristmasNightEngine {
     const h = window.innerHeight;
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / Math.max(1, h);
-    // 竖屏手机适当放宽垂直 FOV，确保仍能看清挡风玻璃与左右雪景
     const portrait = h > w;
     this.camera.fov = portrait ? 76 : 62;
     this.camera.updateProjectionMatrix();
+
+    if (this.composer) {
+      this.composer.setSize(w, h);
+    }
+    if (this.bloomPass) {
+      this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+    }
 
     this.windshieldCanvas.width = Math.min(w, 960);
     this.windshieldCanvas.height = Math.min(h, 960);
   }
 
-  // ===== 视角拖动控制 =====
   beginLookDrag(): void {
     this.lookTouchActive = true;
     this.lookIdleTimer = 0;
@@ -252,13 +347,11 @@ export class ChristmasNightEngine {
     this.lookTouchActive = false;
   }
 
-  // ===== 模式与车辆交互 =====
   exitCar(): void {
     if (this.mode === 'walk') return;
     this.mode = 'walk';
     this.sound.playCarDoor();
 
-    // 将玩家温柔放在驾驶座左侧车门外 2.3m 处
     const rightX = Math.cos(this.car.heading);
     const rightZ = Math.sin(this.car.heading);
     const spawnX = this.car.position.x - rightX * 2.45;
@@ -367,9 +460,6 @@ export class ChristmasNightEngine {
     this.emitHud();
   }
 
-  /**
-   * 打卡手册直达功能：将车辆平稳停放到指定地标的最佳观景入口，保留手动点亮与下车探索的乐趣
-   */
   fastTravelToLandmark(id: string): void {
     const lm = this.landmarks.find((l) => l.id === id);
     if (!lm) return;
@@ -389,15 +479,15 @@ export class ChristmasNightEngine {
     } else if (id === 'pier') {
       tx = -64;
       tz = -12;
-      heading = Math.PI * 0.5; // 正对冰湖极光木栈桥与湖面
+      heading = Math.PI * 0.5;
     } else if (id === 'summit') {
       tx = 12;
       tz = -126;
-      heading = Math.PI; // 面朝南俯瞰整座冰湖与圣诞广场灯火
+      heading = Math.PI;
     } else if (id === 'cabin') {
       tx = CABIN_POS.x;
       tz = CABIN_POS.z + CABIN_POS.depth * 0.5 + 8.5;
-      heading = 0; // 车头双大灯正对暖炉小屋温暖门廊
+      heading = 0;
     }
 
     this.car.position.set(tx, getTerrainHeight(tx, tz), tz);
@@ -430,7 +520,6 @@ export class ChristmasNightEngine {
       const count = this.landmarks.filter((l) => l.discovered).length;
       const isAllDone = count === this.landmarks.length;
 
-      // 庆祝烟花与和弦
       this.sound.playLandmarkChime(isAllDone);
       const pos = this.getCurrentPlayerPos();
       const heading = this.getCurrentHeadingRad();
@@ -543,11 +632,20 @@ export class ChristmasNightEngine {
     this.callbacks.onHudUpdate(this.getHudSnapshot());
   }
 
-  // ===== 主更新循环 =====
+  private renderCurrentFrame(): void {
+    if (this.quality === 'cinematic' && this.composer) {
+      if (this.gradePass) {
+        this.gradePass.uniforms.uTime.value = this.elapsed;
+      }
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+  }
+
   private step(dt: number): void {
     const radioLabel = RADIO_FULL_NAMES[this.sound.radioChannel];
 
-    // 1) 更新车辆物理与动画
     this.car.update(
       dt,
       this.elapsed,
@@ -557,14 +655,11 @@ export class ChristmasNightEngine {
       radioLabel,
     );
 
-    // 2) 更新散步玩家移动
     if (this.started && this.mode === 'walk') {
       this.updateWalker(dt);
     }
 
-    // 3) 更新相机位置与姿态
     if (!this.started) {
-      // 开屏背景：电影感缓慢环绕圣诞广场与雪路
       this.introAngle += dt * 0.11;
       const r = 34;
       const cx = Math.sin(this.introAngle) * r;
@@ -578,12 +673,18 @@ export class ChristmasNightEngine {
       this.updateWalkCamera();
     }
 
-    // 4) 更新世界、天空、飘雪、烟花、雪橇
     const playerPos = this.getCurrentPlayerPos();
+
+    // 让月光实时阴影相机平滑锁定玩家周边 110m 区域，走到山谷哪一处都有清晰树影与建筑影
+    if (this.quality === 'cinematic' && this.moonLight) {
+      const targetPos = this.started ? playerPos : this.camera.position;
+      this.moonLight.position.set(targetPos.x - 42, targetPos.y + 56, targetPos.z - 62);
+      this.moonLight.target.position.set(targetPos.x, targetPos.y, targetPos.z);
+    }
+
     this.town.update(dt, this.elapsed, playerPos);
     this.atmosphere.update(dt, this.elapsed, playerPos, this.scene);
 
-    // 5) 全打卡终极烟花连发
     if (this.finaleFireworksLeft > 0) {
       this.finaleFireworkTimer -= dt;
       if (this.finaleFireworkTimer <= 0) {
@@ -597,12 +698,10 @@ export class ChristmasNightEngine {
       }
     }
 
-    // 6) 挡风玻璃 2D 雪花覆盖与雨刮扫雪效果（仅车内视角生效）
     if (this.started && this.mode === 'drive' && this.cockpitView) {
       this.updateWindshieldSnow(dt);
     }
 
-    // 7) 空间声音更新（篝火/壁炉距离、室内外、车辆距离）
     const inCabin = this.mode === 'walk' && isInsideCabin(playerPos.x, playerPos.z);
     if (inCabin && !this.wasInCabin) {
       this.callbacks.onToast('🔥 已步入森林暖炉小屋：窗外大雪，屋内壁炉正暖');
@@ -627,10 +726,8 @@ export class ChristmasNightEngine {
       this.atmosphere.getSnowIntensity(),
     );
 
-    // 8) 渲染 3D 场景
-    this.renderer.render(this.scene, this.camera);
+    this.renderCurrentFrame();
 
-    // 9) 12fps 节流推送 HUD 快照，减少 DOM 重排
     if (this.started) {
       this.hudEmitTimer += dt;
       if (this.hudEmitTimer >= 0.085) {
@@ -641,7 +738,6 @@ export class ChristmasNightEngine {
   }
 
   private updateDriveCamera(dt: number): void {
-    // 松手 2.4 秒后，开车转头视角温和回正前方道路
     if (!this.lookTouchActive) {
       this.lookIdleTimer += dt;
       if (this.lookIdleTimer > 2.2) {
@@ -690,7 +786,6 @@ export class ChristmasNightEngine {
       );
       this.walkerSurface = getSurfaceType(this.walkerPos.x, this.walkerPos.z, true);
 
-      // 呼吸步行节奏与同步踩雪/木板声
       this.walkBobPhase += dt * (this.input.sprint ? 11.5 : 7.8) * norm;
       this.stepDistAccum += moved;
       const stride = this.input.sprint ? 1.85 : 1.5;
@@ -699,7 +794,11 @@ export class ChristmasNightEngine {
         this.sound.playFootstep(this.walkerSurface);
       }
     } else {
-      this.walkBobPhase = THREE.MathUtils.lerp(this.walkBobPhase, Math.round(this.walkBobPhase / Math.PI) * Math.PI, dt * 5);
+      this.walkBobPhase = THREE.MathUtils.lerp(
+        this.walkBobPhase,
+        Math.round(this.walkBobPhase / Math.PI) * Math.PI,
+        dt * 5,
+      );
     }
   }
 
@@ -724,7 +823,7 @@ export class ChristmasNightEngine {
   }
 
   /**
-   * 挡风玻璃 2D 雪花融点 + 与 3D 雨刮臂同步的扇形刮雪动画
+   * 挡风玻璃四周微结霜边框 + 带光学高光边的融雪水珠 + 与间歇雨刮同步的刮雪清空
    */
   private updateWindshieldSnow(dt: number): void {
     const ctx = this.windshieldCtx;
@@ -733,25 +832,26 @@ export class ChristmasNightEngine {
     const h = this.windshieldCanvas.height;
 
     const snowRate = this.atmosphere.getSnowIntensity() * (1 + Math.abs(this.car.forwardSpeed) * 0.09);
-    const maxFlakes = this.atmosphere.weather === 'heavy_snow' ? 115 : 58;
+    const maxFlakes = this.atmosphere.weather === 'heavy_snow' ? 110 : 52;
 
-    if (this.windshieldFlakes.length < maxFlakes && Math.random() < snowRate * dt * 26) {
+    if (this.windshieldFlakes.length < maxFlakes && Math.random() < snowRate * dt * 24) {
       this.windshieldFlakes.push({
         x: 0.04 + Math.random() * 0.92,
-        y: 0.04 + Math.random() * 0.68,
-        r: 1.6 + Math.random() * 3.4,
-        alpha: 0.25 + Math.random() * 0.42,
+        y: 0.04 + Math.random() * 0.64,
+        r: 1.8 + Math.random() * 3.4,
+        alpha: 0.24 + Math.random() * 0.42,
       });
     }
 
-    // 若雨刮开启，根据当前雨刮扫描角度清除扇形内的挡风玻璃雪点
-    const sweepVal = this.car.getWiperSweepValue(); // -1..1
-    const wiperNormX = 0.5 + sweepVal * 0.44;
+    const sweepVal = this.car.getWiperSweepValue();
+    const wiperMoving = this.car.wiperOn && sweepVal > -0.96;
+    const wiperNormX = 0.5 + sweepVal * 0.46;
+
     for (let i = this.windshieldFlakes.length - 1; i >= 0; i--) {
       const f = this.windshieldFlakes[i];
-      f.alpha -= dt * 0.032; // 暖风缓缓融化
-      if (this.car.wiperOn && f.y > 0.14 && f.y < 0.78) {
-        if (Math.abs(f.x - wiperNormX) < 0.085) {
+      f.alpha -= dt * 0.035;
+      if (wiperMoving && f.y > 0.14 && f.y < 0.72) {
+        if (Math.abs(f.x - wiperNormX) < 0.12) {
           this.windshieldFlakes.splice(i, 1);
           continue;
         }
@@ -762,16 +862,27 @@ export class ChristmasNightEngine {
     }
 
     ctx.clearRect(0, 0, w, h);
+
+    // 挡风玻璃四周寒夜薄霜边缘（微妙氛围感，不遮挡中央清晰画面）
+    const frostGrad = ctx.createRadialGradient(w * 0.5, h * 0.46, Math.min(w, h) * 0.34, w * 0.5, h * 0.5, Math.max(w, h) * 0.74);
+    frostGrad.addColorStop(0, 'rgba(180, 218, 255, 0)');
+    frostGrad.addColorStop(0.84, 'rgba(175, 212, 248, 0.02)');
+    frostGrad.addColorStop(1, 'rgba(195, 228, 255, 0.14)');
+    ctx.fillStyle = frostGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 融雪冰珠（带微暖下缘折射高光）
     for (let i = 0; i < this.windshieldFlakes.length; i++) {
       const f = this.windshieldFlakes[i];
       const px = f.x * w;
       const py = f.y * h;
-      const g = ctx.createRadialGradient(px, py, 0, px, py, f.r * 2.1);
-      g.addColorStop(0, `rgba(235, 246, 255, ${f.alpha})`);
-      g.addColorStop(1, 'rgba(200, 228, 255, 0)');
+      const g = ctx.createRadialGradient(px, py - f.r * 0.25, 0, px, py, f.r * 2.0);
+      g.addColorStop(0, `rgba(245, 252, 255, ${f.alpha})`);
+      g.addColorStop(0.55, `rgba(196, 226, 255, ${f.alpha * 0.45})`);
+      g.addColorStop(1, 'rgba(180, 215, 255, 0)');
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(px, py, f.r * 2.1, 0, Math.PI * 2);
+      ctx.arc(px, py, f.r * 2.0, 0, Math.PI * 2);
       ctx.fill();
     }
   }

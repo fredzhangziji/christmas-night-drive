@@ -13,7 +13,13 @@ const $ = <T extends HTMLElement>(id: string): T => {
 const sceneCanvas = $<HTMLCanvasElement>('scene-canvas');
 const windshieldOverlay = $<HTMLCanvasElement>('windshield-overlay');
 
+const loadingOverlay = $<HTMLDivElement>('loading-overlay');
+const loadingBarFill = $<HTMLDivElement>('loading-bar-fill');
+const loadingStageEl = $<HTMLSpanElement>('loading-stage');
+const loadingPercentEl = $<HTMLSpanElement>('loading-percent');
+
 const introOverlay = $<HTMLDivElement>('intro-overlay');
+const introTipEl = $<HTMLParagraphElement>('intro-tip');
 const nicknameInput = $<HTMLInputElement>('nickname-input');
 const startBtn = $<HTMLButtonElement>('start-btn');
 
@@ -482,7 +488,7 @@ qualitySegmented.addEventListener('click', (e) => {
   if (q === 'smooth' || q === 'cinematic') {
     engine.applyQuality(q);
     syncQualityButtons(q);
-    showToast(q === 'smooth' ? '⚡ 已切换至流畅模式（更省电稳帧）' : '✨ 已切换至精致画质模式');
+    showToast(q === 'smooth' ? '⚡ 已切换至流畅模式（省电稳帧，保留 PBR 材质）' : '🎬 已切换至电影画质（开启 HDR 辉光与实时阴影）');
   }
 });
 
@@ -579,4 +585,20 @@ window.addEventListener('keyup', (e) => {
 // 防止微信浏览器手势误缩放或页面拖动
 document.addEventListener('gesturestart', (e) => e.preventDefault());
 
-engine.startLoop();
+// 分阶段异步初始化 3D 电影场景，更新进度屏并记录实际初始化耗时
+void (async () => {
+  try {
+    const ms = await engine.initAsync((percent, stageText) => {
+      loadingBarFill.style.width = `${percent}%`;
+      loadingStageEl.textContent = stageText;
+      loadingPercentEl.textContent = `${percent}%`;
+    });
+    engine.startLoop();
+    introTipEl.textContent = `电影级 PBR 场景已就绪（构建耗时 ${(ms / 1000).toFixed(2)}s） · 手机横竖屏自适应 · 电脑支持 WASD + 鼠标环顾`;
+    introOverlay.classList.remove('hidden');
+    loadingOverlay.classList.add('fade-out');
+    window.setTimeout(() => loadingOverlay.classList.add('hidden'), 460);
+  } catch (err) {
+    loadingStageEl.textContent = `渲染初始化异常：${err instanceof Error ? err.message : String(err)}`;
+  }
+})();
