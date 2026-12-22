@@ -26,7 +26,8 @@ import {
 } from '../world/terrain';
 import { AtmosphereSystem } from '../world/atmosphere';
 import { TownWorld } from '../world/town';
-import { buildNightEnvironmentMap, CinematicGradeShader } from '../world/shaders';
+import { loadAllRealisticAssets } from '../world/assets';
+import { CinematicGradeShader } from '../world/shaders';
 import { SnowCar } from '../vehicle/car';
 import { RADIO_FULL_NAMES, SoundEngine } from '../audio/soundEngine';
 
@@ -132,56 +133,60 @@ export class ChristmasNightEngine {
       preserveDrawingBuffer: true,
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.08;
+    this.renderer.toneMappingExposure = 1.02;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x040a14);
-    this.scene.fog = new THREE.FogExp2(0x06101f, 0.0086);
+    this.scene.background = new THREE.Color(0x040810);
+    this.scene.fog = new THREE.FogExp2(0x07101c, 0.0068);
 
     this.camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.08, 420);
   }
 
   /**
-   * 异步分阶段构建 3D 电影雪夜世界（类似 Saltline 启动程序化装配，但不卡死浏览器，实时更新进度提示并精准计时）
+   * 异步加载全套真实 CC0/MIT HDRI、照片扫描 PBR 贴图与 3A 写实 3D 模型并组装物理光影管线
    */
   async initAsync(onProgress?: InitProgressCallback): Promise<number> {
     const t0 = performance.now();
 
-    onProgress?.(12, '正在初始化北欧深蓝雪夜光影与月光阴影…');
+    onProgress?.(6, '正在初始化物理光照管线与离线 Draco 解码器…');
     await nextPaintFrame();
 
-    // 高对比度北欧深夜基底光（压低平淡漫反射，突出暖灯与车头大灯戏剧张力）
-    const hemi = new THREE.HemisphereLight(0x284874, 0x090f19, 0.52);
+    // 加载全部真实 HDRI、照片扫描 PBR 纹理与 9 个写实 3D 模型
+    const assets = await loadAllRealisticAssets(this.renderer, (pct, stage) => {
+      onProgress?.(pct, stage);
+    });
+
+    // 真实星空银河 HDRI 驱动全场景物理环境光反射（IBL）；背景改用超锐度深邃午夜星空穹顶，彻底告别 1k HDRI 放大雾斑
+    this.scene.environment = assets.nightEnvMap;
+    this.scene.environmentIntensity = 0.85;
+    this.scene.background = new THREE.Color(0x040812);
+
+    // 严格物理克制月光（深沉圣诞寒夜基调，突出暖灯与车头大灯戏剧张力）
+    const hemi = new THREE.HemisphereLight(0x2a456b, 0x080d16, 0.32);
     this.scene.add(hemi);
 
-    this.moonLight = new THREE.DirectionalLight(0x8db8ee, 0.64);
-    this.moonLight.position.set(-48, 62, -68);
+    this.moonLight = new THREE.DirectionalLight(0x90b6e4, 0.85);
+    this.moonLight.position.set(-48, 66, -70);
     this.moonLight.castShadow = true;
-    this.moonLight.shadow.mapSize.set(1024, 1024);
+    this.moonLight.shadow.mapSize.set(2048, 2048);
     this.moonLight.shadow.camera.near = 8;
-    this.moonLight.shadow.camera.far = 175;
-    const d = 56;
+    this.moonLight.shadow.camera.far = 185;
+    const d = 58;
     this.moonLight.shadow.camera.left = -d;
     this.moonLight.shadow.camera.right = d;
     this.moonLight.shadow.camera.top = d;
     this.moonLight.shadow.camera.bottom = -d;
-    this.moonLight.shadow.bias = -0.0006;
-    this.moonLight.shadow.normalBias = 0.04;
+    this.moonLight.shadow.bias = -0.0005;
+    this.moonLight.shadow.normalBias = 0.035;
     this.scene.add(this.moonLight, this.moonLight.target);
 
-    onProgress?.(32, '正在烘焙极光夜空 PMREM 物理环境反射…');
+    onProgress?.(95, '正在布置 260 棵写实冷杉林、北欧小镇与真实暖炉木屋…');
     await nextPaintFrame();
-    this.scene.environment = buildNightEnvironmentMap(this.renderer);
+    this.town = new TownWorld(this.scene, assets);
 
-    onProgress?.(54, '正在程序化生成 512px PBR 雪地、湿滑公路、冰湖与冷杉森林…');
-    await nextPaintFrame();
-    this.town = new TownWorld(this.scene);
-
-    onProgress?.(74, '正在编织动态流动极光、漫天飘雪与圣诞驯鹿雪橇…');
-    await nextPaintFrame();
     this.atmosphere = new AtmosphereSystem(this.scene, this.quality, {
       onFireworkBurst: (dist) => this.sound.playFireworkBurst(dist),
       onSantaPass: () => {
@@ -192,14 +197,14 @@ export class ChristmasNightEngine {
       },
     });
 
-    onProgress?.(88, '正在精工装配真皮驾驶舱、双光束车灯与雪地车辙…');
+    onProgress?.(97, '正在装配 3A 写实汽车驾驶舱与双光束车灯阴影…');
     await nextPaintFrame();
-    this.car = new SnowCar(this.scene, {
+    this.car = new SnowCar(this.scene, assets.models.car, {
       onWiperSweep: () => this.sound.playWiperSweep(),
     });
     this.car.setCockpitVisible(this.cockpitView, true);
 
-    onProgress?.(96, '正在组装电影级 HDR Bloom 与冷暖调色后处理管线…');
+    onProgress?.(99, '正在编译物理着色器与后处理管线…');
     await nextPaintFrame();
     this.setupPostProcessing();
 
@@ -217,14 +222,14 @@ export class ChristmasNightEngine {
     this.applyQuality(this.quality);
     window.addEventListener('resize', this.handleResize);
 
-    // 预渲染首帧以触发着色器编译，确保撤下加载屏时瞬间 100% 流畅无白闪
+    // 预渲染首帧触发完整着色器编译
     this.camera.position.set(22, 11.5, 92);
     this.camera.lookAt(0, 7.2, 54);
     this.renderCurrentFrame();
 
     this.initDurationMs = Math.round(performance.now() - t0);
     this.ready = true;
-    onProgress?.(100, `雪夜世界构建完成（耗时 ${(this.initDurationMs / 1000).toFixed(2)}s）`);
+    onProgress?.(100, `3A 写实雪夜场景就绪（耗时 ${(this.initDurationMs / 1000).toFixed(2)}s）`);
 
     (window as unknown as Record<string, unknown>).__xmasDrive = {
       getState: () => this.getHudSnapshot(),
@@ -242,15 +247,19 @@ export class ChristmasNightEngine {
   private setupPostProcessing(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const composer = new EffectComposer(this.renderer);
+    // 明确使用安全的 HalfFloatType 渲染目标（不叠加 MSAA samples 以确保所有手机/桌面 WebGL 驱动 100% 兼容）
+    const rt = new THREE.WebGLRenderTarget(w, h, {
+      type: THREE.HalfFloatType,
+    });
+    const composer = new EffectComposer(this.renderer, rt);
     composer.addPass(new RenderPass(this.scene, this.camera));
 
-    // 半分辨率 HDR Bloom（在 HDR 线性空间完成真实暖光晕散）
+    // 高阈值极克制 HDR Bloom（仅对真正强发光灯泡、炉火芯产生细微真实镜头晕光，画面保持锐利清透）
     const bloom = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
-      0.42, // strength
-      0.56, // radius
-      0.82, // threshold
+      0.28, // strength
+      0.44, // radius
+      0.95, // threshold
     );
     composer.addPass(bloom);
 

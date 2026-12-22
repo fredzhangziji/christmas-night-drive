@@ -1,9 +1,7 @@
 import * as THREE from 'three';
 
 /**
- * 1) Saltline 风格：通过 onBeforeCompile 向雪地 MeshStandardMaterial 注入
- *    - 雪面冰晶碎钻微闪（Snow Glint / Sparkle）：随车灯和视角动态闪烁细微星芒
- *    - 冰湖与山谷低空流动寒雾（Height-based Ground Mist）
+ * 物理写实雪地微晶闪烁 + 远景柔和低空寒雾（克制自然，绝不破坏真实照片 PBR 质感）
  */
 export function enhanceSnowGroundMaterial(
   mat: THREE.MeshStandardMaterial,
@@ -16,8 +14,7 @@ export function enhanceSnowGroundMaterial(
       .replace(
         '#include <common>',
         `#include <common>
-        varying vec3 vSnowWorldPos;
-        varying vec3 vSnowWorldNormal;`,
+        varying vec3 vSnowWorldPos;`,
       )
       .replace(
         '#include <worldpos_vertex>',
@@ -27,8 +24,7 @@ export function enhanceSnowGroundMaterial(
           snowWp = instanceMatrix * snowWp;
         #endif
         snowWp = modelMatrix * snowWp;
-        vSnowWorldPos = snowWp.xyz;
-        vSnowWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`,
+        vSnowWorldPos = snowWp.xyz;`,
       );
 
     shader.fragmentShader = shader.fragmentShader
@@ -37,7 +33,6 @@ export function enhanceSnowGroundMaterial(
         `#include <common>
         uniform float uTime;
         varying vec3 vSnowWorldPos;
-        varying vec3 vSnowWorldNormal;
 
         float sparkleHash(vec2 p) {
           return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
@@ -45,36 +40,22 @@ export function enhanceSnowGroundMaterial(
       )
       .replace(
         '#include <dithering_fragment>',
-        `// 1) 雪面微晶碎钻反光（靠近玩家 42m 内，随观察角微闪烁）
+        `// 柔和低空湖谷薄雾（保留纯净照片级粉雪法线质感，移除易显粗糙的方块闪点）
         vec3 toCam = cameraPosition - vSnowWorldPos;
         float camDist = length(toCam);
-        vec3 viewDirW = toCam / max(camDist, 0.001);
-        float nearFade = 1.0 - smoothstep(10.0, 46.0, camDist);
-        if (nearFade > 0.01) {
-          vec2 cell = floor(vSnowWorldPos.xz * 7.5);
-          float h1 = sparkleHash(cell);
-          float h2 = sparkleHash(cell + 19.37);
-          vec3 microN = normalize(vec3((h1 - 0.5) * 1.4, 1.0, (h2 - 0.5) * 1.4));
-          float glint = pow(max(dot(microN, normalize(viewDirW + vec3(0.0, 0.45, 0.0))), 0.0), 42.0);
-          float spark = step(0.915, h1) * glint * nearFade * (0.65 + 0.35 * sin(uTime * 3.5 + h2 * 40.0));
-          gl_FragColor.rgb += vec3(0.85, 0.94, 1.0) * spark * 1.35;
-        }
-
-        // 2) 低空山谷/冰湖寒雾（y < 4.2m 柔和冷青薄雾）
-        float mistH = 1.0 - smoothstep(-0.2, 4.4, vSnowWorldPos.y);
-        float mistDist = smoothstep(14.0, 95.0, camDist);
-        float mistWave = 0.72 + 0.28 * sin(vSnowWorldPos.x * 0.045 + uTime * 0.22) * cos(vSnowWorldPos.z * 0.04 - uTime * 0.16);
-        vec3 mistCol = vec3(0.075, 0.145, 0.235);
-        gl_FragColor.rgb = mix(gl_FragColor.rgb, mistCol, mistH * mistDist * mistWave * 0.42);
+        float mistH = 1.0 - smoothstep(0.0, 3.6, vSnowWorldPos.y);
+        float mistDist = smoothstep(26.0, 125.0, camDist);
+        vec3 mistCol = vec3(0.032, 0.056, 0.098);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, mistCol, mistH * mistDist * 0.34);
 
         #include <dithering_fragment>`,
       );
   };
-  mat.customProgramCacheKey = () => 'snow-glint-mist-v3';
+  mat.customProgramCacheKey = () => 'photoreal-snow-v4';
 }
 
 /**
- * 2) GLSL 真实翻滚立体火焰材质（替代原先的圆锥火焰，HDR 亮度自然触发 Bloom！）
+ * 物理色温自然木柴火焰 Shader（克制柔美，无刺眼过曝塑料三角）
  */
 export function createVolumetricFlameMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -91,9 +72,8 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
       void main() {
         vUv = uv;
         vec3 pos = position;
-        float sway = sin(uTime * 6.5 + uv.y * 5.0) * 0.08 * uv.y;
-        pos.x += sway;
-        pos.z += cos(uTime * 5.4 + uv.y * 4.5) * 0.06 * uv.y;
+        pos.x += sin(uTime * 5.2 + uv.y * 5.5) * 0.06 * uv.y;
+        pos.z += cos(uTime * 4.4 + uv.y * 4.8) * 0.05 * uv.y;
         gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
       }
     `,
@@ -119,7 +99,7 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
         float a = 0.5;
         for (int i = 0; i < 4; i++) {
           v += a * noise(p);
-          p *= 2.05;
+          p *= 2.08;
           a *= 0.5;
         }
         return v;
@@ -129,103 +109,39 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
         vec2 p = vUv;
         float dx = (p.x - 0.5) * 2.0;
 
-        // 向上滚涌的湍流火焰噪声
-        float n1 = fbm(vec2(p.x * 3.8, p.y * 3.2 - uTime * 2.6));
-        float n2 = fbm(vec2(p.x * 7.5 + 4.1, p.y * 6.0 - uTime * 4.2));
-        float turb = n1 * 0.65 + n2 * 0.35;
+        float n1 = fbm(vec2(p.x * 4.2, p.y * 3.4 - uTime * 2.4));
+        float n2 = fbm(vec2(p.x * 8.4 + 3.7, p.y * 6.2 - uTime * 3.8));
+        float turb = n1 * 0.62 + n2 * 0.38;
 
-        // 火焰自然收尖外轮廓
-        float width = mix(0.88, 0.08, pow(p.y, 0.85));
-        float radial = 1.0 - smoothstep(width * 0.25, width, abs(dx + (turb - 0.5) * 0.52 * p.y));
-        float vertical = smoothstep(0.0, 0.14, p.y) * smoothstep(1.0, 0.18, p.y + (turb - 0.45) * 0.42);
-        float shape = radial * vertical * (0.55 + turb * 0.85);
+        float width = mix(0.82, 0.06, pow(p.y, 0.8));
+        float radial = 1.0 - smoothstep(width * 0.2, width, abs(dx + (turb - 0.5) * 0.55 * p.y));
+        float vertical = smoothstep(0.0, 0.16, p.y) * smoothstep(1.0, 0.15, p.y + (turb - 0.44) * 0.46);
+        float shape = radial * vertical * (0.5 + turb * 0.85);
 
-        if (shape < 0.03) discard;
+        if (shape < 0.04) discard;
 
-        // 物理火焰黑体色温：底部炽白亮黄 → 中段明亮暖橙 → 尖端深橘红
-        vec3 tipCol  = vec3(1.15, 0.22, 0.03);
-        vec3 midCol  = vec3(1.65, 0.72, 0.12);
-        vec3 coreCol = vec3(2.2, 1.85, 1.15);
+        vec3 tipCol  = vec3(0.85, 0.18, 0.02);
+        vec3 midCol  = vec3(1.25, 0.52, 0.09);
+        vec3 coreCol = vec3(1.65, 1.25, 0.65);
 
-        vec3 col = mix(tipCol, midCol, smoothstep(0.18, 0.55, shape));
-        col = mix(col, coreCol, smoothstep(0.58, 0.92, shape) * (1.0 - p.y * 0.55));
+        vec3 col = mix(tipCol, midCol, smoothstep(0.18, 0.56, shape));
+        col = mix(col, coreCol, smoothstep(0.62, 0.94, shape) * (1.0 - p.y * 0.6));
 
-        gl_FragColor = vec4(col, clamp(shape * 1.15, 0.0, 1.0));
+        gl_FragColor = vec4(col, clamp(shape * 0.92, 0.0, 0.95));
       }
     `,
   });
 }
 
 /**
- * 3) PMREM 离屏极光雪夜环境反射生成器（让冰湖、车漆、湿雪公路真实映射极光与暖灯！）
- */
-export function buildNightEnvironmentMap(renderer: THREE.WebGLRenderer): THREE.Texture {
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-
-  const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0x060f1d);
-
-  // 冷蓝夜空天穹 + 翡翠极光带 + 地平线暖琥珀雪镇微光反射带
-  const sky = new THREE.Mesh(
-    new THREE.SphereGeometry(20, 24, 16),
-    new THREE.ShaderMaterial({
-      side: THREE.BackSide,
-      vertexShader: /* glsl */ `
-        varying vec3 vDir;
-        void main() {
-          vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        varying vec3 vDir;
-        void main() {
-          float y = vDir.y;
-          vec3 ground = vec3(0.06, 0.09, 0.15);
-          vec3 horizon = vec3(0.12, 0.22, 0.36);
-          vec3 zenith = vec3(0.02, 0.05, 0.12);
-
-          vec3 col = y < 0.0
-            ? mix(horizon, ground, clamp(-y * 3.0, 0.0, 1.0))
-            : mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.7));
-
-          // 翡翠极光反射带（倒映在冰湖与车漆引擎盖上极其高级）
-          float auroraBand = exp(-pow((y - 0.28) / 0.16, 2.0)) * smoothstep(-0.2, 0.8, -vDir.z);
-          col += vec3(0.16, 0.88, 0.65) * auroraBand * 0.85;
-
-          // 南侧圣诞小镇暖光反射带
-          float townGlow = exp(-pow((y - 0.04) / 0.14, 2.0)) * smoothstep(-0.1, 0.9, vDir.z);
-          col += vec3(0.95, 0.58, 0.24) * townGlow * 0.65;
-
-          // 柔和月光反射高光点
-          vec3 moonDir = normalize(vec3(-0.42, 0.38, -0.82));
-          float moon = pow(max(dot(normalize(vDir), moonDir), 0.0), 64.0);
-          col += vec3(1.1, 1.25, 1.5) * moon * 1.6;
-
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `,
-    }),
-  );
-  envScene.add(sky);
-
-  const rt = pmrem.fromScene(envScene, 0.04);
-  pmrem.dispose();
-  sky.geometry.dispose();
-  (sky.material as THREE.Material).dispose();
-  return rt.texture;
-}
-
-/**
- * 4) 自定义电影级调色 + 镜头暗角 + 极细动态胶片颗粒 + 轻微边缘色散 ShaderPass 配置
+ * 极克制物理摄影机镜头微调 Pass（在 OutputPass 完成 ACESFilmic 之后运行，不篡改真实 PBR 色准）
  */
 export const CinematicGradeShader = {
   uniforms: {
     tDiffuse: { value: null },
     uTime: { value: 0 },
-    uVignette: { value: 0.38 },
-    uGrain: { value: 0.022 },
+    uVignette: { value: 0.26 },
+    uGrain: { value: 0.012 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -246,34 +162,16 @@ export const CinematicGradeShader = {
     }
 
     void main() {
+      vec3 col = clamp(texture2D(tDiffuse, vUv).rgb, 0.0, 1.0);
       vec2 centered = vUv - 0.5;
       float dist = length(centered);
 
-      // 极克制的广角边缘光学色散（此时已经过 OutputPass 色调映射，全部通道严格在 [0,1] 安全区间）
-      vec2 caOffset = centered * dist * 0.0018;
-      float r = texture2D(tDiffuse, vUv + caOffset).r;
-      float g = texture2D(tDiffuse, vUv).g;
-      float b = texture2D(tDiffuse, vUv - caOffset).b;
-      vec3 col = clamp(vec3(r, g, b), 0.0, 1.0);
-
-      // 北欧深夜公路电影 Split Toning（冷青阴影 vs 暖琥珀高光）
-      float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      vec3 shadowTint = vec3(0.92, 0.96, 1.06);
-      vec3 highlightTint = vec3(1.05, 1.01, 0.94);
-      col = clamp(col * mix(shadowTint, highlightTint, smoothstep(0.18, 0.82, lum)), 0.0, 1.0);
-
-      // 柔和电影 S 曲线（在 [0,1] LDR 空间安全提纯对比度，绝不会产生负通道溢色）
-      vec3 sCurve = col * col * (3.0 - 2.0 * col);
-      col = mix(col, sCurve, 0.14);
-
-      // 柔和电影暗角
-      float vig = 1.0 - smoothstep(0.36, 0.94, dist) * uVignette;
+      // 极温和镜头暗角与细微去色带抖动，100% 尊重物理光色
+      float vig = 1.0 - smoothstep(0.42, 0.98, dist) * uVignette;
       col *= vig;
 
-      // 极细腻动态胶片颗粒（消除暗部天空渐变带）
-      float grain = (rand(vUv * 540.0 + fract(uTime * 13.7)) - 0.5) * uGrain;
+      float grain = (rand(vUv * 600.0 + fract(uTime * 11.3)) - 0.5) * uGrain;
       col = clamp(col + grain, 0.0, 1.0);
-
       gl_FragColor = vec4(col, 1.0);
     }
   `,
