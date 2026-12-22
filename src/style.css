@@ -450,10 +450,10 @@ body,
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
 }
 
-/* 打卡点互动按钮 */
+/* 打卡点互动按钮（紧贴顶部地标提示下方，绝不遮挡仪表盘、方向盘与主场景视野） */
 .interact-wrap {
   position: absolute;
-  bottom: 278px;
+  top: calc(max(12px, env(safe-area-inset-top)) + 118px);
   left: 50%;
   transform: translateX(-50%);
 }
@@ -1008,7 +1008,8 @@ body,
   }
 
   .interact-wrap {
-    bottom: 276px;
+    top: calc(max(10px, env(safe-area-inset-top)) + 142px);
+    bottom: auto;
   }
 }
 
@@ -1020,6 +1021,7 @@ body,
     display: none;
   }
   .interact-wrap {
-    bottom: 112px;
+    top: calc(max(8px, env(safe-area-inset-top)) + 96px);
+    bottom: auto;
   }
 }

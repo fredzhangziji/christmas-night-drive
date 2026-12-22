@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 
 /**
- * 物理写实雪地微晶闪烁 + 远景柔和低空寒雾（克制自然，绝不破坏真实照片 PBR 质感）
+ * 物理写实雪地低空湖谷薄雾（保留纯净照片级粉雪法线质感）
  */
 export function enhanceSnowGroundMaterial(
   mat: THREE.MeshStandardMaterial,
@@ -32,26 +32,143 @@ export function enhanceSnowGroundMaterial(
         '#include <common>',
         `#include <common>
         uniform float uTime;
-        varying vec3 vSnowWorldPos;
-
-        float sparkleHash(vec2 p) {
-          return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
-        }`,
+        varying vec3 vSnowWorldPos;`,
       )
       .replace(
         '#include <dithering_fragment>',
-        `// 柔和低空湖谷薄雾（保留纯净照片级粉雪法线质感，移除易显粗糙的方块闪点）
-        vec3 toCam = cameraPosition - vSnowWorldPos;
+        `vec3 toCam = cameraPosition - vSnowWorldPos;
         float camDist = length(toCam);
         float mistH = 1.0 - smoothstep(0.0, 3.6, vSnowWorldPos.y);
         float mistDist = smoothstep(26.0, 125.0, camDist);
-        vec3 mistCol = vec3(0.032, 0.056, 0.098);
+        vec3 mistCol = vec3(0.028, 0.052, 0.094);
         gl_FragColor.rgb = mix(gl_FragColor.rgb, mistCol, mistH * mistDist * 0.34);
 
         #include <dithering_fragment>`,
       );
   };
-  mat.customProgramCacheKey = () => 'photoreal-snow-v4';
+  mat.customProgramCacheKey = () => 'photoreal-snow-v5';
+}
+
+/**
+ * 冰湖径向自然霜雪岸线过渡 Shader：
+ * - 湖心呈现深邃黑镜冰面（带细微冰霜纹理），清晰倒映深蓝星空与栈桥暖灯
+ * - 靠岸区域用多频有机噪声打破机械正椭圆边缘，自然过渡为粗粝白霜冰壳并平滑羽化融入岸边雪坡！
+ */
+export function enhanceFrozenLakeMaterial(
+  mat: THREE.MeshPhysicalMaterial,
+  centerX: number,
+  centerZ: number,
+  radiusX: number,
+  radiusZ: number,
+): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uLakeCenter = { value: new THREE.Vector2(centerX, centerZ) };
+    shader.uniforms.uLakeRadius = { value: new THREE.Vector2(radiusX, radiusZ) };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vLakeWorldPos;`,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+        vec4 lakeWp = modelMatrix * vec4(transformed, 1.0);
+        vLakeWorldPos = lakeWp.xyz;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform vec2 uLakeCenter;
+        uniform vec2 uLakeRadius;
+        varying vec3 vLakeWorldPos;`,
+      )
+      .replace(
+        '#include <alphamap_fragment>',
+        `#include <alphamap_fragment>
+        vec2 lakeNorm = vec2(
+          (vLakeWorldPos.x - uLakeCenter.x) / uLakeRadius.x,
+          (vLakeWorldPos.z - uLakeCenter.y) / uLakeRadius.y
+        );
+        float lakeD = length(lakeNorm);
+        float shoreWave =
+          sin(vLakeWorldPos.x * 0.13 + vLakeWorldPos.z * 0.09) * 0.042 +
+          cos(vLakeWorldPos.x * 0.27 - vLakeWorldPos.z * 0.22) * 0.025 +
+          sin(vLakeWorldPos.x * 0.54 + vLakeWorldPos.z * 0.43) * 0.012;
+        float effLakeD = lakeD + shoreWave;
+
+        float centerFrost = smoothstep(0.45, 0.96, 0.5 + 0.5 * sin(vLakeWorldPos.x * 0.18 + cos(vLakeWorldPos.z * 0.14) * 1.4) * cos(vLakeWorldPos.z * 0.16));
+        float shoreFrost = smoothstep(0.73, 0.95, effLakeD);
+        float shoreAlpha = 1.0 - smoothstep(0.87, 1.02, effLakeD);
+        float lakeFrostMix = clamp(shoreFrost * 0.88 + centerFrost * 0.12, 0.0, 1.0);
+
+        // 岸边积雪冰壳色调柔和接近周围雪坡
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.44, 0.54, 0.66), lakeFrostMix * 0.85);
+        diffuseColor.a *= shoreAlpha;
+        if (diffuseColor.a < 0.015) discard;`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, 0.88, lakeFrostMix);`,
+      )
+      .replace(
+        '#include <metalnessmap_fragment>',
+        `#include <metalnessmap_fragment>
+        metalnessFactor *= (1.0 - shoreFrost * 0.9);`,
+      );
+  };
+  mat.customProgramCacheKey = () => 'photoreal-frozen-lake-shore-v1';
+}
+
+/**
+ * 物理世界空间顶面积雪覆霜 Shader（用于 Poly Haven 扫描岩石 rock_07 与树桩 tree_stump_01）：
+ * 仅在朝上的表面依据世界法线 Y 分量与细微噪声自然覆上一层冷白积雪，彻底融入冬夜雪景！
+ */
+export function addSnowDustingToMaterial(mat: THREE.MeshStandardMaterial, strength = 0.82): void {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uSnowDustStrength = { value: strength };
+
+    shader.vertexShader = shader.vertexShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vDustWorldNormal;
+        varying vec3 vDustWorldPos;`,
+      )
+      .replace(
+        '#include <worldpos_vertex>',
+        `#include <worldpos_vertex>
+        vDustWorldNormal = normalize(mat3(modelMatrix) * objectNormal);
+        vDustWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`,
+      );
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        uniform float uSnowDustStrength;
+        varying vec3 vDustWorldNormal;
+        varying vec3 vDustWorldPos;`,
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        float dustUp = clamp(normalize(vDustWorldNormal).y, 0.0, 1.0);
+        float dustNoise = 0.5 + 0.5 * sin(vDustWorldPos.x * 3.8 + vDustWorldPos.z * 2.9) * cos(vDustWorldPos.z * 4.4 - vDustWorldPos.x * 2.3);
+        float snowDustMask = smoothstep(0.46, 0.78, dustUp + (dustNoise - 0.5) * 0.22) * uSnowDustStrength;
+        diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.68, 0.76, 0.86), snowDustMask);`,
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        roughnessFactor = mix(roughnessFactor, 0.92, snowDustMask * 0.85);`,
+      );
+  };
+  mat.customProgramCacheKey = () => `photoreal-snow-dust-${strength.toFixed(2)}`;
 }
 
 /**
@@ -113,7 +230,7 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
         float n2 = fbm(vec2(p.x * 8.4 + 3.7, p.y * 6.2 - uTime * 3.8));
         float turb = n1 * 0.62 + n2 * 0.38;
 
-        float width = mix(0.82, 0.06, pow(p.y, 0.8));
+        float width = mix(0.82, 0.06, pow(max(0.0, p.y), 0.8));
         float radial = 1.0 - smoothstep(width * 0.2, width, abs(dx + (turb - 0.5) * 0.55 * p.y));
         float vertical = smoothstep(0.0, 0.16, p.y) * smoothstep(1.0, 0.15, p.y + (turb - 0.44) * 0.46);
         float shape = radial * vertical * (0.5 + turb * 0.85);
@@ -140,8 +257,8 @@ export const CinematicGradeShader = {
   uniforms: {
     tDiffuse: { value: null },
     uTime: { value: 0 },
-    uVignette: { value: 0.26 },
-    uGrain: { value: 0.012 },
+    uVignette: { value: 0.24 },
+    uGrain: { value: 0.011 },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -166,7 +283,6 @@ export const CinematicGradeShader = {
       vec2 centered = vUv - 0.5;
       float dist = length(centered);
 
-      // 极温和镜头暗角与细微去色带抖动，100% 尊重物理光色
       float vig = 1.0 - smoothstep(0.42, 0.98, dist) * uVignette;
       col *= vig;
 

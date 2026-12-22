@@ -159,9 +159,9 @@ export class ChristmasNightEngine {
       onProgress?.(pct, stage);
     });
 
-    // 真实星空银河 HDRI 驱动全场景物理环境光反射（IBL）；背景改用超锐度深邃午夜星空穹顶，彻底告别 1k HDRI 放大雾斑
+    // 真实星空银河 HDRI 驱动全场景物理环境光反射（深蓝校准版）；背景用超锐度午夜星空穹顶
     this.scene.environment = assets.nightEnvMap;
-    this.scene.environmentIntensity = 0.85;
+    this.scene.environmentIntensity = 0.92;
     this.scene.background = new THREE.Color(0x040812);
 
     // 严格物理克制月光（深沉圣诞寒夜基调，突出暖灯与车头大灯戏剧张力）
@@ -183,7 +183,7 @@ export class ChristmasNightEngine {
     this.moonLight.shadow.normalBias = 0.035;
     this.scene.add(this.moonLight, this.moonLight.target);
 
-    onProgress?.(95, '正在布置 260 棵写实冷杉林、北欧小镇与真实暖炉木屋…');
+    onProgress?.(95, '正在布置 340+ 棵多形态写实冷杉林、北欧立体木屋与冰湖岩岸…');
     await nextPaintFrame();
     this.town = new TownWorld(this.scene, assets);
 
@@ -239,6 +239,19 @@ export class ChristmasNightEngine {
       discoverNearby: () => this.interactWithNearbyLandmark(),
       launchFirework: () => this.launchFirework(),
       summonSanta: () => this.summonSanta(),
+      setSteer: (s: number) => {
+        this.input.steer = s;
+      },
+      setGas: (g: number) => {
+        this.input.gas = g;
+      },
+      getCarDebug: () => ({
+        steerAngle: this.car.steerAngle,
+        heading: this.car.heading,
+        speed: this.car.forwardSpeed,
+        x: this.car.position.x,
+        z: this.car.position.z,
+      }),
     };
 
     return this.initDurationMs;

@@ -33,6 +33,8 @@ export interface LoadedAssets {
     woodTable: THREE.Group;
     oilLamp: THREE.Group;
     coffeeMug: THREE.Group;
+    rock: THREE.Group;
+    stump: THREE.Group;
   };
 }
 
@@ -62,7 +64,7 @@ export async function loadAllRealisticAssets(
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const texLoader = new THREE.TextureLoader();
   const rgbeLoader = new RGBELoader();
-  // 以 FloatType 加载以便精准清洗 NaN/Inf 及过曝太阳像素，彻底杜绝 HalfFloat Bloom 黑屏！
+  // 以 FloatType 加载以便精准清洗 NaN/Inf 与校准午夜深蓝 IBL 色调，彻底杜绝 HalfFloat Bloom 黑屏与灰白湖面！
   rgbeLoader.setDataType(THREE.FloatType);
 
   const dracoLoader = new DRACOLoader();
@@ -70,7 +72,7 @@ export async function loadAllRealisticAssets(
   const gltfLoader = new GLTFLoader();
   gltfLoader.setDRACOLoader(dracoLoader);
 
-  const totalTasks = 24;
+  const totalTasks = 21;
   let completed = 0;
 
   const track = <T>(p: Promise<T>, label: string): Promise<T> =>
@@ -92,9 +94,9 @@ export async function loadAllRealisticAssets(
     clampS = false,
   ): Promise<PhotoPBRSet> => {
     const [map, normalMap, armMap] = await Promise.all([
-      loadTex(`./assets/textures/${dir}/diff.jpg`, rx, ry, true, clampS),
-      loadTex(`./assets/textures/${dir}/nor.jpg`, rx, ry, false, clampS),
-      loadTex(`./assets/textures/${dir}/arm.jpg`, rx, ry, false, clampS),
+      loadTex(`./assets/textures/${dir}/diff.webp`, rx, ry, true, clampS),
+      loadTex(`./assets/textures/${dir}/nor.webp`, rx, ry, false, clampS),
+      loadTex(`./assets/textures/${dir}/arm.webp`, rx, ry, false, clampS),
     ]);
     completed++;
     const pct = Math.min(92, Math.round(10 + (completed / totalTasks) * 82));
@@ -157,9 +159,9 @@ export async function loadAllRealisticAssets(
     return root;
   };
 
-  onProgress?.(10, '正在加载真实星空夜空 HDRI 与照片扫描 PBR 材质…');
+  onProgress?.(10, '正在加载极速压缩 WebP 照片材质与 Draco 写实 3D 模型…');
 
-  // 并行加载所有真实 HDRI、照片扫描 PBR 贴图与写实 3D 模型
+  // 并行加载所有真实 HDRI、WebP 照片扫描 PBR 纹理与 Draco 压缩写实 3D 模型
   const [
     rawHdri,
     snow,
@@ -180,6 +182,8 @@ export async function loadAllRealisticAssets(
     woodTable,
     oilLamp,
     coffeeMug,
+    rock,
+    stump,
   ] = await Promise.all([
     track(rgbeLoader.loadAsync('./assets/hdri/night_sky_1k.hdr'), '真实夜空物理 HDRI 已加载'),
     loadPBR('snow_02', 42, 42, '照片级粉雪 PBR 材质已就绪'),
@@ -189,7 +193,7 @@ export async function loadAllRealisticAssets(
     loadPBR('castle_wall_slates', 3, 3, '天然石材 PBR 材质已就绪'),
     loadPBR('pine_bark', 2, 3, '欧洲红松树皮 PBR 材质已就绪'),
     track(
-      texLoader.loadAsync('./assets/textures/foliage/spruce_branch.png').then((t) => {
+      texLoader.loadAsync('./assets/textures/foliage/spruce_branch.webp').then((t) => {
         t.colorSpace = THREE.SRGBColorSpace;
         t.anisotropy = Math.min(8, maxAniso);
         return t;
@@ -197,7 +201,7 @@ export async function loadAllRealisticAssets(
       '冷杉覆雪针叶卡片已就绪',
     ),
     track(
-      texLoader.loadAsync('./assets/textures/foliage/xmas_branch.png').then((t) => {
+      texLoader.loadAsync('./assets/textures/foliage/xmas_branch.webp').then((t) => {
         t.colorSpace = THREE.SRGBColorSpace;
         t.anisotropy = Math.min(8, maxAniso);
         return t;
@@ -205,35 +209,48 @@ export async function loadAllRealisticAssets(
       '写实圣诞树枝叶贴图已就绪',
     ),
     track(
-      texLoader.loadAsync('./assets/textures/nordic_window.jpg').then((t) => {
+      texLoader.loadAsync('./assets/textures/nordic_window.webp').then((t) => {
         t.colorSpace = THREE.SRGBColorSpace;
         t.anisotropy = Math.min(8, maxAniso);
         return t;
       }),
       '北欧暖光冰霜木窗贴图已就绪',
     ),
-    loadModel('./assets/models/ferrari.glb', '写实汽车与真皮驾驶舱模型已加载'),
-    loadModel(
-      './assets/models/scandinavian_masonry_heater/scandinavian_masonry_heater_1k.gltf',
-      '斯堪的纳维亚真实暖炉模型已加载',
-    ),
-    loadModel('./assets/models/stone_fire_pit/stone_fire_pit_1k.gltf', '天然石砌篝火坑模型已加载'),
-    loadModel('./assets/models/street_lamp_01/street_lamp_01_1k.gltf', '欧式铸铁路灯模型已加载'),
-    loadModel('./assets/models/Lantern_01/Lantern_01_1k.gltf', '古董黄铜灯笼模型已加载'),
-    loadModel('./assets/models/Rockingchair_01/Rockingchair_01_1k.gltf', '古董实木摇椅模型已加载'),
-    loadModel('./assets/models/WoodenTable_02/WoodenTable_02_1k.gltf', '乡村实木茶桌模型已加载'),
-    loadModel('./assets/models/vintage_oil_lamp/vintage_oil_lamp_1k.gltf', '古董铜制油灯模型已加载'),
-    loadModel('./assets/models/coffeeMug.glb', '陶瓷咖啡杯模型已加载'),
+    loadModel('./assets/models/ferrari.glb', '写实汽车与碳纤维真皮驾驶舱已加载'),
+    loadModel('./assets/models/scandinavian_masonry_heater.glb', '斯堪的纳维亚真实暖炉已加载'),
+    loadModel('./assets/models/stone_fire_pit.glb', '天然石砌篝火坑已加载'),
+    loadModel('./assets/models/street_lamp_01.glb', '欧式铸铁路灯已加载'),
+    loadModel('./assets/models/Lantern_01.glb', '古董黄铜灯笼已加载'),
+    loadModel('./assets/models/Rockingchair_01.glb', '古董实木摇椅已加载'),
+    loadModel('./assets/models/WoodenTable_02.glb', '乡村实木茶桌已加载'),
+    loadModel('./assets/models/vintage_oil_lamp.glb', '古董铜制油灯已加载'),
+    loadModel('./assets/models/coffeeMug.glb', '陶瓷咖啡杯已加载'),
+    loadModel('./assets/models/rock_07.glb', '北欧冰湖天然岩石已加载'),
+    loadModel('./assets/models/tree_stump_01.glb', '林间覆雪古树桩已加载'),
   ]);
 
-  // 清洗 HDR 浮点像素：将所有 NaN/Inf 或过曝极值安全钳制到 [0, 8.0]，彻底根治 UnrealBloomPass 黑屏
-  onProgress?.(94, '正在烘焙真实星空 HDRI 物理环境光贴图…');
+  // 清洗 HDR 浮点像素并压暗灰白地平线辉光、微调深邃午夜蓝偏色，让冰湖与车漆反射清冷深蓝星空而非亮灰水银！
+  onProgress?.(94, '正在烘焙深邃午夜星空物理环境光贴图…');
   const hdrData = rawHdri.image?.data as Float32Array | undefined;
-  if (hdrData) {
-    for (let i = 0; i < hdrData.length; i++) {
-      const v = hdrData[i];
-      if (!Number.isFinite(v) || v < 0) hdrData[i] = 0;
-      else if (v > 8.0) hdrData[i] = 8.0;
+  const hdrW = rawHdri.image?.width ?? 0;
+  const hdrH = rawHdri.image?.height ?? 0;
+  if (hdrData && hdrW > 0 && hdrH > 0) {
+    const rgbTint = [0.74, 0.88, 1.18];
+    for (let y = 0; y < hdrH; y++) {
+      const v = y / Math.max(1, hdrH - 1);
+      const horizonDist = Math.abs(v - 0.5);
+      const horizonDamper = 0.48 + 0.52 * THREE.MathUtils.smoothstep(horizonDist, 0.02, 0.24);
+      const energyScale = 0.56 * horizonDamper;
+      for (let x = 0; x < hdrW; x++) {
+        const idx = (y * hdrW + x) * 4;
+        for (let c = 0; c < 3; c++) {
+          let val = hdrData[idx + c];
+          if (!Number.isFinite(val) || val < 0) val = 0;
+          else if (val > 6.5) val = 6.5;
+          hdrData[idx + c] = val * energyScale * rgbTint[c];
+        }
+        hdrData[idx + 3] = 1.0;
+      }
     }
     rawHdri.needsUpdate = true;
   }
@@ -268,6 +285,8 @@ export async function loadAllRealisticAssets(
       woodTable,
       oilLamp,
       coffeeMug,
+      rock,
+      stump,
     },
   };
 }
