@@ -1,4 +1,5 @@
 import QRCode from 'qrcode';
+import type { ShareBlessing } from '../types';
 
 export interface PostcardOptions {
   sceneCanvas: HTMLCanvasElement;
@@ -7,6 +8,9 @@ export interface PostcardOptions {
   nickname: string;
   discoveredCount: number;
   totalLandmarks: number;
+  shareUrl?: string;
+  clockText?: string;
+  customBlessing?: ShareBlessing | null;
 }
 
 /**
@@ -86,15 +90,16 @@ export async function generateChristmasPostcard(opts: PostcardOptions): Promise<
     photoW * 0.72,
   );
   vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, 'rgba(3, 8, 16, 0.48)');
+  vig.addColorStop(1, 'rgba(3, 8, 16, 0.46)');
   ctx.fillStyle = vig;
   ctx.fillRect(photoX, photoY, photoW, photoH);
 
-  // 照片右下角胶片风日期戳
-  ctx.fillStyle = 'rgba(255, 198, 118, 0.9)';
-  ctx.font = '600 22px ui-monospace, monospace';
+  // 照片右下角胶片风日期时间戳（同步实时游戏零点时钟）
+  const clockStamp = opts.clockText && opts.clockText.trim() ? opts.clockText.trim() : '23:45';
+  ctx.fillStyle = 'rgba(255, 198, 118, 0.92)';
+  ctx.font = '600 22px ui-monospace, SFMono-Regular, Menlo, monospace';
   ctx.textAlign = 'right';
-  ctx.fillText('2026 · 12 · 24  23:45', photoX + photoW - 22, photoY + photoH - 22);
+  ctx.fillText(`2026 · 12 · 24  ${clockStamp}`, photoX + photoW - 22, photoY + photoH - 22);
   ctx.restore();
 
   // 照片细金描边
@@ -105,16 +110,22 @@ export async function generateChristmasPostcard(opts: PostcardOptions): Promise<
   ctx.stroke();
 
   // 文案区域
+  const custom = opts.customBlessing;
+  const hasCustom = Boolean(custom && (custom.to.trim() || custom.msg.trim()));
+
   ctx.textAlign = 'left';
   ctx.fillStyle = '#ffe1a8';
   ctx.font = '700 40px "PingFang SC", "Noto Sans SC", sans-serif';
-  ctx.fillText(`雪夜驰行 · ${opts.locationTitle}`, 62, 774);
+  ctx.fillText(`雪夜驰行 · ${opts.locationTitle}`, 62, 774, W - 124);
 
-  // 祝福语自动换行
+  // 祝福语自动换行（优先渲染专属定制祝福）
   ctx.fillStyle = '#d8e6f5';
   ctx.font = '400 26px "PingFang SC", "Noto Sans SC", sans-serif';
   const maxTextW = W - 124;
-  const lines = wrapText(ctx, `“${opts.blessing}”`, maxTextW);
+  const blessingCopy = hasCustom && custom
+    ? `致 ${custom.to.trim() || '你'}：“${custom.msg.trim() || opts.blessing}”`
+    : `“${opts.blessing}”`;
+  const lines = wrapText(ctx, blessingCopy, maxTextW);
   let textY = 834;
   for (const line of lines.slice(0, 3)) {
     ctx.fillText(line, 62, textY);
@@ -129,20 +140,29 @@ export async function generateChristmasPostcard(opts: PostcardOptions): Promise<
   ctx.stroke();
 
   // 左下角署名与邀请语
-  const signer = opts.nickname.trim() ? `From ${opts.nickname.trim()}` : 'From 圣诞夜的雪谷旅人';
+  const signerName = (hasCustom && custom?.from?.trim()) || opts.nickname.trim();
+  const signer = signerName ? `From ${signerName}` : 'From 圣诞夜的雪谷旅人';
   ctx.fillStyle = '#f5ca7d';
   ctx.font = '600 26px "PingFang SC", "Noto Sans SC", sans-serif';
-  ctx.fillText(signer, 62, 1036);
+  ctx.fillText(signer, 62, 1036, W - 300);
 
   ctx.fillStyle = '#97b2cf';
   ctx.font = '400 21px "PingFang SC", "Noto Sans SC", sans-serif';
   ctx.fillText('长按识别右侧二维码，微信直接打开', 62, 1084);
-  ctx.fillText('一起来雪夜开车兜风、踩雪散步、看极光烟花', 62, 1118);
+  ctx.fillText(
+    hasCustom
+      ? '打开专属雪夜祝福，零点星空为你点亮'
+      : '一起来雪夜开车兜风、踩雪散步、看极光烟花',
+    62,
+    1118,
+  );
 
-  // 右下角游戏链接二维码
-  const shareUrl = window.location.href.split('#')[0];
+  // 右下角游戏链接二维码（定制祝福时自动编码专属祝福链接）
+  const qrUrl = opts.shareUrl && opts.shareUrl.trim()
+    ? opts.shareUrl.trim()
+    : window.location.href.split('#')[0];
   try {
-    const qrDataUrl = await QRCode.toDataURL(shareUrl, {
+    const qrDataUrl = await QRCode.toDataURL(qrUrl, {
       width: 148,
       margin: 1,
       color: {

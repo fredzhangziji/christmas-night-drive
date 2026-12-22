@@ -309,6 +309,7 @@ export class DashboardTexture {
   ctx: CanvasRenderingContext2D;
   texture: THREE.CanvasTexture;
   private lastDrawTime = -1;
+  private lastClockText = '23:40';
 
   constructor() {
     const [canvas, ctx] = makeCanvas(1024, 320);
@@ -317,7 +318,7 @@ export class DashboardTexture {
     this.texture = new THREE.CanvasTexture(canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.anisotropy = 4;
-    this.update(0, 'road', 'high', true, 'FM 12.24 八音盒', 0, false, true);
+    this.update(0, 'road', 'high', true, 'FM 12.24 八音盒', 0, false, true, '23:40');
   }
 
   update(
@@ -329,9 +330,12 @@ export class DashboardTexture {
     elapsed: number,
     reversing: boolean,
     force = false,
+    clockText = '23:40',
   ): void {
-    if (!force && elapsed - this.lastDrawTime < 0.055) return;
+    const safeClock = clockText && clockText.trim() ? clockText.trim() : '23:40';
+    if (!force && safeClock === this.lastClockText && elapsed - this.lastDrawTime < 0.055) return;
     this.lastDrawTime = elapsed;
+    this.lastClockText = safeClock;
 
     const ctx = this.ctx;
     ctx.clearRect(0, 0, 1024, 320);
@@ -363,9 +367,9 @@ export class DashboardTexture {
     ctx.fillStyle = wiperOn ? '#8ef5d4' : '#505c6e';
     ctx.fillText(wiperOn ? '● 雨刮 AUTO' : '○ 雨刮 OFF', 60, 200);
 
-    ctx.fillStyle = '#89a5c2';
+    ctx.fillStyle = safeClock === '00:00' ? '#ffd98a' : '#89a5c2';
     ctx.font = '500 22px ui-monospace, monospace';
-    ctx.fillText('-7°C · 12/24 23:45', 60, 246);
+    ctx.fillText(`-7°C · 12/24 ${safeClock}`, 60, 246);
 
     // ===== 2) 正中圆形超跑主表盘（严丝合缝贴合原车中央圆形表圈！）=====
     const cx = 512;

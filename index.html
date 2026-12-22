@@ -22,6 +22,9 @@
       <!-- 挡风玻璃霜雪屏幕空间叠加层（仅车内视角生效） -->
       <canvas id="windshield-overlay" aria-hidden="true"></canvas>
 
+      <!-- 快门闪光反馈层 -->
+      <div id="shutter-flash" class="shutter-flash hidden" aria-hidden="true"></div>
+
       <!-- 程序化电影世界启动加载屏（实时渲染构建进度提示） -->
       <div id="loading-overlay" class="overlay-screen loading-screen">
         <div class="loading-card">
@@ -43,16 +46,24 @@
         <div class="intro-card">
           <div class="intro-badge">CHRISTMAS EVE · MIDNIGHT DRIVE</div>
           <h1 class="intro-title">雪夜驰行</h1>
+
+          <!-- 好友分享的专属圣诞祝福贺卡（含 ?to=&msg= 参数时显示） -->
+          <div id="intro-blessing-card" class="intro-blessing-card hidden">
+            <div class="intro-blessing-tag">💌 收到一封圣诞雪夜祝福</div>
+            <div id="intro-blessing-main" class="intro-blessing-main"></div>
+            <div id="intro-blessing-from" class="intro-blessing-from hidden"></div>
+          </div>
+
           <p class="intro-subtitle">
             在圣诞夜的北欧雪谷，点亮车灯沿环湖雪路驰行。<br />
-            随时下车踩雪散步、走上极光栈桥，或推门进暖炉小屋听雪。
+            送圣诞礼物、堆雪人、围炉烤火，等待 00:00 跨年钟声与极光烟花。
           </p>
 
           <div class="intro-features">
             <span>🚗 第一视角驾驶舱</span>
-            <span>❄️ 冰湖漂移与雪山观景</span>
-            <span>🏠 步入式暖炉木屋</span>
-            <span>✨ 5 处雪夜打卡</span>
+            <span>🎁 派送圣诞礼物</span>
+            <span>⛄ 雪地堆雪人</span>
+            <span>📸 滤镜拍照明信片</span>
           </div>
 
           <label class="nickname-field">
@@ -79,57 +90,73 @@
 
       <!-- 游戏内极简 HUD -->
       <div id="hud" class="hud hidden">
-        <!-- 顶部栏：罗盘 + 进度 + 功能图标 -->
-        <header class="hud-top">
-          <div class="hud-top-left">
-            <button id="landmarks-btn" class="pill-btn" type="button" title="查看雪夜打卡点">
-              <span class="pill-icon">✨</span>
-              <span id="landmark-progress">0 / 5</span>
-            </button>
-            <div class="compass-bar" aria-label="方位罗盘">
-              <div id="compass-track" class="compass-track"></div>
-              <div class="compass-needle"></div>
+        <!-- 顶部整体垂直容器：顶部栏 + 顶部居中栈（彻底消除任何重叠） -->
+        <div class="hud-top-area">
+          <header class="hud-top">
+            <div class="hud-top-left">
+              <div class="hud-status-pills">
+                <button id="landmarks-btn" class="pill-btn" type="button" title="查看雪夜打卡点">
+                  <span class="pill-icon">✨</span>
+                  <span id="landmark-progress">0 / 5</span>
+                </button>
+                <div id="clock-pill" class="status-pill clock-pill" title="圣诞夜零点倒计时">
+                  <span id="clock-icon">🕰️</span>
+                  <span id="clock-text">23:40</span>
+                </div>
+                <div id="gift-pill" class="status-pill gift-pill hidden" title="圣诞礼物派送进度">
+                  <span>🎁</span>
+                  <span id="gift-progress">0/4</span>
+                </div>
+              </div>
+              <div class="compass-bar" aria-label="方位罗盘">
+                <div id="compass-track" class="compass-track"></div>
+                <div class="compass-needle"></div>
+              </div>
             </div>
+
+            <div class="hud-top-right">
+              <button id="weather-btn" class="icon-btn" type="button" title="切换雪夜天气">
+                <span id="weather-icon">❄️</span>
+                <span id="weather-label" class="icon-label">小雪</span>
+              </button>
+              <button id="firework-btn" class="icon-btn" type="button" title="放烟花 (F)">
+                <span>🎇</span>
+                <span class="icon-label">烟花</span>
+              </button>
+              <button id="postcard-btn" class="icon-btn" type="button" title="进入实时拍照模式 (P)">
+                <span>📸</span>
+                <span class="icon-label">拍照</span>
+              </button>
+              <button id="share-btn" class="icon-btn share-accent-btn" type="button" title="定制专属祝福链接送好友">
+                <span>💌</span>
+                <span class="icon-label">送祝福</span>
+              </button>
+              <button id="radio-btn" class="icon-btn" type="button" title="切换车载电台 (M)">
+                <span>📻</span>
+                <span id="radio-label" class="icon-label">八音盒</span>
+              </button>
+              <button id="settings-btn" class="icon-btn" type="button" title="画质与操作说明">
+                <span>⚙️</span>
+              </button>
+            </div>
+          </header>
+
+          <!-- 顶部居中垂直弹性栈：地点横幅 → 互动按钮 → 轻量 Toast（零重叠） -->
+          <div id="top-center-stack" class="top-center-stack">
+            <div id="location-banner" class="location-banner hidden">
+              <div id="location-title" class="location-title"></div>
+              <div id="location-sub" class="location-sub"></div>
+            </div>
+
+            <div id="interact-wrap" class="interact-wrap hidden">
+              <button id="interact-btn" class="interact-btn" type="button">
+                <span class="interact-pulse"></span>
+                <span id="interact-text">✨ 点亮打卡点</span>
+              </button>
+            </div>
+
+            <div id="toast-bar" class="toast-bar hidden" role="status" aria-live="polite"></div>
           </div>
-
-          <div class="hud-top-right">
-            <button id="weather-btn" class="icon-btn" type="button" title="切换雪夜天气">
-              <span id="weather-icon">❄️</span>
-              <span id="weather-label" class="icon-label">小雪</span>
-            </button>
-            <button id="firework-btn" class="icon-btn" type="button" title="放烟花 (F)">
-              <span>🎇</span>
-              <span class="icon-label">烟花</span>
-            </button>
-            <button id="postcard-btn" class="icon-btn" type="button" title="定格圣诞明信片 (P)">
-              <span>📸</span>
-              <span class="icon-label">明信片</span>
-            </button>
-            <button id="radio-btn" class="icon-btn" type="button" title="切换车载电台 (M)">
-              <span>📻</span>
-              <span id="radio-label" class="icon-label">八音盒</span>
-            </button>
-            <button id="settings-btn" class="icon-btn" type="button" title="画质与操作说明">
-              <span>⚙️</span>
-            </button>
-          </div>
-        </header>
-
-        <!-- 状态与地点提示横幅 -->
-        <div id="location-banner" class="location-banner hidden">
-          <div id="location-title" class="location-title"></div>
-          <div id="location-sub" class="location-sub"></div>
-        </div>
-
-        <!-- 中心微弱提示（打卡靠近 / 室内提示 / 冰面提示） -->
-        <div id="toast-bar" class="toast-bar hidden"></div>
-
-        <!-- 打卡点靠近互动按钮 -->
-        <div id="interact-wrap" class="interact-wrap hidden">
-          <button id="interact-btn" class="interact-btn" type="button">
-            <span class="interact-pulse"></span>
-            <span id="interact-text">✨ 点亮打卡点</span>
-          </button>
         </div>
 
         <!-- 驾驶模式底部控制 -->
@@ -192,20 +219,74 @@
           </div>
 
           <div class="walk-right">
-            <button id="sprint-btn" class="mini-toggle" type="button" title="小跑 (Shift)">
-              🏃 轻跑
+            <button id="exit-campfire-btn" class="mode-switch-btn campfire-exit-btn hidden" type="button">
+              🔥 起身离开篝火
             </button>
-            <button id="enter-car-btn" class="mode-switch-btn primary-mode" type="button" title="回到车里 (E)">
-              🚗 回到车里
-            </button>
+            <div id="snow-play-bar" class="snow-play-bar hidden" aria-label="雪地玩耍互动">
+              <button id="snowman-btn" class="snow-pill-btn" type="button" title="堆雪人 (B)">
+                ⛄ 堆雪人
+              </button>
+              <button id="snow-angel-btn" class="snow-pill-btn" type="button" title="印雪天使">
+                ❄️ 雪天使
+              </button>
+              <button id="snowball-btn" class="snow-pill-btn" type="button" title="丢雪球 (G)">
+                ⚪ 丢雪球
+              </button>
+            </div>
+            <div class="walk-action-row">
+              <button id="sprint-btn" class="mini-toggle" type="button" title="小跑 (Shift)">
+                🏃 轻跑
+              </button>
+              <button id="enter-car-btn" class="mode-switch-btn primary-mode" type="button" title="回到车里 (E)">
+                🚗 回到车里
+              </button>
+            </div>
           </div>
         </div>
 
         <!-- 桌面键盘快捷提示 -->
         <div id="desktop-hint" class="desktop-hint">
-          WASD 驾驶/散步 · 拖拽画面环顾 · E 上下车 · L 车灯 · R 雨刮 · M 电台 · F 烟花 · P 明信片
+          WASD 驾驶/散步 · 拖拽环顾 · Space 互动 · E 上下车 · B 堆雪人 · G 雪球 · F 烟花 · P 拍照
         </div>
       </div>
+
+      <!-- 实时拍照模式纯净取景器 UI -->
+      <div id="photo-mode-ui" class="photo-mode-ui hidden" aria-label="实时拍照模式">
+        <div class="photo-viewfinder-frame" aria-hidden="true">
+          <span class="vf-corner tl"></span>
+          <span class="vf-corner tr"></span>
+          <span class="vf-corner bl"></span>
+          <span class="vf-corner br"></span>
+        </div>
+
+        <div class="photo-top-bar">
+          <span class="photo-mode-badge">📸 实景取景器 · 拖拽环绕构图 · 滚轮缩放</span>
+          <button id="photo-exit-btn" class="photo-exit-btn" type="button">✕ 退出拍照</button>
+        </div>
+
+        <div class="photo-bottom-bar">
+          <div id="photo-filter-chips" class="photo-filter-chips" role="radiogroup" aria-label="实时滤镜">
+            <button data-filter="none" class="filter-chip active" type="button">原色</button>
+            <button data-filter="warm_film" class="filter-chip" type="button">暖胶片</button>
+            <button data-filter="nordic_cold" class="filter-chip" type="button">北欧冷蓝</button>
+            <button data-filter="vintage_gold" class="filter-chip" type="button">复古金</button>
+          </div>
+
+          <div class="photo-controls-row">
+            <div class="photo-zoom-group" aria-label="镜头缩放">
+              <button id="photo-zoom-out" class="photo-zoom-btn" type="button" aria-label="拉远镜头">−</button>
+              <span class="photo-zoom-label">变焦</span>
+              <button id="photo-zoom-in" class="photo-zoom-btn" type="button" aria-label="拉近镜头">+</button>
+            </div>
+            <button id="photo-shutter-btn" class="photo-shutter-btn" type="button">
+              📸 拍摄生成明信片
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ?debug=1 真机性能监控条 -->
+      <div id="debug-perf-hud" class="debug-perf-hud hidden" aria-label="实时性能统计"></div>
 
       <!-- 打卡清单弹窗 -->
       <div id="landmarks-modal" class="modal-backdrop hidden">
@@ -259,9 +340,81 @@
             </div>
             <button id="summon-santa-btn" class="mini-toggle" type="button">🛷 召唤雪橇</button>
           </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-name">零点跨年盛典预览</div>
+              <div class="setting-sub">立即敲响零点钟声、点亮圣诞巨树与夜空祝福</div>
+            </div>
+            <button id="trigger-midnight-btn" class="mini-toggle midnight-preview-btn" type="button">
+              🔔 提前体验零点跨年盛典
+            </button>
+          </div>
           <div class="controls-guide">
-            <div><strong>手机操控：</strong>开车点左右转向+油门，中上部划屏看窗外；下车用左下摇杆散步、右侧划屏转头。</div>
-            <div><strong>电脑操控：</strong>WASD/方向键移动，鼠标拖拽环顾，E 上下车，L 切车灯，R 切雨刮，V 切舱内/纯净视角，M 切电台，F 放烟花，P 拍明信片。</div>
+            <div><strong>手机操控：</strong>开车点左右转向+油门，中上部划屏看窗外；下车用左下摇杆散步、右下按钮堆雪人/雪天使/丢雪球，右侧划屏转头。</div>
+            <div><strong>电脑操控：</strong>WASD/方向键移动，鼠标拖拽环顾，Space/Enter 互动，E 上下车，B 堆雪人，G 丢雪球，L 车灯，R 雨刮，V 舱内视角，M 电台，F 烟花，P 拍照模式。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 定制专属圣诞祝福分享弹窗 -->
+      <div id="share-modal" class="modal-backdrop hidden">
+        <div class="modal-card compact share-modal-card">
+          <div class="modal-header">
+            <h2>💌 定制你的专属圣诞祝福</h2>
+            <button id="close-share" class="close-x" type="button" aria-label="关闭">✕</button>
+          </div>
+          <p class="modal-desc">
+            写下一句圣诞祝福生成专属链接。对方点开即见金色贺卡，零点钟声响起时，这段祝福还将点亮整片圣诞夜空。
+          </p>
+          <div class="share-form">
+            <label class="share-field">
+              <span>送给谁</span>
+              <input
+                id="share-to-input"
+                type="text"
+                maxlength="16"
+                placeholder="例如：阿远 / 最好的朋友"
+                autocomplete="off"
+              />
+            </label>
+            <label class="share-field">
+              <span>一句圣诞祝福</span>
+              <input
+                id="share-msg-input"
+                type="text"
+                maxlength="48"
+                placeholder="例如：圣诞快乐，愿今夜雪光温暖你"
+                autocomplete="off"
+              />
+            </label>
+            <label class="share-field">
+              <span>你的署名（选填）</span>
+              <input
+                id="share-from-input"
+                type="text"
+                maxlength="16"
+                placeholder="例如：小张"
+                autocomplete="off"
+              />
+            </label>
+            <div class="share-link-box">
+              <span class="share-link-label">实时生成的专属祝福链接</span>
+              <input
+                id="share-url-preview"
+                class="share-url-input"
+                type="text"
+                readonly
+                aria-label="专属祝福链接预览"
+              />
+            </div>
+          </div>
+          <div class="postcard-actions">
+            <button id="copy-share-url-btn" class="primary-btn small" type="button">
+              📋 复制专属祝福链接
+            </button>
+            <button id="preview-share-postcard-btn" class="secondary-btn share-preview-btn" type="button">
+              ✨ 预览带此祝福的明信片
+            </button>
           </div>
         </div>
       </div>
@@ -299,6 +452,9 @@
           <div class="postcard-actions">
             <button id="finale-postcard-btn" class="primary-btn small" type="button">
               📸 定格此刻明信片
+            </button>
+            <button id="finale-share-btn" class="secondary-btn share-preview-btn" type="button">
+              💌 送祝福给好友
             </button>
             <button id="close-finale" class="secondary-btn" type="button">
               留在雪夜继续逛

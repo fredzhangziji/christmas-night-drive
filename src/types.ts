@@ -10,6 +10,42 @@ export type RadioChannel = 0 | 1 | 2 | 3; // 0: 八音盒, 1: 雪夜 Lo-Fi, 2: �
 
 export type SurfaceType = 'road' | 'snow' | 'ice' | 'wood';
 
+export type PhotoFilter = 'none' | 'warm_film' | 'nordic_cold' | 'vintage_gold';
+
+export interface ShareBlessing {
+  to: string;
+  msg: string;
+  from?: string;
+}
+
+export interface ActivityPrompt {
+  id:
+    | 'landmark'
+    | 'pickup_gifts'
+    | 'deliver_gift'
+    | 'sit_campfire'
+    | 'light_tree'
+    | 'build_snowman'
+    | 'snow_angel';
+  label: string;
+  icon: string;
+  targetId?: string;
+}
+
+export interface DebugPerfStats {
+  fps: number;
+  avgFrameMs: number;
+  sampleCount?: number;
+  calls: number;
+  triangles: number;
+  geometries: number;
+  textures: number;
+  pixelRatio: number;
+  msaaSamples: number;
+  gtaoEnabled: boolean;
+  quality: QualityMode;
+}
+
 export interface LandmarkDef {
   id: string;
   name: string;
@@ -56,4 +92,17 @@ export interface HudSnapshot {
   discoveredCount: number;
   totalLandmarks: number;
   driftingOnIce: boolean;
+  clockText: string;
+  countdownSecLeft: number;
+  midnightTriggered: boolean;
+  giftsCarried: number;
+  giftsDelivered: number;
+  giftsTotal: number;
+  treeLit: boolean;
+  sittingCampfire: boolean;
+  photoMode: boolean;
+  photoFilter: PhotoFilter;
+  snowmenCount: number;
+  activePrompt: ActivityPrompt | null;
+  debugStats: DebugPerfStats | null;
 }

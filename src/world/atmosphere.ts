@@ -73,6 +73,15 @@ export class AtmosphereSystem {
   private santaPathEnd = new THREE.Vector3(175, 46, -28);
   private onSantaPass?: () => void;
 
+  // 午夜星空祝福丝带（00:00 零点或预览时在北面高空优雅淡入）
+  private skyBlessingCanvas!: HTMLCanvasElement;
+  private skyBlessingCtx!: CanvasRenderingContext2D;
+  private skyBlessingTex!: THREE.CanvasTexture;
+  private skyBlessingMat!: THREE.ShaderMaterial;
+  private skyBlessingMesh!: THREE.Mesh;
+  private skyBlessingAlpha = 0;
+  private skyBlessingTargetAlpha = 0;
+
   weather: WeatherMode = 'light_snow';
   private targetFogDensity = 0.0068;
   private targetAuroraAlpha = 0.24;
@@ -111,6 +120,25 @@ export class AtmosphereSystem {
           return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
         }
 
+        float vnoise3(vec3 p) {
+          vec3 i = floor(p);
+          vec3 f = fract(p);
+          vec3 u = f * f * (3.0 - 2.0 * f);
+          float n000 = hash3(i + vec3(0.0, 0.0, 0.0));
+          float n100 = hash3(i + vec3(1.0, 0.0, 0.0));
+          float n010 = hash3(i + vec3(0.0, 1.0, 0.0));
+          float n110 = hash3(i + vec3(1.0, 1.0, 0.0));
+          float n001 = hash3(i + vec3(0.0, 0.0, 1.0));
+          float n101 = hash3(i + vec3(1.0, 0.0, 1.0));
+          float n011 = hash3(i + vec3(0.0, 1.0, 1.0));
+          float n111 = hash3(i + vec3(1.0, 1.0, 1.0));
+          return mix(
+            mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+            mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y),
+            u.z
+          );
+        }
+
         void main() {
           vec3 d = normalize(vDir + vec3(0.0, 1e-6, 0.0));
           float h = clamp(d.y, 0.0, 1.0);
@@ -122,6 +150,35 @@ export class AtmosphereSystem {
           vec3 col = mix(horizon, midSky, smoothstep(0.0, 0.25, h));
           col = mix(col, zenith, smoothstep(0.22, 0.82, h));
 
+          // 细腻物理斜拱银河星尘带（斜跨高空北偏东，与西北侧明月清朗相映，严格有界零 NaN）
+          vec3 galNormal = normalize(vec3(0.58, 0.52, 0.63));
+          float galLat = dot(d, galNormal);
+          float galBand = exp(-galLat * galLat * 22.0) * smoothstep(0.06, 0.30, h);
+          if (galBand > 0.005) {
+            float mw1 = vnoise3(d * 6.5 + vec3(2.1, -1.4, 3.7));
+            float mw2 = vnoise3(d * 14.0 + vec3(-4.2, 5.1, 1.8));
+            float mw3 = vnoise3(d * 29.0 + vec3(7.3, -2.6, -5.4));
+            float mwCloud = mw1 * 0.52 + mw2 * 0.32 + mw3 * 0.16;
+            float dustRift = exp(-galLat * galLat * 145.0) * smoothstep(0.38, 0.72, mw2);
+            float mwDensity = clamp(galBand * smoothstep(0.30, 0.78, mwCloud) * (1.0 - dustRift * 0.58), 0.0, 1.0);
+            vec3 mwEdgeCol = vec3(0.09, 0.15, 0.28);
+            vec3 mwCoreCol = vec3(0.24, 0.28, 0.38);
+            vec3 mwCol = mix(mwEdgeCol, mwCoreCol, smoothstep(0.25, 0.75, mwCloud));
+            col += mwCol * mwDensity * 0.42;
+
+            // 沿银河平面的细密微星簇
+            if (galBand > 0.08) {
+              vec3 gCell = floor(d * 640.0);
+              float gn = hash3(gCell);
+              if (gn > 0.986) {
+                float gTwinkle = 0.75 + 0.25 * sin(uTime * (2.2 + gn * 3.5) + gn * 190.0);
+                float gStar = smoothstep(0.986, 1.0, gn) * gTwinkle * galBand * smoothstep(0.06, 0.25, h);
+                vec3 starTint = mix(vec3(0.76, 0.86, 1.0), vec3(1.0, 0.93, 0.82), fract(gn * 73.1));
+                col += starTint * gStar * 0.62;
+              }
+            }
+          }
+
           // 极细锐利星辰（小颗粒高密度网格，绝不发糊成方块）
           vec3 cell = floor(d * 420.0);
           float n = hash3(cell);
@@ -131,14 +188,32 @@ export class AtmosphereSystem {
             col += vec3(0.78, 0.88, 1.0) * star * 0.95;
           }
 
-          // 柔和清冷高空月辉（严格正底数 pow 防 NaN，不爆亮成白斑）
+          // 锐利写实满月（自然视直径 + 细腻月海/环形山纹理 + 克制清冷大气月晕，彻底告别过曝白团）
           vec3 moonDir = normalize(vec3(-0.42, 0.42, -0.80));
           float mDot = clamp(dot(d, moonDir), 1e-4, 1.0);
-          float moonDisc = smoothstep(0.9990, 0.9994, mDot);
-          float moonHalo = pow(mDot, 28.0) * 0.14 + pow(mDot, 240.0) * 0.28;
-          col += vec3(0.68, 0.82, 0.98) * moonHalo + vec3(0.94, 0.97, 1.0) * moonDisc * 0.95;
+          float moonDisc = smoothstep(0.99962, 0.99976, mDot);
+          float moonHalo = pow(max(1e-4, mDot), 48.0) * 0.11 + pow(max(1e-4, mDot), 380.0) * 0.22;
+          col += vec3(0.64, 0.80, 0.98) * moonHalo;
 
-          gl_FragColor = vec4(clamp(col, 0.0, 4.0), 1.0);
+          if (moonDisc > 0.001) {
+            vec3 moonRight = normalize(cross(vec3(0.0, 1.0, 0.0), moonDir));
+            vec3 moonUp = cross(moonDir, moonRight);
+            vec2 mUv = vec2(dot(d - moonDir, moonRight), dot(d - moonDir, moonUp)) / 0.0265;
+            float mRad2 = clamp(dot(mUv, mUv), 0.0, 1.0);
+            float limb = 0.84 + 0.16 * sqrt(max(0.0, 1.0 - mRad2 * 0.85));
+
+            float maria =
+              vnoise3(vec3(mUv * 2.4 + vec2(1.3, -0.7), 2.1)) * 0.62 +
+              vnoise3(vec3(mUv * 5.2 + vec2(-0.8, 1.9), 4.7)) * 0.38;
+            float craters = vnoise3(vec3(mUv * 12.5 + vec2(0.4, -1.1), 8.3));
+            float mariaShade = mix(0.67, 1.02, smoothstep(0.32, 0.72, maria));
+            float craterShade = 0.93 + 0.09 * craters;
+
+            vec3 moonSurface = vec3(0.96, 0.98, 1.03) * mariaShade * craterShade * limb;
+            col = mix(col, moonSurface, moonDisc);
+          }
+
+          gl_FragColor = vec4(clamp(col, 0.0, 2.5), 1.0);
         }
       `,
     });
@@ -213,6 +288,7 @@ export class AtmosphereSystem {
     auroraRibbon2.userData.skipGTAO = true;
     this.group.add(auroraRibbon2);
 
+    this.buildSkyBlessingBanner();
     this.buildSnowParticles();
 
     this.fwPositions = new Float32Array(this.fwMaxParticles * 3);
@@ -253,6 +329,211 @@ export class AtmosphereSystem {
     }
     geo.computeVertexNormals();
     return new THREE.Mesh(geo, this.auroraMat);
+  }
+
+  private buildSkyBlessingBanner(): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Failed to create sky blessing canvas context');
+
+    this.skyBlessingCanvas = canvas;
+    this.skyBlessingCtx = ctx;
+    this.skyBlessingTex = new THREE.CanvasTexture(canvas);
+    this.skyBlessingTex.colorSpace = THREE.SRGBColorSpace;
+    this.skyBlessingTex.anisotropy = 4;
+
+    const width = 128;
+    const height = 32;
+    const geo = new THREE.PlaneGeometry(width, height, 40, 6);
+    const pos = geo.attributes.position;
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i);
+      const y = pos.getY(i);
+      const t = x / (width * 0.5);
+      // 柔和向村庄方向（+Z）弧形环抱并略微拱起
+      pos.setZ(i, t * t * 14.0);
+      pos.setY(i, y - t * t * 2.2);
+    }
+    geo.computeVertexNormals();
+
+    this.skyBlessingMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      fog: false,
+      uniforms: {
+        uMap: { value: this.skyBlessingTex },
+        uAlpha: { value: 0.0 },
+        uTime: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        uniform float uTime;
+        void main() {
+          vUv = uv;
+          vec3 p = position;
+          p.y += sin(uv.x * 6.28318 + uTime * 0.45) * 0.6;
+          p.z += cos(uv.x * 4.71238 - uTime * 0.32) * 0.45;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        uniform sampler2D uMap;
+        uniform float uAlpha;
+        uniform float uTime;
+
+        void main() {
+          vec2 uv = clamp(vUv, 0.0, 1.0);
+          vec4 tex = texture2D(uMap, uv);
+          float edgeX = smoothstep(0.0, 0.09, uv.x) * smoothstep(1.0, 0.91, uv.x);
+          float edgeY = smoothstep(0.0, 0.14, uv.y) * smoothstep(1.0, 0.86, uv.y);
+          float shimmer = 0.93 + 0.07 * sin(uv.x * 16.0 - uTime * 1.15 + uv.y * 4.0);
+
+          float alpha = clamp(tex.a * edgeX * edgeY * uAlpha, 0.0, 1.0);
+          if (alpha < 0.004) discard;
+
+          vec3 linCol = pow(max(tex.rgb, vec3(1e-4)), vec3(1.8)) * 1.32;
+          vec3 col = clamp(linCol * shimmer, 0.0, 1.55);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+
+    this.skyBlessingMesh = new THREE.Mesh(geo, this.skyBlessingMat);
+    this.skyBlessingMesh.position.set(0, 56, -132);
+    this.skyBlessingMesh.renderOrder = 3;
+    this.skyBlessingMesh.frustumCulled = false;
+    this.skyBlessingMesh.userData.skipGTAO = true;
+    this.skyBlessingMesh.visible = false;
+    this.group.add(this.skyBlessingMesh);
+  }
+
+  /**
+   * 00:00 零点（或预览）点亮北方高空星尘极光祝福丝带
+   */
+  showSkyBlessing(title: string, msg: string): void {
+    const ctx = this.skyBlessingCtx;
+    const w = this.skyBlessingCanvas.width;
+    const h = this.skyBlessingCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+
+    const safeTitle = (title || '圣诞零点快乐').trim();
+    const safeMsg = (msg || '').trim();
+
+    // 1) 极光星尘半透明晕带底衬（四周自然羽化为零，绝无硬矩形边框）
+    const auraGrad = ctx.createRadialGradient(w * 0.5, h * 0.5, 22, w * 0.5, h * 0.5, w * 0.47);
+    auraGrad.addColorStop(0, 'rgba(34, 92, 108, 0.38)');
+    auraGrad.addColorStop(0.38, 'rgba(24, 58, 92, 0.24)');
+    auraGrad.addColorStop(0.72, 'rgba(138, 104, 52, 0.10)');
+    auraGrad.addColorStop(1, 'rgba(8, 18, 36, 0)');
+    ctx.fillStyle = auraGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 柔和金暖星光中心晕
+    const coreGlow = ctx.createRadialGradient(w * 0.5, h * 0.48, 8, w * 0.5, h * 0.48, w * 0.32);
+    coreGlow.addColorStop(0, 'rgba(255, 226, 162, 0.24)');
+    coreGlow.addColorStop(0.55, 'rgba(116, 224, 198, 0.08)');
+    coreGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    ctx.fillStyle = coreGlow;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2) 细微弧形星尘流丝与星芒点缀
+    ctx.save();
+    const lineGrad = ctx.createLinearGradient(w * 0.12, 0, w * 0.88, 0);
+    lineGrad.addColorStop(0, 'rgba(255, 224, 150, 0)');
+    lineGrad.addColorStop(0.25, 'rgba(255, 224, 150, 0.42)');
+    lineGrad.addColorStop(0.5, 'rgba(255, 245, 214, 0.68)');
+    lineGrad.addColorStop(0.75, 'rgba(140, 232, 212, 0.42)');
+    lineGrad.addColorStop(1, 'rgba(140, 232, 212, 0)');
+    ctx.strokeStyle = lineGrad;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(w * 0.14, h * 0.18);
+    ctx.quadraticCurveTo(w * 0.5, h * 0.09, w * 0.86, h * 0.18);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(w * 0.18, h * 0.84);
+    ctx.quadraticCurveTo(w * 0.5, h * 0.92, w * 0.82, h * 0.84);
+    ctx.stroke();
+
+    // 确定性星尘亮点
+    let seed = 20261225;
+    const rand = (): number => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    for (let i = 0; i < 64; i++) {
+      const sx = w * (0.09 + rand() * 0.82);
+      const sy = h * (0.12 + rand() * 0.76);
+      const distCenter = Math.hypot((sx - w * 0.5) / (w * 0.44), (sy - h * 0.5) / (h * 0.44));
+      if (distCenter > 1.0) continue;
+      const sr = 0.9 + rand() * 2.1;
+      const alpha = (1 - distCenter * 0.75) * (0.35 + rand() * 0.55);
+      ctx.fillStyle = i % 3 === 0 ? `rgba(170, 245, 230, ${alpha})` : `rgba(255, 236, 186, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+      if (sr > 2.3) {
+        ctx.strokeStyle = `rgba(255, 244, 214, ${alpha * 0.7})`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(sx - sr * 2.6, sy);
+        ctx.lineTo(sx + sr * 2.6, sy);
+        ctx.moveTo(sx, sy - sr * 2.6);
+        ctx.lineTo(sx, sy + sr * 2.6);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+
+    // 3) 典雅金象牙主标题与温暖祝福副文（自动适配字号防裁剪）
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+
+    const maxTextWidth = w * 0.84;
+    let titleSize = safeMsg ? 56 : 68;
+    const titleFamily = '"Songti SC", "STSong", "Noto Serif SC", Georgia, "Times New Roman", serif';
+    ctx.font = `700 ${titleSize}px ${titleFamily}`;
+    while (titleSize > 28 && ctx.measureText(safeTitle).width > maxTextWidth) {
+      titleSize -= 2;
+      ctx.font = `700 ${titleSize}px ${titleFamily}`;
+    }
+
+    const titleY = safeMsg ? h * 0.40 : h * 0.50;
+    const titleGrad = ctx.createLinearGradient(0, titleY - titleSize * 0.6, 0, titleY + titleSize * 0.6);
+    titleGrad.addColorStop(0, '#fffdf5');
+    titleGrad.addColorStop(0.55, '#ffe5a8');
+    titleGrad.addColorStop(1, '#f0be6a');
+
+    ctx.shadowColor = 'rgba(255, 205, 118, 0.78)';
+    ctx.shadowBlur = 18;
+    ctx.fillStyle = titleGrad;
+    ctx.fillText(safeTitle, w * 0.5, titleY);
+
+    if (safeMsg) {
+      let msgSize = 30;
+      const msgFamily = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
+      ctx.font = `500 ${msgSize}px ${msgFamily}`;
+      while (msgSize > 18 && ctx.measureText(safeMsg).width > maxTextWidth) {
+        msgSize -= 1.5;
+        ctx.font = `500 ${msgSize}px ${msgFamily}`;
+      }
+      ctx.shadowColor = 'rgba(130, 210, 235, 0.55)';
+      ctx.shadowBlur = 12;
+      ctx.fillStyle = '#f6efe0';
+      ctx.fillText(safeMsg, w * 0.5, h * 0.68);
+    }
+    ctx.restore();
+
+    this.skyBlessingTex.needsUpdate = true;
+    this.skyBlessingMesh.visible = true;
+    this.skyBlessingTargetAlpha = 0.92;
   }
 
   private buildSnowParticles(): void {
@@ -642,6 +923,20 @@ export class AtmosphereSystem {
   ): void {
     this.skyMat.uniforms.uTime.value = elapsed;
     this.auroraMat.uniforms.uTime.value = elapsed;
+
+    if (this.skyBlessingMesh && (this.skyBlessingTargetAlpha > 0 || this.skyBlessingAlpha > 0.001)) {
+      this.skyBlessingAlpha = THREE.MathUtils.lerp(
+        this.skyBlessingAlpha,
+        this.skyBlessingTargetAlpha,
+        Math.min(1, dt * 1.15),
+      );
+      this.skyBlessingMat.uniforms.uAlpha.value = this.skyBlessingAlpha;
+      this.skyBlessingMat.uniforms.uTime.value = elapsed;
+      if (this.skyBlessingTargetAlpha === 0 && this.skyBlessingAlpha < 0.004) {
+        this.skyBlessingAlpha = 0;
+        this.skyBlessingMesh.visible = false;
+      }
+    }
 
     if (this.finaleBoost > 0) {
       this.finaleBoost = Math.max(0, this.finaleBoost - dt);

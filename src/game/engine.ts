@@ -6,13 +6,17 @@ import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPa
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import type {
+  ActivityPrompt,
+  DebugPerfStats,
   HeadlightMode,
   HudSnapshot,
   InputState,
   LandmarkState,
+  PhotoFilter,
   PlayMode,
   QualityMode,
   RadioChannel,
+  ShareBlessing,
   SurfaceType,
   WeatherMode,
 } from '../types';
@@ -27,10 +31,12 @@ import {
 } from '../world/terrain';
 import { AtmosphereSystem, type SnowMotionContext } from '../world/atmosphere';
 import { TownWorld } from '../world/town';
+import { LivingWorld } from '../world/livingWorld';
 import { loadAllRealisticAssets } from '../world/assets';
 import { CinematicGradeShader } from '../world/shaders';
 import { SnowCar } from '../vehicle/car';
 import { RADIO_FULL_NAMES, SoundEngine } from '../audio/soundEngine';
+import { ActivitiesSystem } from './activities';
 
 interface WindshieldFlake {
   x: number;
@@ -113,14 +119,25 @@ class FilteredGTAOPass extends GTAOPass {
   }
 }
 
+const PHOTO_FILTER_INDEX: Record<PhotoFilter, number> = {
+  none: 0,
+  warm_film: 1,
+  nordic_cold: 2,
+  vintage_gold: 3,
+};
+
 export class ChristmasNightEngine {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
   renderer: THREE.WebGLRenderer;
   atmosphere!: AtmosphereSystem;
   town!: TownWorld;
+  livingWorld!: LivingWorld;
+  activities!: ActivitiesSystem;
   car!: SnowCar;
   sound = new SoundEngine();
+
+  readonly debugMode: boolean;
 
   private moonLight!: THREE.DirectionalLight;
   private composer: EffectComposer | null = null;
@@ -128,12 +145,27 @@ export class ChristmasNightEngine {
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
   private composerMsaaSamples = 0;
+  private composerIsMobileProfile = false;
+  private lastHeadlightShadowEnabled: boolean | null = null;
 
   private readonly fpsWindow = new Float32Array(60);
   private fpsWindowIndex = 0;
   private fpsWindowFilled = 0;
   private lastFrameCalls = 0;
   private lastFrameTriangles = 0;
+  private latestPerfStats: DebugPerfStats = {
+    fps: 0,
+    avgFrameMs: 0,
+    sampleCount: 0,
+    calls: 0,
+    triangles: 0,
+    geometries: 0,
+    textures: 0,
+    pixelRatio: 1,
+    msaaSamples: 0,
+    gtaoEnabled: false,
+    quality: 'cinematic',
+  };
 
   private readonly snowCarVelocity = new THREE.Vector3();
   private readonly snowMotionCtx: SnowMotionContext = {
@@ -153,8 +185,24 @@ export class ChristmasNightEngine {
   mode: PlayMode = 'drive';
   cockpitView = true;
   quality: QualityMode = 'cinematic';
+  photoMode = false;
+  photoFilter: PhotoFilter = 'none';
   landmarks: LandmarkState[] = [];
   pinnedLandmarkId: string | null = null;
+
+  private shareBlessing: ShareBlessing | null = null;
+  private photoOrbitYaw = 0;
+  private photoOrbitPitch = 0.22;
+  private photoOrbitDist = 5.5;
+  private photoPivot = new THREE.Vector3();
+  private campfireOrbitAngle = 0.6;
+  private campfireCamTarget = new THREE.Vector3();
+  private savedWalkYawBeforeCampfire = 0;
+  private savedWalkPitchBeforeCampfire = 0;
+  private snowAngelLookTimer = 0;
+  private tmpThrowOrigin = new THREE.Vector3();
+  private tmpThrowDir = new THREE.Vector3();
+  private tmpThrowRight = new THREE.Vector3();
 
   input: InputState = {
     gas: 0,
@@ -199,6 +247,7 @@ export class ChristmasNightEngine {
     this.windshieldCanvas = windshieldCanvas;
     this.windshieldCtx = windshieldCanvas.getContext('2d');
     this.callbacks = callbacks;
+    this.debugMode = new URLSearchParams(window.location.search).get('debug') === '1';
 
     // 默认开启电影级画质（含 PBR、PMREM、半分辨率 HDR Bloom 与柔和实时阴影），低端机可在设置里一键切流畅
     this.quality = 'cinematic';
@@ -249,7 +298,7 @@ export class ChristmasNightEngine {
     this.moonLight = new THREE.DirectionalLight(0x90b6e4, 0.85);
     this.moonLight.position.set(-48, 66, -70);
     this.moonLight.castShadow = true;
-    this.moonLight.shadow.mapSize.set(2048, 2048);
+    this.moonLight.shadow.mapSize.set(1024, 1024);
     this.moonLight.shadow.camera.near = 8;
     this.moonLight.shadow.camera.far = 185;
     const d = 58;
@@ -264,6 +313,79 @@ export class ChristmasNightEngine {
     onProgress?.(95, '正在布置 340+ 棵多形态写实冷杉林、北欧立体木屋与冰湖岩岸…');
     await nextPaintFrame();
     this.town = new TownWorld(this.scene, assets);
+    this.livingWorld = new LivingWorld(this.scene);
+    this.activities = new ActivitiesSystem(this.scene, this.town.collisions, {
+      onToast: (msg) => this.callbacks.onToast(msg),
+      onMidnight: () => {
+        this.sound.playChurchBell(6);
+        this.town.setChristmasTreeLit(true);
+        this.town.triggerCelebration();
+        this.atmosphere.triggerFinaleBoost();
+        this.finaleFireworksLeft = Math.max(this.finaleFireworksLeft, 22);
+        this.finaleFireworkTimer = 0.25;
+        this.atmosphere.summonSantaSleigh();
+        this.showActiveMidnightSkyBlessing();
+        this.callbacks.onToast('🔔 零点钟声敲响！整座圣诞雪谷为你点亮');
+        this.emitHud();
+      },
+      onGiftPickedUp: (total) => {
+        this.sound.playGiftChime();
+        this.callbacks.onToast(`🎁 已领取 ${total} 份圣诞礼物！步行送往广场周围木屋门口吧`);
+        this.emitHud();
+      },
+      onGiftDelivered: (houseId, houseName, delivered, total) => {
+        this.sound.playGiftChime();
+        this.town.setHouseGiftLit(houseId);
+        if (delivered === total) {
+          const pos = this.getCurrentPlayerPos();
+          this.atmosphere.launchFirework(pos.x, pos.z, this.getCurrentHeadingRad());
+          this.finaleFireworksLeft = Math.max(this.finaleFireworksLeft, 6);
+          this.finaleFireworkTimer = 0.35;
+          this.callbacks.onToast(`✨ 全部 ${total} 份圣诞礼物已送达！整条木屋街为你亮起暖灯`);
+        } else {
+          this.callbacks.onToast(`🎁 已在「${houseName}」门口放下礼物（${delivered}/${total}）`);
+        }
+        this.emitHud();
+      },
+      onTreeLit: () => {
+        this.sound.playLandmarkChime(false);
+        this.town.setChristmasTreeLit(true);
+        const pos = this.getCurrentPlayerPos();
+        this.atmosphere.launchFirework(pos.x, pos.z, this.getCurrentHeadingRad());
+        this.callbacks.onToast('🎄 圣诞巨树已由你亲手点亮！暖金灯海照亮雪夜广场');
+        this.emitHud();
+      },
+      onCampfireSitChanged: (sitting) => {
+        this.sound.setCampfireAcousticMode(sitting);
+        if (sitting) {
+          this.savedWalkYawBeforeCampfire = this.walkerYaw;
+          this.savedWalkPitchBeforeCampfire = this.walkerPitch;
+          this.campfireOrbitAngle = Math.atan2(this.walkerPos.x - 92, this.walkerPos.z - 10);
+          this.callbacks.onToast('🔥 已坐下烤火，听一曲林间木吉他与柴火噼啪声');
+        } else {
+          this.walkerYaw = this.savedWalkYawBeforeCampfire;
+          this.walkerPitch = this.savedWalkPitchBeforeCampfire;
+          this.callbacks.onToast('🚶 已起身离开篝火');
+        }
+        this.emitHud();
+      },
+      onSnowBuild: (kind, count) => {
+        this.sound.playSnowBuild();
+        if (kind === 'angel') {
+          this.snowAngelLookTimer = 2.6;
+          this.callbacks.onToast('❄️ 躺在松软积雪里印下雪天使，抬头看看漫天星河吧');
+        } else {
+          this.callbacks.onToast(`⛄ 已堆好第 ${count} 个圣诞雪人！`);
+        }
+        this.emitHud();
+      },
+      onSnowballThrow: () => {
+        this.sound.playSnowballThrow();
+      },
+      onSnowballHit: () => {
+        this.sound.playSnowballHit();
+      },
+    });
 
     this.atmosphere = new AtmosphereSystem(this.scene, this.quality, {
       onFireworkBurst: (dist) => this.sound.playFireworkBurst(dist),
@@ -331,19 +453,51 @@ export class ChristmasNightEngine {
         z: this.car.position.z,
       }),
       getPerfStats: () => this.getPerfStats(),
+      triggerMidnight: () => this.triggerMidnightNow(),
+      enterPhotoMode: () => this.enterPhotoMode(),
+      exitPhotoMode: () => this.exitPhotoMode(),
+      setPhotoFilter: (f: PhotoFilter) => this.setPhotoFilter(f),
+      performInteract: () => this.performActiveInteraction(),
+      buildSnowman: () => this.buildSnowmanNow(),
+      makeSnowAngel: () => this.makeSnowAngelNow(),
+      throwSnowball: () => this.throwSnowballNow(),
+      exitCampfireSit: () => this.exitCampfireSit(),
     };
 
     return this.initDurationMs;
+  }
+
+  private computeMaxDpr(q: QualityMode, width: number): number {
+    const isMobile = width < 900;
+    if (isMobile) {
+      return q === 'cinematic' ? 1.3 : 1.15;
+    }
+    return q === 'cinematic' ? 1.65 : 1.15;
+  }
+
+  private disposePostProcessing(): void {
+    this.gtaoPass?.dispose();
+    this.bloomPass?.dispose();
+    this.composer?.dispose();
+    this.composer = null;
+    this.gtaoPass = null;
+    this.bloomPass = null;
+    this.gradePass = null;
   }
 
   private setupPostProcessing(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
     const isWebGL2 = this.renderer.capabilities.isWebGL2;
-    const samples = isWebGL2 ? Math.min(4, this.renderer.capabilities.maxSamples || 4) : 0;
+    const isMobile = w < 900;
+    this.composerIsMobileProfile = isMobile;
+    const targetSamples = isMobile ? 2 : 4;
+    const samples = isWebGL2
+      ? Math.min(targetSamples, this.renderer.capabilities.maxSamples || targetSamples)
+      : 0;
     this.composerMsaaSamples = samples;
 
-    // 启用真 WebGL2 4x MSAA + HalfFloatType 渲染目标，彻底消除方向盘、A柱与松针锯齿
+    // 启用真 WebGL2 MSAA（桌面 4x / 移动 2x）+ HalfFloatType 渲染目标，兼顾移动帧率与锐利抗锯齿
     const rt = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
       samples,
@@ -352,9 +506,9 @@ export class ChristmasNightEngine {
     composer.setPixelRatio(this.renderer.getPixelRatio());
     composer.addPass(new RenderPass(this.scene, this.camera));
 
-    // 桌面端电影画质专属 GTAO 接触环境光遮蔽（移动端 <900px 自动关闭；0.65x 封顶 832px 兼顾 30+fps 与扎实接触阴影）
+    // 桌面端电影画质专属 GTAO 接触环境光遮蔽（移动端 <900px 不分配显存，严控帧耗）
     let gtao: FilteredGTAOPass | null = null;
-    if (isWebGL2) {
+    if (isWebGL2 && !isMobile) {
       const gtaoW = Math.max(1, Math.min(832, Math.floor(w * 0.65)));
       const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
       gtao = new FilteredGTAOPass(this.scene, this.camera, gtaoW, gtaoH);
@@ -426,9 +580,10 @@ export class ChristmasNightEngine {
       texel.a = (texel.a >= 0.0 && texel.a <= 1.0) ? texel.a : 1.0;`,
     );
     bloom.materialHighPassFilter.needsUpdate = true;
+    bloom.enabled = this.quality === 'cinematic';
     composer.addPass(bloom);
 
-    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出（同样做 NaN/Inf 安全防护），再由电影调色 Pass 做 LDR 暗角颗粒
+    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出（同样做 NaN/Inf 安全防护），再由电影调色 Pass 做 LDR 暗角颗粒与胶片滤镜
     const outputPass = new OutputPass();
     outputPass.material.fragmentShader = outputPass.material.fragmentShader.replace(
       'gl_FragColor = texture2D( tDiffuse, vUv );',
@@ -450,21 +605,10 @@ export class ChristmasNightEngine {
     this.gtaoPass = gtao;
     this.bloomPass = bloom;
     this.gradePass = grade;
+    this.applyPhotoFilterUniform();
   }
 
-  getPerfStats(): {
-    fps: number;
-    avgFrameMs: number;
-    sampleCount: number;
-    calls: number;
-    triangles: number;
-    geometries: number;
-    textures: number;
-    pixelRatio: number;
-    gtaoEnabled: boolean;
-    msaaSamples: number;
-    quality: QualityMode;
-  } {
+  private refreshPerfStats(): void {
     let sumMs = 0;
     for (let i = 0; i < this.fpsWindowFilled; i++) {
       sumMs += this.fpsWindow[i];
@@ -472,7 +616,7 @@ export class ChristmasNightEngine {
     const avgFrameMs = this.fpsWindowFilled > 0 ? sumMs / this.fpsWindowFilled : 0;
     const fps = avgFrameMs > 0 ? Math.round((1000 / avgFrameMs) * 10) / 10 : 0;
 
-    return {
+    this.latestPerfStats = {
       fps,
       avgFrameMs: Math.round(avgFrameMs * 100) / 100,
       sampleCount: this.fpsWindowFilled,
@@ -480,11 +624,16 @@ export class ChristmasNightEngine {
       triangles: this.lastFrameTriangles,
       geometries: this.renderer.info.memory.geometries,
       textures: this.renderer.info.memory.textures,
-      pixelRatio: this.renderer.getPixelRatio(),
+      pixelRatio: Math.round(this.renderer.getPixelRatio() * 100) / 100,
+      msaaSamples: this.quality === 'cinematic' ? this.composerMsaaSamples : 0,
       gtaoEnabled: Boolean(this.gtaoPass?.enabled && this.quality === 'cinematic'),
-      msaaSamples: this.composerMsaaSamples,
       quality: this.quality,
     };
+  }
+
+  getPerfStats(): DebugPerfStats {
+    this.refreshPerfStats();
+    return { ...this.latestPerfStats };
   }
 
   startLoop(): void {
@@ -519,16 +668,72 @@ export class ChristmasNightEngine {
     this.callbacks.onToast('💡 沿雪夜环湖路驰行，或随时下车踩雪探索 5 处圣诞地标');
   }
 
+  setShareBlessing(blessing: ShareBlessing | null): void {
+    this.shareBlessing = blessing;
+    if (this.activities?.getState().midnightTriggered) {
+      this.showActiveMidnightSkyBlessing();
+    }
+  }
+
+  private showActiveMidnightSkyBlessing(): void {
+    if (!this.atmosphere) return;
+    if (this.shareBlessing && (this.shareBlessing.to || this.shareBlessing.msg)) {
+      const title = this.shareBlessing.to
+        ? `致 ${this.shareBlessing.to}：${this.shareBlessing.msg}`
+        : this.shareBlessing.msg;
+      const sub = this.shareBlessing.from
+        ? `来自 ${this.shareBlessing.from} · 圣诞零点快乐`
+        : '圣诞零点快乐 · 愿今夜星光温暖你';
+      this.atmosphere.showSkyBlessing(title, sub);
+    } else {
+      this.atmosphere.showSkyBlessing(
+        '圣诞零点快乐',
+        '愿今夜的雪与星光，温暖你新的一年',
+      );
+    }
+  }
+
+  private syncHeadlightShadows(distToCar: number): void {
+    if (!this.car) return;
+    const shouldCast =
+      this.quality === 'cinematic' &&
+      this.car.headlightMode !== 'off' &&
+      (this.mode === 'drive' || distToCar <= 28);
+    if (shouldCast !== this.lastHeadlightShadowEnabled) {
+      this.lastHeadlightShadowEnabled = shouldCast;
+      this.car.setShadowsEnabled(shouldCast);
+    }
+  }
+
+  private updateCameraProjectionFov(): void {
+    if (!this.camera) return;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const portrait = h > w;
+    const baseFov = portrait ? 76 : 62;
+    if (this.photoMode) {
+      const t = THREE.MathUtils.clamp((this.photoOrbitDist - 2.2) / (16.0 - 2.2), 0, 1);
+      this.camera.fov = THREE.MathUtils.lerp(baseFov - 14, baseFov - 2, t);
+    } else {
+      this.camera.fov = baseFov;
+    }
+    this.camera.updateProjectionMatrix();
+  }
+
   applyQuality(q: QualityMode): void {
     this.quality = q;
     const isCinematic = q === 'cinematic';
-    const maxDpr = isCinematic ? 1.75 : 1.2;
+    const maxDpr = this.computeMaxDpr(q, window.innerWidth);
     const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
     this.renderer.setPixelRatio(dpr);
 
     this.renderer.shadowMap.enabled = isCinematic;
     if (this.moonLight) this.moonLight.castShadow = isCinematic;
-    if (this.car) this.car.setShadowsEnabled(isCinematic);
+    this.lastHeadlightShadowEnabled = null;
+    if (this.car) {
+      const distToCar = this.getCurrentPlayerPos().distanceTo(this.car.position);
+      this.syncHeadlightShadows(distToCar);
+    }
     if (this.town) {
       this.town.setShadowsEnabled(isCinematic);
       this.town.setQuality(q);
@@ -536,6 +741,9 @@ export class ChristmasNightEngine {
     if (this.atmosphere) this.atmosphere.setQuality(q);
     if (this.gtaoPass) {
       this.gtaoPass.enabled = isCinematic && window.innerWidth >= 900 && this.renderer.capabilities.isWebGL2;
+    }
+    if (this.bloomPass) {
+      this.bloomPass.enabled = isCinematic;
     }
     this.resize();
   }
@@ -548,11 +756,20 @@ export class ChristmasNightEngine {
     if (!this.camera || !this.renderer) return;
     const w = window.innerWidth;
     const h = window.innerHeight;
+    const isMobile = w < 900;
+
+    const maxDpr = this.computeMaxDpr(this.quality, w);
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
+
     this.camera.aspect = w / Math.max(1, h);
-    const portrait = h > w;
-    this.camera.fov = portrait ? 76 : 62;
-    this.camera.updateProjectionMatrix();
+    this.updateCameraProjectionFov();
+
+    if (this.composer && isMobile !== this.composerIsMobileProfile) {
+      this.disposePostProcessing();
+      this.setupPostProcessing();
+    }
 
     if (this.composer) {
       this.composer.setPixelRatio(this.renderer.getPixelRatio());
@@ -569,11 +786,98 @@ export class ChristmasNightEngine {
       this.gtaoPass.setSize(gtaoW, gtaoH);
     }
     if (this.bloomPass) {
+      this.bloomPass.enabled = this.quality === 'cinematic';
       this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
     }
 
     this.windshieldCanvas.width = Math.min(w, 960);
     this.windshieldCanvas.height = Math.min(h, 960);
+  }
+
+  private applyPhotoFilterUniform(): void {
+    if (this.gradePass?.uniforms?.uFilterMode) {
+      this.gradePass.uniforms.uFilterMode.value = PHOTO_FILTER_INDEX[this.photoFilter] ?? 0;
+    }
+  }
+
+  enterPhotoMode(): void {
+    if (!this.ready || !this.started || this.photoMode) return;
+    this.photoMode = true;
+    this.lookTouchActive = false;
+
+    if (this.mode === 'drive') {
+      // 隐藏内座舱覆层并展示完整车体外观，自由相机围绕车辆取景
+      this.car.setCockpitVisible(false, false);
+      this.clearWindshieldCanvas();
+      this.photoPivot.set(this.car.position.x, this.car.position.y + 1.05, this.car.position.z);
+      this.photoOrbitYaw = -this.car.heading + 0.48;
+      this.photoOrbitPitch = 0.22;
+      this.photoOrbitDist = 5.5;
+    } else if (this.activities?.getState().sittingCampfire) {
+      const cy = getTerrainHeight(92, 10);
+      this.photoPivot.set(92, cy + 1.0, 10);
+      this.photoOrbitYaw = this.campfireOrbitAngle;
+      this.photoOrbitPitch = 0.22;
+      this.photoOrbitDist = 5.5;
+    } else {
+      this.photoPivot.set(this.walkerPos.x, this.walkerPos.y + 1.25, this.walkerPos.z);
+      this.photoOrbitYaw = this.walkerYaw + 0.32;
+      this.photoOrbitPitch = 0.2;
+      this.photoOrbitDist = 5.5;
+    }
+
+    this.applyPhotoFilterUniform();
+    this.updateCameraProjectionFov();
+    this.updatePhotoCamera();
+    this.sound.playClick();
+    this.emitHud();
+  }
+
+  exitPhotoMode(): void {
+    if (!this.photoMode) return;
+    this.photoMode = false;
+    this.photoFilter = 'none';
+    this.applyPhotoFilterUniform();
+    this.updateCameraProjectionFov();
+
+    if (this.mode === 'drive') {
+      this.car.setCockpitVisible(this.cockpitView, true);
+      this.updateDriveCamera(0);
+    } else {
+      this.car.setCockpitVisible(false, false);
+      if (this.activities?.getState().sittingCampfire) {
+        this.updateCampfireCamera(0);
+      } else {
+        this.updateWalkCamera(0);
+      }
+    }
+    this.emitHud();
+  }
+
+  setPhotoFilter(filter: PhotoFilter): void {
+    this.photoFilter = filter;
+    this.applyPhotoFilterUniform();
+    this.sound.playClick();
+    this.emitHud();
+  }
+
+  adjustPhotoOrbit(dx: number, dy: number): void {
+    if (!this.photoMode) return;
+    const sens = 0.0052;
+    this.photoOrbitYaw -= dx * sens;
+    this.photoOrbitPitch = THREE.MathUtils.clamp(this.photoOrbitPitch + dy * sens * 0.85, -0.14, 1.15);
+  }
+
+  adjustPhotoZoom(delta: number): void {
+    if (!this.photoMode) return;
+    const step =
+      Math.abs(delta) > 10 ? Math.sign(delta) * Math.min(2.2, Math.abs(delta) * 0.012) : delta;
+    this.photoOrbitDist = THREE.MathUtils.clamp(this.photoOrbitDist + step, 2.2, 16.0);
+    this.updateCameraProjectionFov();
+  }
+
+  playPhotoShutter(): void {
+    this.sound.playShutterClick();
   }
 
   beginLookDrag(): void {
@@ -582,10 +886,16 @@ export class ChristmasNightEngine {
   }
 
   applyLookDelta(dx: number, dy: number): void {
+    if (this.photoMode) {
+      this.adjustPhotoOrbit(dx, dy);
+      return;
+    }
     const sens = 0.0042;
     if (this.mode === 'drive') {
       this.lookYawOffset = THREE.MathUtils.clamp(this.lookYawOffset - dx * sens, -1.25, 1.25);
       this.lookPitch = THREE.MathUtils.clamp(this.lookPitch - dy * sens * 0.7, -0.35, 0.45);
+    } else if (this.activities?.getState().sittingCampfire) {
+      this.campfireOrbitAngle -= dx * sens * 0.9;
     } else {
       this.walkerYaw -= dx * sens;
       this.walkerPitch = THREE.MathUtils.clamp(this.walkerPitch - dy * sens * 0.85, -0.78, 0.88);
@@ -598,6 +908,7 @@ export class ChristmasNightEngine {
 
   exitCar(): void {
     if (this.mode === 'walk') return;
+    if (this.photoMode) this.exitPhotoMode();
     this.mode = 'walk';
     this.sound.playCarDoor();
 
@@ -608,29 +919,37 @@ export class ChristmasNightEngine {
     const resolved = this.town.collisions.resolve(spawnX, spawnZ, 0.55, false);
 
     this.walkerPos.set(resolved.x, getWalkGroundHeight(resolved.x, resolved.z), resolved.z);
+    this.walkerSurface = getSurfaceType(resolved.x, resolved.z, true);
     this.walkerYaw = -this.car.heading;
     this.walkerPitch = -0.02;
     this.car.setCockpitVisible(false, false);
     this.clearWindshieldCanvas();
+    this.syncHeadlightShadows(this.walkerPos.distanceTo(this.car.position));
     this.emitHud();
     this.callbacks.onToast('🚶 已下车散步，回头看看亮着双灯的车吧');
   }
 
   enterCar(): void {
     if (this.mode === 'drive') return;
+    if (this.photoMode) this.exitPhotoMode();
+    if (this.activities?.getState().sittingCampfire) {
+      this.activities.exitCampfireSit();
+    }
     this.mode = 'drive';
     this.sound.playCarDoor();
     this.lookYawOffset = 0;
     this.lookPitch = -0.02;
     this.wasInCabin = false;
+    this.snowAngelLookTimer = 0;
     this.car.setCockpitVisible(this.cockpitView, true);
+    this.syncHeadlightShadows(0);
     this.emitHud();
     this.callbacks.onToast('🚗 已回到驾驶座，继续雪夜驰行');
   }
 
   toggleCockpitView(): boolean {
     this.cockpitView = !this.cockpitView;
-    if (this.mode === 'drive') {
+    if (this.mode === 'drive' && !this.photoMode) {
       this.car.setCockpitVisible(this.cockpitView, true);
     }
     this.sound.playClick();
@@ -640,6 +959,7 @@ export class ChristmasNightEngine {
 
   cycleHeadlight(): HeadlightMode {
     const m = this.car.cycleHeadlight();
+    this.syncHeadlightShadows(this.getCurrentPlayerPos().distanceTo(this.car.position));
     this.sound.playClick();
     this.emitHud();
     return m;
@@ -692,6 +1012,10 @@ export class ChristmasNightEngine {
   }
 
   resetCarToSquare(): void {
+    if (this.photoMode) this.exitPhotoMode();
+    if (this.activities?.getState().sittingCampfire) {
+      this.activities.exitCampfireSit();
+    }
     this.car.resetToSquare();
     if (this.mode === 'walk') {
       this.enterCar();
@@ -712,6 +1036,10 @@ export class ChristmasNightEngine {
   fastTravelToLandmark(id: string): void {
     const lm = this.landmarks.find((l) => l.id === id);
     if (!lm) return;
+    if (this.photoMode) this.exitPhotoMode();
+    if (this.activities?.getState().sittingCampfire) {
+      this.activities.exitCampfireSit();
+    }
 
     let tx = lm.x;
     let tz = lm.z;
@@ -757,6 +1085,88 @@ export class ChristmasNightEngine {
 
     this.sound.playClick();
     this.callbacks.onToast(`🚗 已驶抵「${lm.icon} ${lm.name}」附近${lm.walkPreferred ? '，建议下车步行进去看看！' : ''}`);
+    this.emitHud();
+  }
+
+  private getCurrentActivePrompt(): ActivityPrompt | null {
+    if (!this.activities) return null;
+    const nearby = this.findNearbyLandmark();
+    const nearbyUndiscovered =
+      nearby && !nearby.discovered ? { name: nearby.name, icon: nearby.icon } : null;
+    return this.activities.getActivePrompt(
+      this.mode,
+      this.getCurrentPlayerPos(),
+      nearbyUndiscovered,
+    );
+  }
+
+  performActiveInteraction(): void {
+    if (!this.ready || !this.started || this.photoMode) return;
+    const prompt = this.getCurrentActivePrompt();
+    if (!prompt) {
+      this.interactWithNearbyLandmark();
+      return;
+    }
+    if (prompt.id === 'landmark') {
+      this.interactWithNearbyLandmark();
+      return;
+    }
+    if (this.activities?.executePrompt(prompt)) {
+      this.emitHud();
+    }
+  }
+
+  buildSnowmanNow(): void {
+    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (this.mode !== 'walk') {
+      this.callbacks.onToast('🚶 请先下车到积雪地上再堆雪人');
+      return;
+    }
+    this.activities.buildSnowman(this.walkerPos, this.walkerYaw);
+    this.emitHud();
+  }
+
+  makeSnowAngelNow(): void {
+    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (this.mode !== 'walk') {
+      this.callbacks.onToast('🚶 请先下车到积雪地上再做雪天使');
+      return;
+    }
+    this.activities.makeSnowAngel(this.walkerPos, this.walkerYaw);
+    this.emitHud();
+  }
+
+  throwSnowballNow(): void {
+    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (this.mode !== 'walk') {
+      this.callbacks.onToast('🚶 下车步行时才可以丢雪球哦');
+      return;
+    }
+    if (isInsideCabin(this.walkerPos.x, this.walkerPos.z)) {
+      this.callbacks.onToast('🏠 去室外雪地再丢雪球吧');
+      return;
+    }
+    this.camera.getWorldDirection(this.tmpThrowDir);
+    this.tmpThrowRight.crossVectors(this.tmpThrowDir, this.camera.up).normalize();
+    this.tmpThrowOrigin
+      .copy(this.camera.position)
+      .addScaledVector(this.tmpThrowDir, 0.75)
+      .addScaledVector(this.tmpThrowRight, 0.22);
+    this.tmpThrowOrigin.y -= 0.14;
+    this.tmpThrowDir.y += 0.14;
+    this.tmpThrowDir.normalize();
+    this.activities.throwSnowball(this.tmpThrowOrigin, this.tmpThrowDir);
+  }
+
+  exitCampfireSit(): void {
+    if (!this.activities) return;
+    this.activities.exitCampfireSit();
+    this.emitHud();
+  }
+
+  triggerMidnightNow(): void {
+    if (!this.activities) return;
+    this.activities.triggerMidnightNow();
     this.emitHud();
   }
 
@@ -841,6 +1251,20 @@ export class ChristmasNightEngine {
     const pos = this.getCurrentPlayerPos();
     const inCabin = this.mode === 'walk' && isInsideCabin(pos.x, pos.z);
     const nearby = this.findNearbyLandmark();
+    const actState = this.activities?.getState() ?? {
+      clockText: '23:40',
+      countdownSecLeft: 720,
+      midnightTriggered: false,
+      giftsCarried: 0,
+      giftsDelivered: 0,
+      giftsTotal: 4,
+      treeLit: false,
+      sittingCampfire: false,
+      snowmenCount: 0,
+      midnightWaveProgress: 0,
+    };
+    const activePrompt = this.photoMode ? null : this.getCurrentActivePrompt();
+
     let activeZoneTitle: string | null = null;
     let activeZoneSub: string | null = null;
 
@@ -874,6 +1298,19 @@ export class ChristmasNightEngine {
       discoveredCount: this.landmarks.filter((l) => l.discovered).length,
       totalLandmarks: this.landmarks.length,
       driftingOnIce: this.car.driftingOnIce,
+      clockText: actState.clockText,
+      countdownSecLeft: actState.countdownSecLeft,
+      midnightTriggered: actState.midnightTriggered,
+      giftsCarried: actState.giftsCarried,
+      giftsDelivered: actState.giftsDelivered,
+      giftsTotal: actState.giftsTotal,
+      treeLit: actState.treeLit,
+      sittingCampfire: actState.sittingCampfire,
+      photoMode: this.photoMode,
+      photoFilter: this.photoFilter,
+      snowmenCount: actState.snowmenCount,
+      activePrompt,
+      debugStats: this.debugMode ? this.getPerfStats() : null,
     };
   }
 
@@ -883,7 +1320,10 @@ export class ChristmasNightEngine {
 
   private renderCurrentFrame(): void {
     this.renderer.info.reset();
-    if (this.quality === 'cinematic' && this.composer) {
+    const useComposer =
+      this.composer !== null &&
+      (this.quality === 'cinematic' || (this.photoMode && this.photoFilter !== 'none'));
+    if (useComposer && this.composer) {
       if (this.gradePass) {
         this.gradePass.uniforms.uTime.value = this.elapsed;
       }
@@ -893,22 +1333,34 @@ export class ChristmasNightEngine {
     }
     this.lastFrameCalls = this.renderer.info.render.calls;
     this.lastFrameTriangles = this.renderer.info.render.triangles;
+    this.refreshPerfStats();
   }
 
   private step(dt: number): void {
     const radioLabel = RADIO_FULL_NAMES[this.sound.radioChannel];
+    const prePlayerPos = this.getCurrentPlayerPos();
+
+    this.activities.update(dt, this.elapsed, this.started && !this.photoMode, prePlayerPos);
+    const actState = this.activities.getState();
 
     this.car.update(
       dt,
       this.elapsed,
       this.input,
-      this.started && this.mode === 'drive',
+      this.started && this.mode === 'drive' && !this.photoMode,
       this.town.collisions,
       radioLabel,
+      actState.clockText,
     );
 
-    if (this.started && this.mode === 'walk') {
-      this.updateWalker(dt);
+    if (this.started && this.mode === 'walk' && !this.photoMode) {
+      if (actState.sittingCampfire) {
+        if (Math.hypot(this.input.moveForward, this.input.moveRight) > 0.15) {
+          this.exitCampfireSit();
+        }
+      } else {
+        this.updateWalker(dt);
+      }
     }
 
     if (!this.started) {
@@ -919,13 +1371,19 @@ export class ChristmasNightEngine {
       const cy = getTerrainHeight(cx, cz) + 9.5;
       this.camera.position.set(cx, cy, cz);
       this.camera.lookAt(0, 7.2, 54);
+    } else if (this.photoMode) {
+      this.updatePhotoCamera();
     } else if (this.mode === 'drive') {
       this.updateDriveCamera(dt);
+    } else if (this.activities.getState().sittingCampfire) {
+      this.updateCampfireCamera(dt);
     } else {
-      this.updateWalkCamera();
+      this.updateWalkCamera(dt);
     }
 
     const playerPos = this.getCurrentPlayerPos();
+    const distToCar = playerPos.distanceTo(this.car.position);
+    this.syncHeadlightShadows(distToCar);
 
     // 让月光实时阴影相机平滑锁定玩家周边 110m 区域，走到山谷哪一处都有清晰树影与建筑影
     if (this.quality === 'cinematic' && this.moonLight) {
@@ -935,7 +1393,7 @@ export class ChristmasNightEngine {
     }
 
     const hl = this.car.getHeadlightBeamInfo();
-    if (this.started && this.mode === 'drive') {
+    if (this.started && this.mode === 'drive' && !this.photoMode) {
       this.snowCarVelocity.set(this.car.vx, 0, this.car.vz);
     } else {
       this.snowCarVelocity.set(0, 0, 0);
@@ -945,7 +1403,9 @@ export class ChristmasNightEngine {
     this.snowMotionCtx.headlightDir = hl.direction;
     this.snowMotionCtx.headlightPower = hl.power;
 
+    this.town.setMidnightVillageWave(actState.midnightWaveProgress);
     this.town.update(dt, this.elapsed, playerPos);
+    this.livingWorld.update(dt, this.elapsed, playerPos, this.car.position);
     this.atmosphere.update(dt, this.elapsed, playerPos, this.scene, this.snowMotionCtx);
 
     if (this.finaleFireworksLeft > 0) {
@@ -961,7 +1421,7 @@ export class ChristmasNightEngine {
       }
     }
 
-    if (this.started && this.mode === 'drive' && this.cockpitView) {
+    if (this.started && this.mode === 'drive' && this.cockpitView && !this.photoMode) {
       this.updateWindshieldSnow(dt);
     }
 
@@ -977,12 +1437,11 @@ export class ChristmasNightEngine {
       Math.max(0, 1 - distCampfire / 22),
       inCabin ? 1 : Math.max(0, 1 - distCabinFire / 12) * 0.45,
     );
-    const distToCar = playerPos.distanceTo(this.car.position);
 
     this.sound.update(
       dt,
       this.car.forwardSpeed * 3.6,
-      this.started && this.mode === 'drive',
+      this.started && this.mode === 'drive' && !this.photoMode,
       inCabin,
       distToCar,
       fireProx,
@@ -998,6 +1457,35 @@ export class ChristmasNightEngine {
         this.emitHud();
       }
     }
+  }
+
+  private updatePhotoCamera(): void {
+    const cosP = Math.cos(this.photoOrbitPitch);
+    const ox = Math.sin(this.photoOrbitYaw) * cosP * this.photoOrbitDist;
+    const oy = Math.sin(this.photoOrbitPitch) * this.photoOrbitDist;
+    const oz = Math.cos(this.photoOrbitYaw) * cosP * this.photoOrbitDist;
+    const cx = this.photoPivot.x + ox;
+    const cz = this.photoPivot.z + oz;
+    const minY = getTerrainHeight(cx, cz) + 0.45;
+    const cy = Math.max(minY, this.photoPivot.y + oy);
+    this.camera.position.set(cx, cy, cz);
+    this.camera.lookAt(this.photoPivot);
+  }
+
+  private updateCampfireCamera(dt: number): void {
+    this.campfireOrbitAngle += dt * 0.14;
+    const fireX = 92;
+    const fireZ = 10;
+    const fireY = getTerrainHeight(fireX, fireZ);
+    const radius = 4.35;
+    const targetX = fireX + Math.sin(this.campfireOrbitAngle) * radius;
+    const targetZ = fireZ + Math.cos(this.campfireOrbitAngle) * radius;
+    const targetY = getTerrainHeight(targetX, targetZ) + 1.38;
+
+    this.campfireCamTarget.set(targetX, targetY, targetZ);
+    const alpha = dt > 0 ? Math.min(1, dt * 3.4) : 1;
+    this.camera.position.lerp(this.campfireCamTarget, alpha);
+    this.camera.lookAt(fireX, fireY + 0.92, fireZ);
   }
 
   private updateDriveCamera(dt: number): void {
@@ -1065,18 +1553,28 @@ export class ChristmasNightEngine {
     }
   }
 
-  private updateWalkCamera(): void {
+  private updateWalkCamera(dt: number): void {
     const moving = Math.hypot(this.input.moveForward, this.input.moveRight) > 0.05;
     const bobY = moving ? Math.sin(this.walkBobPhase) * 0.055 : Math.sin(this.elapsed * 1.4) * 0.012;
     const bobX = moving ? Math.cos(this.walkBobPhase * 0.5) * 0.025 : 0;
 
+    let eyeHeight = 1.66 + bobY;
+    let pitch = this.walkerPitch;
+    if (this.snowAngelLookTimer > 0) {
+      this.snowAngelLookTimer = Math.max(0, this.snowAngelLookTimer - dt);
+      const p = 1 - this.snowAngelLookTimer / 2.6;
+      const angelLift = Math.sin(p * Math.PI);
+      eyeHeight = THREE.MathUtils.lerp(1.66 + bobY, 0.58, angelLift * 0.85);
+      pitch = THREE.MathUtils.lerp(this.walkerPitch, 1.08, angelLift);
+    }
+
     this.camera.position.set(
       this.walkerPos.x + bobX,
-      this.walkerPos.y + 1.66 + bobY,
+      this.walkerPos.y + eyeHeight,
       this.walkerPos.z,
     );
     this.camera.rotation.order = 'YXZ';
-    this.camera.rotation.set(this.walkerPitch, this.walkerYaw, 0);
+    this.camera.rotation.set(pitch, this.walkerYaw, 0);
   }
 
   private clearWindshieldCanvas(): void {

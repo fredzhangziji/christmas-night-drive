@@ -579,24 +579,24 @@ export class SnowCar {
     this.clusterFillLight.position.set(-0.346, 0.84, -0.56);
     this.root.add(this.clusterFillLight);
 
-    // 3) 超纤细 OEM 级暖琥珀氛围光导缝线（半径 1.4mm 紧密嵌入副驾下仪表台折线，柔和克制无浮空橘管感）
+    // 3) 超纤细 OEM 级嵌入式暖琥珀氛围光导缝线（半径 1.0mm，深嵌下仪表台折缝 -9mm，柔和内敛绝非浮空橘管）
     this.ambientStripMat = new THREE.MeshStandardMaterial({
-      color: 0x2a1408,
-      emissive: new THREE.Color('#e07b28'),
-      emissiveIntensity: 0.48,
-      roughness: 0.35,
+      color: 0x1e0e06,
+      emissive: new THREE.Color('#c96a22'),
+      emissiveIntensity: 0.22,
+      roughness: 0.4,
       metalness: 0.05,
     });
 
     const passengerCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0.16, 0.752, -0.514),
-      new THREE.Vector3(0.26, 0.757, -0.558),
-      new THREE.Vector3(0.42, 0.759, -0.563),
-      new THREE.Vector3(0.58, 0.757, -0.562),
-      new THREE.Vector3(0.64, 0.754, -0.542),
+      new THREE.Vector3(0.16, 0.752, -0.523),
+      new THREE.Vector3(0.26, 0.757, -0.567),
+      new THREE.Vector3(0.42, 0.759, -0.572),
+      new THREE.Vector3(0.58, 0.757, -0.571),
+      new THREE.Vector3(0.64, 0.754, -0.551),
     ]);
     const passengerStrip = new THREE.Mesh(
-      new THREE.TubeGeometry(passengerCurve, 24, 0.0014, 6, false),
+      new THREE.TubeGeometry(passengerCurve, 24, 0.0010, 6, false),
       this.ambientStripMat,
     );
     passengerStrip.castShadow = false;
@@ -608,8 +608,8 @@ export class SnowCar {
   }
 
   private buildHeadlights(): void {
-    // 真实汽车 IES 双光束投影大灯（SpotLight.map 呈现 Forza 级左右双核心 + 非对称明暗切线！）
-    this.mainSpotLight = new THREE.SpotLight(0xffe6be, 260, 128, Math.PI / 3.4, 0.35, 1.35);
+    // 真实汽车 IES 双光束投影大灯（SpotLight.map 呈现 Forza 级左右双核心 + 柔和 penumbra，避免车头近处雪地爆白）
+    this.mainSpotLight = new THREE.SpotLight(0xffe6be, 165, 128, Math.PI / 3.4, 0.48, 1.35);
     this.mainSpotLight.map = createHeadlightIESTexture();
     this.mainSpotLight.position.set(0, 0.78, -2.05);
     this.mainSpotLight.castShadow = true;
@@ -905,7 +905,23 @@ export class SnowCar {
   }
 
   setShadowsEnabled(enabled: boolean): void {
+    this.setHeadlightShadowsEnabled(enabled);
+  }
+
+  setHeadlightShadowsEnabled(enabled: boolean): void {
     this.mainSpotLight.castShadow = enabled;
+  }
+
+  setHeadlightShadowMapSize(size: number): void {
+    const clamped = Math.max(256, Math.min(2048, Math.round(size)));
+    if (this.mainSpotLight.shadow.mapSize.x === clamped && this.mainSpotLight.shadow.mapSize.y === clamped) {
+      return;
+    }
+    this.mainSpotLight.shadow.mapSize.set(clamped, clamped);
+    if (this.mainSpotLight.shadow.map) {
+      this.mainSpotLight.shadow.map.dispose();
+      this.mainSpotLight.shadow.map = null;
+    }
   }
 
   cycleHeadlight(): HeadlightMode {
@@ -917,8 +933,9 @@ export class SnowCar {
   }
 
   private applyHeadlightState(): void {
+    this.mainSpotLight.penumbra = 0.48;
     if (this.headlightMode === 'high') {
-      this.mainSpotLight.intensity = 265;
+      this.mainSpotLight.intensity = 165;
       this.mainSpotLight.distance = 132;
       this.mainSpotLight.angle = Math.PI / 3.3;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 3.0;
@@ -930,7 +947,7 @@ export class SnowCar {
       }
       this.glassUniforms.uHeadlightPower.value = 1.0;
     } else if (this.headlightMode === 'low') {
-      this.mainSpotLight.intensity = 135;
+      this.mainSpotLight.intensity = 92;
       this.mainSpotLight.distance = 72;
       this.mainSpotLight.angle = Math.PI / 4.2;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 1.6;
@@ -979,7 +996,7 @@ export class SnowCar {
       this.clusterFillLight.intensity = insideCockpit ? 0.07 : !isPlayerInside ? 0.03 : 0.0;
     }
     if (this.ambientStripMat) {
-      this.ambientStripMat.emissiveIntensity = insideCockpit ? 0.48 : 0.24;
+      this.ambientStripMat.emissiveIntensity = insideCockpit ? 0.22 : 0.08;
     }
 
     this.glassUniforms.uInsideFactor.value = insideCockpit ? 1.0 : 0.0;
@@ -1017,6 +1034,7 @@ export class SnowCar {
     isDriving: boolean,
     collisions: CollisionWorld,
     radioLabel: string,
+    clockText = '23:40',
   ): void {
     this.surface = getSurfaceType(this.position.x, this.position.z, false);
 
@@ -1155,6 +1173,8 @@ export class SnowCar {
       radioLabel,
       elapsed,
       this.forwardSpeed < -0.3,
+      false,
+      clockText,
     );
 
     if (this.position.distanceTo(this.lastTrackPos) > 1.15) {
