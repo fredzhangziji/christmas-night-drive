@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#060c18" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>雪夜驰行 · Christmas Night Drive</title>
+    <meta
+      name="description"
+      content="在圣诞夜的北欧雪国，第一视角开车兜风、下车踩雪散步、走进暖炉小屋看极光与漫天飞雪。"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="scene-canvas" aria-label="雪夜驰行 3D 场景"></canvas>
+
+      <!-- 挡风玻璃霜雪屏幕空间叠加层（仅车内视角生效） -->
+      <canvas id="windshield-overlay" aria-hidden="true"></canvas>
+
+      <!-- 开屏电影感引导层 -->
+      <div id="intro-overlay" class="overlay-screen">
+        <div class="intro-card">
+          <div class="intro-badge">CHRISTMAS EVE · MIDNIGHT DRIVE</div>
+          <h1 class="intro-title">雪夜驰行</h1>
+          <p class="intro-subtitle">
+            在圣诞夜的北欧雪谷，点亮车灯沿环湖雪路驰行。<br />
+            随时下车踩雪散步、走上极光栈桥，或推门进暖炉小屋听雪。
+          </p>
+
+          <div class="intro-features">
+            <span>🚗 第一视角驾驶舱</span>
+            <span>❄️ 冰湖漂移与雪山观景</span>
+            <span>🏠 步入式暖炉木屋</span>
+            <span>✨ 5 处雪夜打卡</span>
+          </div>
+
+          <label class="nickname-field">
+            <span>明信片署名（选填）</span>
+            <input
+              id="nickname-input"
+              type="text"
+              maxlength="14"
+              placeholder="例如：阿远 / 晚风"
+              autocomplete="off"
+            />
+          </label>
+
+          <button id="start-btn" class="primary-btn" type="button">
+            <span class="btn-glow"></span>
+            <span>🚗 点亮车灯 · 进入圣诞夜</span>
+          </button>
+
+          <p class="intro-tip">
+            手机横屏视野更宽阔 · 竖屏同样流畅可玩 · 电脑支持 WASD + 鼠标环顾
+          </p>
+        </div>
+      </div>
+
+      <!-- 游戏内极简 HUD -->
+      <div id="hud" class="hud hidden">
+        <!-- 顶部栏：罗盘 + 进度 + 功能图标 -->
+        <header class="hud-top">
+          <div class="hud-top-left">
+            <button id="landmarks-btn" class="pill-btn" type="button" title="查看雪夜打卡点">
+              <span class="pill-icon">✨</span>
+              <span id="landmark-progress">0 / 5</span>
+            </button>
+            <div class="compass-bar" aria-label="方位罗盘">
+              <div id="compass-track" class="compass-track"></div>
+              <div class="compass-needle"></div>
+            </div>
+          </div>
+
+          <div class="hud-top-right">
+            <button id="weather-btn" class="icon-btn" type="button" title="切换雪夜天气">
+              <span id="weather-icon">❄️</span>
+              <span id="weather-label" class="icon-label">小雪</span>
+            </button>
+            <button id="firework-btn" class="icon-btn" type="button" title="放烟花 (F)">
+              <span>🎇</span>
+              <span class="icon-label">烟花</span>
+            </button>
+            <button id="postcard-btn" class="icon-btn" type="button" title="定格圣诞明信片 (P)">
+              <span>📸</span>
+              <span class="icon-label">明信片</span>
+            </button>
+            <button id="radio-btn" class="icon-btn" type="button" title="切换车载电台 (M)">
+              <span>📻</span>
+              <span id="radio-label" class="icon-label">八音盒</span>
+            </button>
+            <button id="settings-btn" class="icon-btn" type="button" title="画质与操作说明">
+              <span>⚙️</span>
+            </button>
+          </div>
+        </header>
+
+        <!-- 状态与地点提示横幅 -->
+        <div id="location-banner" class="location-banner hidden">
+          <div id="location-title" class="location-title"></div>
+          <div id="location-sub" class="location-sub"></div>
+        </div>
+
+        <!-- 中心微弱提示（打卡靠近 / 室内提示 / 冰面提示） -->
+        <div id="toast-bar" class="toast-bar hidden"></div>
+
+        <!-- 打卡点靠近互动按钮 -->
+        <div id="interact-wrap" class="interact-wrap hidden">
+          <button id="interact-btn" class="interact-btn" type="button">
+            <span class="interact-pulse"></span>
+            <span id="interact-text">✨ 点亮打卡点</span>
+          </button>
+        </div>
+
+        <!-- 驾驶模式底部控制 -->
+        <div id="drive-controls" class="controls-layer">
+          <div class="drive-left">
+            <button id="steer-left" class="touch-pad steer-pad" type="button" aria-label="向左转向">
+              ◀
+            </button>
+            <button id="steer-right" class="touch-pad steer-pad" type="button" aria-label="向右转向">
+              ▶
+            </button>
+          </div>
+
+          <div class="drive-center">
+            <div class="speed-pill">
+              <span id="speed-value">0</span>
+              <span class="speed-unit">km/h</span>
+              <span id="surface-tag" class="surface-tag">雪路</span>
+            </div>
+            <div class="car-action-row">
+              <button id="headlight-btn" class="mini-toggle active" type="button" title="远近光/车灯 (L)">
+                💡 远光
+              </button>
+              <button id="wiper-btn" class="mini-toggle active" type="button" title="雨刮器 (R)">
+                🌧️ 雨刮
+              </button>
+              <button id="horn-btn" class="mini-toggle" type="button" title="鸣笛 (H)">
+                📯 鸣笛
+              </button>
+              <button id="view-toggle-btn" class="mini-toggle" type="button" title="切换车内/纯净视角 (V)">
+                🪟 舱内
+              </button>
+              <button id="exit-car-btn" class="mode-switch-btn" type="button" title="下车散步 (E)">
+                🚶 下车散步
+              </button>
+            </div>
+          </div>
+
+          <div class="drive-right">
+            <button id="brake-btn" class="touch-pad pedal-brake" type="button" aria-label="刹车或倒车">
+              <span class="pedal-title">倒/刹</span>
+              <span class="pedal-sub">R / B</span>
+            </button>
+            <button id="gas-btn" class="touch-pad pedal-gas" type="button" aria-label="踩油门前进">
+              <span class="pedal-title">油门</span>
+              <span class="pedal-sub">DRIVE</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 散步模式底部控制 -->
+        <div id="walk-controls" class="controls-layer hidden">
+          <div class="walk-left">
+            <div id="joystick-zone" class="joystick-zone" aria-label="移动摇杆">
+              <div class="joystick-ring">
+                <div id="joystick-knob" class="joystick-knob"></div>
+              </div>
+              <span class="joystick-hint">拖动散步</span>
+            </div>
+          </div>
+
+          <div class="walk-right">
+            <button id="sprint-btn" class="mini-toggle" type="button" title="小跑 (Shift)">
+              🏃 轻跑
+            </button>
+            <button id="enter-car-btn" class="mode-switch-btn primary-mode" type="button" title="回到车里 (E)">
+              🚗 回到车里
+            </button>
+          </div>
+        </div>
+
+        <!-- 桌面键盘快捷提示 -->
+        <div id="desktop-hint" class="desktop-hint">
+          WASD 驾驶/散步 · 拖拽画面环顾 · E 上下车 · L 车灯 · R 雨刮 · M 电台 · F 烟花 · P 明信片
+        </div>
+      </div>
+
+      <!-- 打卡清单弹窗 -->
+      <div id="landmarks-modal" class="modal-backdrop hidden">
+        <div class="modal-card">
+          <div class="modal-header">
+            <h2>✨ 圣诞雪夜打卡手册</h2>
+            <button id="close-landmarks" class="close-x" type="button" aria-label="关闭">✕</button>
+          </div>
+          <p class="modal-desc">
+            点亮全部 5 处雪夜地标，将触发整座山谷的盛大圣诞烟花秀与极光演出。点击任意地点可设为罗盘优先指引。
+          </p>
+          <div id="landmarks-list" class="landmarks-list"></div>
+        </div>
+      </div>
+
+      <!-- 设置与画质弹窗 -->
+      <div id="settings-modal" class="modal-backdrop hidden">
+        <div class="modal-card compact">
+          <div class="modal-header">
+            <h2>⚙️ 画面与操控设置</h2>
+            <button id="close-settings" class="close-x" type="button" aria-label="关闭">✕</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-name">画质模式</div>
+              <div class="setting-sub">微信中低端手机建议选「流畅」省电稳帧</div>
+            </div>
+            <div class="segmented" id="quality-segmented">
+              <button data-quality="smooth" type="button">流畅</button>
+              <button data-quality="cinematic" class="active" type="button">精致</button>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-name">环境与车载音频</div>
+              <div class="setting-sub">包含车载圣诞电台、引擎、踩雪与篝火声</div>
+            </div>
+            <button id="mute-toggle-btn" class="mini-toggle active" type="button">🔊 开启中</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-name">复位车辆到圣诞广场</div>
+              <div class="setting-sub">若开进深雪林卡住，可一键回到广场主路</div>
+            </div>
+            <button id="reset-car-btn" class="mini-toggle" type="button">🔄 回到广场</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-name">召唤圣诞老人雪橇</div>
+              <div class="setting-sub">让发光驯鹿雪橇即刻掠过头顶夜空</div>
+            </div>
+            <button id="summon-santa-btn" class="mini-toggle" type="button">🛷 召唤雪橇</button>
+          </div>
+          <div class="controls-guide">
+            <div><strong>手机操控：</strong>开车点左右转向+油门，中上部划屏看窗外；下车用左下摇杆散步、右侧划屏转头。</div>
+            <div><strong>电脑操控：</strong>WASD/方向键移动，鼠标拖拽环顾，E 上下车，L 切车灯，R 切雨刮，V 切舱内/纯净视角，M 切电台，F 放烟花，P 拍明信片。</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 圣诞明信片弹窗 -->
+      <div id="postcard-modal" class="modal-backdrop hidden">
+        <div class="modal-card postcard-modal-card">
+          <div class="modal-header">
+            <h2>📸 圣诞雪夜明信片</h2>
+            <button id="close-postcard" class="close-x" type="button" aria-label="关闭">✕</button>
+          </div>
+          <div class="postcard-preview-wrap">
+            <img id="postcard-img" alt="圣诞雪夜明信片" />
+          </div>
+          <p class="postcard-hint">微信中可长按上方明信片直接保存或转发给好友</p>
+          <div class="postcard-actions">
+            <button id="download-postcard-btn" class="primary-btn small" type="button">
+              ⬇️ 下载高清明信片
+            </button>
+            <button id="retake-postcard-btn" class="secondary-btn" type="button">
+              继续逛风景
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 全点亮盛典弹窗 -->
+      <div id="finale-modal" class="modal-backdrop hidden">
+        <div class="modal-card compact finale-card">
+          <div class="finale-icon">🎄✨🎆</div>
+          <h2>圣诞夜的灯火，已全部为你点亮</h2>
+          <p class="modal-desc">
+            极光正在雪谷上空盛放，驯鹿雪橇掠过星夜，愿今晚的雪与灯光，温暖你一整年的旅途。
+          </p>
+          <div class="postcard-actions">
+            <button id="finale-postcard-btn" class="primary-btn small" type="button">
+              📸 定格此刻明信片
+            </button>
+            <button id="close-finale" class="secondary-btn" type="button">
+              留在雪夜继续逛
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
