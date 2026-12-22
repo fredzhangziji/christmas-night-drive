@@ -13,6 +13,7 @@ import {
   createHeadlightIESTexture,
   createSoftMistTexture,
   createTireTrackTexture,
+  createWindshieldFrostTexture,
   DashboardTexture,
 } from '../world/textures';
 
@@ -70,13 +71,37 @@ export class SnowCar {
   private headlightBulbMats: THREE.MeshStandardMaterial[] = [];
   private taillightMats: THREE.MeshStandardMaterial[] = [];
   private glassMat: THREE.MeshPhysicalMaterial | null = null;
+  private glassUniforms = {
+    uInsideFactor: { value: 1.0 },
+    uHeadlightPower: { value: 1.0 },
+    uTime: { value: 0.0 },
+    uFrostMap: { value: null as THREE.Texture | null },
+  };
   private dashClusterScreen!: THREE.Mesh;
   private dashboard = new DashboardTexture();
 
-  // 真实 IES 双光束物理大灯
+  // 午夜座舱层次补光与低位暖琥珀氛围灯带
+  private cabinBounceLight!: THREE.PointLight;
+  private clusterFillLight!: THREE.PointLight;
+  private ambientStripGroup = new THREE.Group();
+  private ambientStripMat!: THREE.MeshStandardMaterial;
+
+  // 真实 IES 双光束物理大灯 + 柔和体积寒雾光柱
   private mainSpotLight!: THREE.SpotLight;
   private spotTarget = new THREE.Object3D();
   private headlightHalos: THREE.Sprite[] = [];
+  private headlightBeams: THREE.Mesh[] = [];
+  private headlightBeamMat!: THREE.ShaderMaterial;
+
+  // 复用的世界空间大灯光束参数（供 atmosphere 照亮光柱内雪花，零每帧分配）
+  private beamOriginLocal = new THREE.Vector3(0, 0.66, -2.18);
+  private beamDirLocal = new THREE.Vector3(0, -0.03, -1).normalize();
+  private beamQuatTmp = new THREE.Quaternion();
+  private beamInfo = {
+    origin: new THREE.Vector3(),
+    direction: new THREE.Vector3(0, 0, -1),
+    power: 1.0,
+  };
 
   // 羽化双雪辙痕迹
   private trackMesh!: THREE.InstancedMesh;
@@ -108,6 +133,7 @@ export class SnowCar {
 
     this.setupRealisticCarMaterialsAndNodes();
     this.setupClusterDisplay();
+    this.buildCockpitLighting();
     this.buildHeadlights();
     this.buildTireTracks(scene);
     this.buildSnowSprayAndExhaust(scene);
@@ -152,52 +178,56 @@ export class SnowCar {
       envMapIntensity: 1.4,
     });
 
-    // 编织碳纤维（修复原先惨白 Carbon_Fiber [0.8,0.8,0.8]！）
+    // 编织碳纤维（克制清漆与环境光反射，避免方向盘 12 点钟方向出现高光过曝与泛光！）
     const carbonFiberMat = new THREE.MeshPhysicalMaterial({
       map: carbonTex.map,
       roughnessMap: carbonTex.roughnessMap,
       color: 0xffffff,
-      metalness: 0.25,
+      metalness: 0.24,
       roughness: 0.42,
-      clearcoat: 0.72,
-      clearcoatRoughness: 0.18,
-      envMapIntensity: 0.95,
+      clearcoat: 0.64,
+      clearcoatRoughness: 0.22,
+      envMapIntensity: 0.56,
     });
 
-    // 深邃炭黑哑光真皮
+    // 深邃午夜炭黑真皮（压低环境光强度以体现封闭座舱的深沉质感，拒绝发白灰塑料！）
     const interiorLeatherMat = new THREE.MeshStandardMaterial({
-      color: 0x16181d,
-      roughness: 0.68,
+      color: 0x15181f,
+      roughness: 0.62,
       metalness: 0.04,
+      envMapIntensity: 0.42,
     });
 
     // 豪华暗酒红超跑缝线真皮饰边
     const crimsonLeatherMat = new THREE.MeshStandardMaterial({
-      color: 0x3b1317,
-      roughness: 0.7,
+      color: 0x3a1216,
+      roughness: 0.64,
       metalness: 0.05,
+      envMapIntensity: 0.45,
     });
 
-    // 深炭灰翻毛皮 Alcantara
+    // 深炭灰翻毛皮 Alcantara（低环境光反射，让 A 柱、顶棚与门板保持深邃午夜轮廓）
     const alcantaraMat = new THREE.MeshStandardMaterial({
-      color: 0x1c1f26,
+      color: 0x161920,
       roughness: 0.9,
-      metalness: 0.03,
+      metalness: 0.02,
+      envMapIntensity: 0.35,
     });
 
     // 植绒深炭黑地毯（修复原先惨白 Carpet [0.8,0.8,0.8]！）
     const carpetMat = new THREE.MeshStandardMaterial({
-      color: 0x111318,
+      color: 0x101217,
       roughness: 0.96,
       metalness: 0.0,
+      envMapIntensity: 0.3,
     });
 
     // 车内低调拉丝钛灰金属（替代过亮发白的 metal_gray）
     const interiorTitaniumMat = new THREE.MeshStandardMaterial({
-      color: 0x454d59,
+      color: 0x3e4550,
       metalness: 0.78,
-      roughness: 0.34,
-      envMapIntensity: 0.9,
+      roughness: 0.36,
+      envMapIntensity: 0.65,
     });
 
     // 外部精抛合金轮毂银金属
@@ -228,17 +258,109 @@ export class SnowCar {
       metalness: 0.04,
     });
 
-    // 极通透曲面汽车玻璃
+    // 极通透曲面汽车玻璃（车内视角：四角细霜微晶 + 前挡下沿极微暖琥珀仪表台倒影；车外视角：深色高光贴膜玻璃）
+    this.glassUniforms.uFrostMap.value = createWindshieldFrostTexture();
     this.glassMat = new THREE.MeshPhysicalMaterial({
       color: 0xc8ddf2,
       metalness: 0.08,
       roughness: 0.04,
       clearcoat: 1.0,
       transparent: true,
-      opacity: 0.09,
+      opacity: 0.06,
       depthWrite: false,
-      envMapIntensity: 0.55,
+      envMapIntensity: 0.42,
     });
+    this.glassMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uInsideFactor = this.glassUniforms.uInsideFactor;
+      shader.uniforms.uHeadlightPower = this.glassUniforms.uHeadlightPower;
+      shader.uniforms.uTime = this.glassUniforms.uTime;
+      shader.uniforms.uFrostMap = this.glassUniforms.uFrostMap;
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          attribute vec3 aWindshieldData;
+          varying vec3 vWsData;
+          varying vec3 vWsToCam;`,
+        )
+        .replace(
+          '#include <worldpos_vertex>',
+          `#include <worldpos_vertex>
+          vWsData = aWindshieldData;
+          vec4 wsWorldPos = modelMatrix * vec4(transformed, 1.0);
+          vWsToCam = cameraPosition - wsWorldPos.xyz;`,
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uInsideFactor;
+          uniform float uHeadlightPower;
+          uniform float uTime;
+          uniform sampler2D uFrostMap;
+          varying vec3 vWsData;
+          varying vec3 vWsToCam;`,
+        )
+        .replace(
+          '#include <color_fragment>',
+          `#include <color_fragment>
+          float wsMask = smoothstep(0.75, 0.98, vWsData.z) * uInsideFactor;
+          vec2 wuv = vWsData.xy;
+          float edgeX = abs(wuv.x);
+          float edgeY = abs(wuv.y);
+          float e2x = edgeX * edgeX;
+          float e2y = edgeY * edgeY;
+          float perim = pow(max(e2x * e2x + e2y * e2y, 1e-6), 0.25);
+
+          vec2 frostUv = wuv * vec2(1.42, 0.94) + 0.5;
+          vec3 frostSample1 = texture2D(uFrostMap, frostUv * 1.35).rgb;
+          vec3 frostSample2 = texture2D(uFrostMap, frostUv * 3.05 + vec2(0.37, 0.61)).rgb;
+          float crystalNoise = frostSample1.r * 0.65 + frostSample2.r * 0.35;
+          float microFacet = frostSample2.g;
+          float hazeVar = frostSample1.b;
+
+          // 中央 78% 保持绝对清澈通透，仅极周边与四角自然蔓延冷调冰霜
+          float edgeCreep = smoothstep(0.79, 1.03, perim + (crystalNoise - 0.5) * 0.14);
+          float cornerCreep = smoothstep(0.56, 0.94, edgeX * edgeY) * (0.45 + 0.55 * crystalNoise);
+          float clearDriverZone = smoothstep(0.52, 0.80, length((wuv - vec2(-0.28, 0.02)) * vec2(0.88, 1.08)));
+          float wsFrostAmount = clamp((edgeCreep * 0.80 + cornerCreep * 0.66) * clearDriverZone * (0.55 + 0.45 * hazeVar), 0.0, 1.0) * wsMask;
+
+          // 视角相关细微冰晶微闪（平滑正弦 + 严格防 NaN）
+          vec3 wsViewDir = vWsToCam / max(length(vWsToCam), 1e-4);
+          vec2 glintCell = floor(frostUv * 240.0);
+          float cellHash = fract(sin(dot(glintCell, vec2(127.1, 311.7))) * 43758.5453);
+          float sparkleWave = 0.5 + 0.5 * sin(cellHash * 6.28318 + dot(wsViewDir, vec3(13.5, 18.2, 10.7)) + uTime * 0.35);
+          float wsCrystalGlint = microFacet * pow(max(sparkleWave, 1e-4), 15.0) * wsFrostAmount * (0.35 + 0.45 * uHeadlightPower);
+
+          // 倾斜前挡下沿极淡暖琥珀仪表台与微弱冷蓝表盘倒影
+          float dashBand = smoothstep(-0.46, -0.96, wuv.y);
+          float gx = (wuv.x + 0.46) * 2.8;
+          float sx = (wuv.x - 0.36) * 2.4;
+          float gaugeGlow = exp(-(gx * gx));
+          float stripGlow = exp(-(sx * sx)) * 0.65;
+          float ridgeGlow = 0.26 * (1.0 - smoothstep(0.66, 1.0, edgeX));
+          float wsDashRefl = dashBand * (gaugeGlow * 0.62 + stripGlow * 0.44 + ridgeGlow) * wsMask;
+          float wsGaugeRefl = dashBand * gaugeGlow * wsMask;
+
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.64, 0.78, 0.94), wsFrostAmount * 0.68);`,
+        )
+        .replace(
+          '#include <roughnessmap_fragment>',
+          `#include <roughnessmap_fragment>
+          roughnessFactor = mix(roughnessFactor, 0.64, wsFrostAmount * 0.85);`,
+        )
+        .replace(
+          '#include <opaque_fragment>',
+          `vec3 frostAmbient = vec3(0.32, 0.44, 0.62) * wsFrostAmount * 0.46 + vec3(0.86, 0.94, 1.0) * wsCrystalGlint * 0.62;
+          vec3 dashReflection = vec3(0.95, 0.54, 0.22) * wsDashRefl * 0.16 + vec3(0.42, 0.74, 1.0) * wsGaugeRefl * 0.055;
+          outgoingLight += frostAmbient + dashReflection;
+          diffuseColor.a = clamp(diffuseColor.a + wsFrostAmount * 0.33 + wsDashRefl * 0.08, 0.0, 0.74);
+          #include <opaque_fragment>`,
+        );
+    };
+    this.glassMat.customProgramCacheKey = () => 'ferrari-windshield-frost-v1';
 
     const headlightEmissiveMat = new THREE.MeshStandardMaterial({
       color: 0xfff3d8,
@@ -265,6 +387,9 @@ export class SnowCar {
     });
     this.taillightMats.push(taillightEmissiveMat);
 
+    // 先更新模型矩阵以便精确标注挡风玻璃内表面归一化坐标属性
+    this.carModel.updateMatrixWorld(true);
+
     // 逐一精确替换 ferrari.glb 全 17 种材质，100% 消灭惨白塑料件！
     this.carModel.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
@@ -280,6 +405,7 @@ export class SnowCar {
       if (mName === 'body_color' || oName === 'body') {
         obj.material = bodyPaintMat;
       } else if (mName === 'glass_gray' || oName === 'glass') {
+        this.tagWindshieldAttributes(obj);
         obj.material = this.glassMat!;
         obj.castShadow = false;
       } else if (oName === 'steering_red_lights' || (obj.parent?.name === 'steering_wheel' && mName === 'taillight_glass')) {
@@ -336,6 +462,90 @@ export class SnowCar {
   }
 
   /**
+   * 为玻璃网格写入 `aWindshieldData = (u, v, mask)` 顶点属性：
+   * 仅精准命中前挡风玻璃内表面（自动排除车灯罩、侧窗、后机盖玻璃与表盘罩），
+   * 并按实际梯形高度分带归一化 u/v ∈ [-1, 1]，确保四角冰霜严丝合缝贴合 A 柱与上下檐！
+   */
+  private tagWindshieldAttributes(mesh: THREE.Mesh): void {
+    const geo = mesh.geometry;
+    const posAttr = geo.attributes.position;
+    const norAttr = geo.attributes.normal;
+    const data = new Float32Array((posAttr ? posAttr.count : 0) * 3);
+    if (!posAttr || !norAttr) {
+      geo.setAttribute('aWindshieldData', new THREE.BufferAttribute(data, 3));
+      return;
+    }
+
+    const carInv = this.carModel.matrixWorld.clone().invert();
+    const toCar = carInv.multiply(mesh.matrixWorld);
+    const normToCar = new THREE.Matrix3().getNormalMatrix(toCar);
+    const vPos = new THREE.Vector3();
+    const vNor = new THREE.Vector3();
+
+    const hits: Array<{ idx: number; x: number; y: number }> = [];
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (let i = 0; i < posAttr.count; i++) {
+      vPos.fromBufferAttribute(posAttr, i).applyMatrix4(toCar);
+      vNor.fromBufferAttribute(norAttr, i).applyMatrix3(normToCar).normalize();
+
+      // 仅匹配前挡风玻璃内壁（法线朝向座舱内下后方 ny < -0.48, nz > 0.22，完美避开表盘立面玻璃 ny > 0）
+      if (vPos.z > -1.28 && vPos.z < -0.18 && vPos.y > 0.82 && vNor.y < -0.48 && vNor.z > 0.22) {
+        hits.push({ idx: i, x: vPos.x, y: vPos.y });
+        if (vPos.y < minY) minY = vPos.y;
+        if (vPos.y > maxY) maxY = vPos.y;
+      }
+    }
+
+    if (hits.length > 0 && maxY - minY > 0.05) {
+      const bands = 10;
+      const bandMinX = new Array<number>(bands).fill(Infinity);
+      const bandMaxX = new Array<number>(bands).fill(-Infinity);
+      const spanY = maxY - minY;
+
+      for (const h of hits) {
+        const b = Math.min(bands - 1, Math.max(0, Math.floor(((h.y - minY) / spanY) * bands)));
+        if (h.x < bandMinX[b]) bandMinX[b] = h.x;
+        if (h.x > bandMaxX[b]) bandMaxX[b] = h.x;
+      }
+
+      // 填补潜在空高度带，保证宽度归一化连续平滑
+      for (let b = 0; b < bands; b++) {
+        if (!Number.isFinite(bandMinX[b])) {
+          const fallback = b > 0 && Number.isFinite(bandMinX[b - 1]) ? b - 1 : -1;
+          bandMinX[b] = fallback >= 0 ? bandMinX[fallback] : -0.68;
+          bandMaxX[b] = fallback >= 0 ? bandMaxX[fallback] : 0.68;
+        }
+      }
+      for (let b = bands - 2; b >= 0; b--) {
+        if (bandMaxX[b] - bandMinX[b] < 0.1) {
+          bandMinX[b] = bandMinX[b + 1];
+          bandMaxX[b] = bandMaxX[b + 1];
+        }
+      }
+
+      for (const h of hits) {
+        const v01 = THREE.MathUtils.clamp((h.y - minY) / spanY, 0, 1);
+        const fBand = v01 * (bands - 1);
+        const b0 = Math.floor(fBand);
+        const b1 = Math.min(bands - 1, b0 + 1);
+        const frac = fBand - b0;
+        const loX = THREE.MathUtils.lerp(bandMinX[b0], bandMinX[b1], frac);
+        const hiX = THREE.MathUtils.lerp(bandMaxX[b0], bandMaxX[b1], frac);
+        const u01 = THREE.MathUtils.clamp((h.x - loX) / Math.max(0.1, hiX - loX), 0, 1);
+
+        const o = h.idx * 3;
+        data[o] = u01 * 2 - 1;
+        data[o + 1] = v01 * 2 - 1;
+        data[o + 2] = 1.0;
+      }
+    }
+
+    geo.setAttribute('aWindshieldData', new THREE.BufferAttribute(data, 3));
+  }
+
+  /**
    * 精准贴合 Ferrari 458 三联表槽位的透明底 OLED 仪表（正中圆表精准嵌合表圈，彻底消除重影穿帮！）
    */
   private setupClusterDisplay(): void {
@@ -349,7 +559,52 @@ export class SnowCar {
     this.dashClusterScreen = new THREE.Mesh(new THREE.PlaneGeometry(0.35, 0.11), screenMat);
     this.dashClusterScreen.position.set(-0.346, 0.839, -0.585);
     this.dashClusterScreen.rotation.x = -0.14;
+    this.dashClusterScreen.userData.skipGTAO = true;
     this.root.add(this.dashClusterScreen);
+  }
+
+  /**
+   * P0 午夜座舱层次光照：克制的穹顶暖琥珀漫反射 + 表壳内藏冷蓝微光 + 贴合下仪表台缝隙的 OEM 纤细暖琥珀氛围灯线
+   */
+  private buildCockpitLighting(): void {
+    // 1) 柔和座舱穹顶暖白琥珀补光（后移至座舱顶蓬处，柔和包裹方向盘、碳纤维辐条、中控棱线与 A 柱，绝不打白热点）
+    this.cabinBounceLight = new THREE.PointLight(0xffd8a8, 0.28, 2.3, 1.5);
+    this.cabinBounceLight.castShadow = false;
+    this.cabinBounceLight.position.set(0.02, 0.98, 0.12);
+    this.root.add(this.cabinBounceLight);
+
+    // 2) 仪表罩内藏冷调微弱背光（深嵌表壳内，轻拂拨片与方向盘内沿而绝不过曝方向盘 12 点钟轮缘）
+    this.clusterFillLight = new THREE.PointLight(0x8ec8ff, 0.07, 0.75, 2.0);
+    this.clusterFillLight.castShadow = false;
+    this.clusterFillLight.position.set(-0.346, 0.84, -0.56);
+    this.root.add(this.clusterFillLight);
+
+    // 3) 超纤细 OEM 级暖琥珀氛围光导缝线（半径 1.4mm 紧密嵌入副驾下仪表台折线，柔和克制无浮空橘管感）
+    this.ambientStripMat = new THREE.MeshStandardMaterial({
+      color: 0x2a1408,
+      emissive: new THREE.Color('#e07b28'),
+      emissiveIntensity: 0.48,
+      roughness: 0.35,
+      metalness: 0.05,
+    });
+
+    const passengerCurve = new THREE.CatmullRomCurve3([
+      new THREE.Vector3(0.16, 0.752, -0.514),
+      new THREE.Vector3(0.26, 0.757, -0.558),
+      new THREE.Vector3(0.42, 0.759, -0.563),
+      new THREE.Vector3(0.58, 0.757, -0.562),
+      new THREE.Vector3(0.64, 0.754, -0.542),
+    ]);
+    const passengerStrip = new THREE.Mesh(
+      new THREE.TubeGeometry(passengerCurve, 24, 0.0014, 6, false),
+      this.ambientStripMat,
+    );
+    passengerStrip.castShadow = false;
+    passengerStrip.receiveShadow = false;
+    passengerStrip.userData.skipGTAO = true;
+
+    this.ambientStripGroup.add(passengerStrip);
+    this.root.add(this.ambientStripGroup);
   }
 
   private buildHeadlights(): void {
@@ -383,6 +638,86 @@ export class SnowCar {
       halo.scale.set(1.5, 1.15, 1);
       this.root.add(halo);
       this.headlightHalos.push(halo);
+    }
+
+    // 极克制的双光束体积寒雾光柱（Fresnel 柔边 + 近端淡入 + 轴向柔和衰减，无硬边、不冲白木屋）
+    const beamLength = 18.0;
+    const beamGeo = new THREE.CylinderGeometry(0.22, 2.85, beamLength, 28, 8, true);
+    // 将窄端（uv.y = 1）置于原点并向前沿 -Z 延伸 18m
+    beamGeo.translate(0, -beamLength * 0.5, 0);
+    beamGeo.rotateX(Math.PI * 0.5);
+
+    this.headlightBeamMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.FrontSide,
+      fog: false,
+      uniforms: {
+        uOpacity: { value: 0.065 },
+        uTime: { value: 0.0 },
+      },
+      vertexShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+        void main() {
+          vUv = uv;
+          vNormalView = normalize(normalMatrix * normal);
+          vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+          vViewPos = -mvPosition.xyz;
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uOpacity;
+        uniform float uTime;
+        varying vec2 vUv;
+        varying vec3 vNormalView;
+        varying vec3 vViewPos;
+
+        void main() {
+          // t = 0 位于大灯口，t = 1 位于 18m 远处末端
+          float t = clamp(1.0 - vUv.y, 0.0, 1.0);
+
+          // 视角 Fresnel 柔边衰减（严格防零幂 NaN），彻底消除圆锥几何边界线
+          vec3 N = vNormalView / max(length(vNormalView), 1e-4);
+          vec3 V = vViewPos / max(length(vViewPos), 1e-4);
+          float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+          float fresnel = pow(max(ndotv, 1e-4), 2.2) * smoothstep(0.0, 0.04, ndotv);
+
+          // 近端柔和淡入 + 轴向物理散射衰减
+          float nearFade = smoothstep(0.0, 0.16, t);
+          float invT = clamp(1.0 - t, 0.0, 1.0);
+          float farFade = pow(max(invT, 1e-4), 1.9) * smoothstep(0.0, 0.04, invT);
+
+          // 相机极近距离时保护性淡出，避免贴脸闪白
+          float camFade = smoothstep(0.9, 3.0, length(vViewPos));
+
+          // 细微流动冬夜冷雾肌理
+          float mist = 0.88 + 0.12 * sin(vUv.x * 18.8495 + t * 5.0 - uTime * 0.85) * cos(t * 9.0 + uTime * 0.45);
+
+          float alpha = uOpacity * fresnel * nearFade * farFade * camFade * mist;
+          if (alpha < 0.0005) discard;
+
+          vec3 nearCol = vec3(1.0, 0.90, 0.72);
+          vec3 farCol = vec3(0.84, 0.91, 1.0);
+          vec3 col = mix(nearCol, farCol, t * 0.35);
+          gl_FragColor = vec4(col, alpha);
+        }
+      `,
+    });
+
+    for (const side of [-0.68, 0.68]) {
+      const cone = new THREE.Mesh(beamGeo, this.headlightBeamMat);
+      cone.position.set(side, 0.62, -2.18);
+      cone.rotation.x = -0.032;
+      cone.renderOrder = 2;
+      cone.castShadow = false;
+      cone.receiveShadow = false;
+      cone.userData.skipGTAO = true;
+      this.root.add(cone);
+      this.headlightBeams.push(cone);
     }
   }
 
@@ -588,25 +923,70 @@ export class SnowCar {
       this.mainSpotLight.angle = Math.PI / 3.3;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 3.0;
       for (const h of this.headlightHalos) h.visible = true;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0.065;
+      for (const b of this.headlightBeams) {
+        b.visible = true;
+        b.scale.set(1.0, 1.0, 1.0);
+      }
+      this.glassUniforms.uHeadlightPower.value = 1.0;
     } else if (this.headlightMode === 'low') {
       this.mainSpotLight.intensity = 135;
       this.mainSpotLight.distance = 72;
       this.mainSpotLight.angle = Math.PI / 4.2;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 1.6;
       for (const h of this.headlightHalos) h.visible = true;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0.032;
+      for (const b of this.headlightBeams) {
+        b.visible = true;
+        b.scale.set(0.86, 0.86, 0.72);
+      }
+      this.glassUniforms.uHeadlightPower.value = 0.5;
     } else {
       this.mainSpotLight.intensity = 0;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 0.05;
       for (const h of this.headlightHalos) h.visible = false;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0.0;
+      for (const b of this.headlightBeams) b.visible = false;
+      this.glassUniforms.uHeadlightPower.value = 0.0;
     }
   }
 
+  /**
+   * 导出世界空间前大灯光束原点、归一化前向方向与功率（供雪花粒子在光柱内产生暖金散射！）
+   */
+  getHeadlightBeamInfo(): { origin: THREE.Vector3; direction: THREE.Vector3; power: number } {
+    this.root.updateMatrixWorld(false);
+    this.beamInfo.origin.copy(this.beamOriginLocal).applyMatrix4(this.root.matrixWorld);
+    this.root.getWorldQuaternion(this.beamQuatTmp);
+    this.beamInfo.direction.copy(this.beamDirLocal).applyQuaternion(this.beamQuatTmp).normalize();
+    this.beamInfo.power =
+      this.headlightMode === 'high' ? 1.0 : this.headlightMode === 'low' ? 0.5 : 0.0;
+    return this.beamInfo;
+  }
+
   setCockpitVisible(showCockpit: boolean, isPlayerInside: boolean): void {
+    const insideCockpit = isPlayerInside && showCockpit;
     this.carModel.visible = !isPlayerInside || showCockpit;
-    this.dashClusterScreen.visible = isPlayerInside && showCockpit;
+    this.dashClusterScreen.visible = insideCockpit;
+    this.ambientStripGroup.visible = !isPlayerInside || showCockpit;
+
+    if (this.cabinBounceLight) {
+      this.cabinBounceLight.visible = insideCockpit || !isPlayerInside;
+      this.cabinBounceLight.intensity = insideCockpit ? 0.28 : !isPlayerInside ? 0.09 : 0.0;
+    }
+    if (this.clusterFillLight) {
+      this.clusterFillLight.visible = insideCockpit || !isPlayerInside;
+      this.clusterFillLight.intensity = insideCockpit ? 0.07 : !isPlayerInside ? 0.03 : 0.0;
+    }
+    if (this.ambientStripMat) {
+      this.ambientStripMat.emissiveIntensity = insideCockpit ? 0.48 : 0.24;
+    }
+
+    this.glassUniforms.uInsideFactor.value = insideCockpit ? 1.0 : 0.0;
     if (this.glassMat) {
-      this.glassMat.opacity = isPlayerInside ? 0.06 : 0.36;
-      this.glassMat.envMapIntensity = isPlayerInside ? 0.42 : 1.45;
+      this.glassMat.color.setHex(isPlayerInside ? 0xc8ddf2 : 0x1e2b3a);
+      this.glassMat.opacity = isPlayerInside ? 0.06 : 0.38;
+      this.glassMat.envMapIntensity = isPlayerInside ? 0.42 : 1.55;
     }
   }
 
@@ -781,6 +1161,9 @@ export class SnowCar {
       this.stampTireTracks();
       this.lastTrackPos.copy(this.position);
     }
+
+    this.glassUniforms.uTime.value = elapsed;
+    this.headlightBeamMat.uniforms.uTime.value = elapsed;
 
     this.updateDynamicParticles(dt);
   }

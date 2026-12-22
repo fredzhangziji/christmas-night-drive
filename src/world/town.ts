@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
+import type { QualityMode } from '../types';
 import type { LoadedAssets, PhotoPBRSet } from './assets';
 import {
   CABIN_POS,
@@ -11,15 +13,21 @@ import {
   WORLD_SIZE,
   getRoadNetwork,
   getTerrainHeight,
+  isInsideCabin,
   isOnFrozenLake,
   lakeNormalizedDist,
 } from './terrain';
 import { createContactShadowTexture, createGlowTexture, createSoftMistTexture } from './textures';
 import {
   addSnowDustingToMaterial,
+  createProceduralAsphaltMaterial,
+  createProceduralBarkMaterial,
+  createProceduralSnowMaterial,
+  createProceduralStoneMaterial,
+  createVolumetricBeamMaterial,
   createVolumetricFlameMaterial,
   enhanceFrozenLakeMaterial,
-  enhanceSnowGroundMaterial,
+  enhanceWindFoliageMaterial,
 } from './shaders';
 
 interface AnimatedFlame {
@@ -74,6 +82,111 @@ function ensureUv2(geo: THREE.BufferGeometry): void {
   if (uv && !geo.attributes.uv2) {
     geo.setAttribute('uv2', uv);
   }
+}
+
+/**
+ * 有机雕塑感积雪坡顶生成器：
+ * - 用高细分 BoxGeometry 配合确定性多频雪浪位移，在屋檐边缘塑出柔和波浪悬挑与微鼓风蚀雪脊，彻底消除直尺硬边！
+ * - eaveSide: -1 表示左坡（-X 为外屋檐，+X 为屋脊）；+1 表示右坡（+X 为外屋檐，-X 为屋脊）
+ */
+function buildSculptedSnowRoofGeometry(
+  slopeWidth: number,
+  thickness: number,
+  length: number,
+  eaveSide: -1 | 1,
+  seed: number,
+): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(slopeWidth, thickness, length, 10, 3, 22);
+  const pos = geo.attributes.position;
+  const halfW = Math.max(0.01, slopeWidth * 0.5);
+  const halfH = Math.max(0.01, thickness * 0.5);
+  const halfL = Math.max(0.01, length * 0.5);
+
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    const uSlope = (x * eaveSide) / halfW; // -1(屋脊) .. +1(外屋檐)
+    const vLen = z / halfL; // -1 .. +1
+    const yNorm = y / halfH; // -1(底面) .. +1(顶面)
+
+    const eaveMask = THREE.MathUtils.smoothstep(uSlope, 0.25, 1.0);
+    const endMask = THREE.MathUtils.smoothstep(Math.abs(vLen), 0.78, 1.0);
+
+    const w1 = Math.sin(z * 1.45 + seed * 3.17);
+    const w2 = Math.cos(z * 2.95 - seed * 1.83) * 0.55;
+    const w3 = Math.sin(z * 5.2 + x * 1.8 + seed * 5.4) * 0.25;
+    const wave = (w1 + w2 + w3) / 1.8;
+
+    // 1) 屋檐自然波浪悬挑
+    const overhang = eaveMask * (0.09 + 0.085 * (0.5 + 0.5 * wave));
+    x += eaveSide * overhang;
+
+    // 2) 顶面柔和风雪丘起伏 + 四周柔润倒角
+    if (yNorm > -0.2) {
+      const topFactor = THREE.MathUtils.clamp((yNorm + 0.2) / 1.2, 0, 1);
+      const pillow = Math.sin(x * 1.6 + seed) * Math.cos(z * 1.15 - seed * 0.7) * 0.045;
+      const eaveLip = eaveMask * (0.045 + 0.045 * wave);
+      const edgeBevel = eaveMask * eaveMask * 0.055 + endMask * endMask * 0.065;
+      y += topFactor * (pillow + eaveLip - edgeBevel);
+    }
+
+    // 3) 屋檐下沿厚雪垂唇（圆润包覆木封檐并衔接冰棱）
+    if (yNorm < 0.2) {
+      const botFactor = THREE.MathUtils.clamp((0.2 - yNorm) / 1.2, 0, 1);
+      const droop = eaveMask * eaveMask * (0.065 + 0.055 * (0.5 + 0.5 * Math.sin(z * 2.1 + seed * 2.3)));
+      y -= botFactor * droop;
+    }
+
+    // 4) 前后山墙端面边缘轻微自然波动
+    z += Math.sign(z || 1) * endMask * 0.035 * Math.sin(x * 2.4 + seed * 4.1);
+
+    pos.setXYZ(i, x, y, z);
+  }
+
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  ensureUv2(geo);
+  return geo;
+}
+
+/**
+ * 门廊小雨棚积雪雕塑顶（前后沿自然波浪垂雪）
+ */
+function buildSculptedCanopySnowGeometry(width: number, thickness: number, depth: number, seed: number): THREE.BufferGeometry {
+  const geo = new THREE.BoxGeometry(width, thickness, depth, 12, 2, 8);
+  const pos = geo.attributes.position;
+  const halfW = Math.max(0.01, width * 0.5);
+  const halfH = Math.max(0.01, thickness * 0.5);
+  const halfD = Math.max(0.01, depth * 0.5);
+
+  for (let i = 0; i < pos.count; i++) {
+    let x = pos.getX(i);
+    let y = pos.getY(i);
+    let z = pos.getZ(i);
+
+    const uX = x / halfW;
+    const vZ = z / halfD; // +1 为前檐
+    const yNorm = y / halfH;
+
+    const frontMask = THREE.MathUtils.smoothstep(vZ, 0.2, 1.0);
+    const sideMask = THREE.MathUtils.smoothstep(Math.abs(uX), 0.72, 1.0);
+    const wave = Math.sin(x * 3.1 + seed * 2.7) * 0.6 + Math.cos(x * 6.4 - seed) * 0.4;
+
+    z += frontMask * (0.045 + 0.04 * (0.5 + 0.5 * wave));
+    if (yNorm > 0) {
+      y += 0.03 * Math.cos(uX * 1.4) - (frontMask * frontMask * 0.03 + sideMask * sideMask * 0.035);
+    } else {
+      y -= frontMask * frontMask * (0.035 + 0.025 * (0.5 + 0.5 * wave));
+    }
+    pos.setXYZ(i, x, y, z);
+  }
+
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  ensureUv2(geo);
+  return geo;
 }
 
 /**
@@ -194,6 +307,18 @@ export class TownWorld {
   private cabinDoorOpen = 0;
   private celebrationBoost = 0;
   private cabinFireLight?: THREE.PointLight;
+  private lakeReflector?: Reflector;
+  private lakeIceMat?: THREE.MeshPhysicalMaterial;
+  private shadowsEnabled = true;
+  private reflectorAllowed = true;
+  private lastPlayerPos = new THREE.Vector3(27, 0, 61);
+
+  private snowMat!: THREE.MeshStandardMaterial;
+  private stoneMat!: THREE.MeshStandardMaterial;
+  private barkMat!: THREE.MeshStandardMaterial;
+  private streetLampConeGeo = new THREE.ConeGeometry(2.1, 4.4, 16, 1, true);
+  private streetLampBeamMat!: THREE.ShaderMaterial;
+  private streetLampGlowMat!: THREE.SpriteMaterial;
 
   private warmGlowTex = createGlowTexture('#ffdf9e', '#ff9633');
   private softMistTex = createSoftMistTexture();
@@ -212,6 +337,19 @@ export class TownWorld {
   constructor(scene: THREE.Scene, assets: LoadedAssets) {
     this.assets = assets;
 
+    // 共享程序化世界空间 PBR 材质（零平铺重复，统一全场景雪/石/树皮光感）
+    this.snowMat = createProceduralSnowMaterial(this.timeUniform);
+    this.stoneMat = createProceduralStoneMaterial();
+    this.barkMat = createProceduralBarkMaterial();
+    this.streetLampBeamMat = createVolumetricBeamMaterial('#ffc978', 0.12);
+    this.streetLampGlowMat = new THREE.SpriteMaterial({
+      map: this.warmGlowTex,
+      transparent: true,
+      opacity: 0.22,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
     this.buildTerrain();
     this.buildFrozenLake();
     this.buildRoadsAndStreetLamps();
@@ -221,14 +359,42 @@ export class TownWorld {
     this.buildSummitOverlook();
     this.buildWalkInCabin();
     this.buildLakeshoreRocksAndStumps();
+    this.buildCuratedScenicVignettes();
     this.buildPhotorealSpruceForest();
 
     scene.add(this.group);
   }
 
   setShadowsEnabled(enabled: boolean): void {
-    if (this.cabinFireLight) {
-      this.cabinFireLight.castShadow = enabled;
+    this.shadowsEnabled = enabled;
+    this.syncCabinShadow(this.lastPlayerPos);
+  }
+
+  setQuality(q: QualityMode): void {
+    const isCinematic = q === 'cinematic';
+    this.setShadowsEnabled(isCinematic);
+    this.reflectorAllowed = isCinematic && (typeof window === 'undefined' || window.innerWidth >= 768);
+    this.syncLakeReflector(this.lastPlayerPos);
+  }
+
+  private syncCabinShadow(playerPos: THREE.Vector3): void {
+    if (!this.cabinFireLight) return;
+    const distToCabin = Math.hypot(playerPos.x - CABIN_POS.x, playerPos.z - CABIN_POS.z);
+    this.cabinFireLight.castShadow = this.shadowsEnabled && distToCabin < 26;
+  }
+
+  private syncLakeReflector(playerPos: THREE.Vector3): void {
+    const showReflector =
+      this.reflectorAllowed &&
+      lakeNormalizedDist(playerPos.x, playerPos.z) < 2.2 &&
+      !isInsideCabin(playerPos.x, playerPos.z);
+    if (this.lakeReflector) {
+      this.lakeReflector.visible = showReflector;
+    }
+    if (this.lakeIceMat) {
+      // 开启实时平面反射时中心黑冰通透 (0.38) 呈现清晰倒影；远离/室内/流畅模式关闭反射并加厚至 0.92 保持深邃镜面感
+      this.lakeIceMat.opacity = showReflector ? 0.38 : 0.92;
+      this.lakeIceMat.envMapIntensity = showReflector ? 1.15 : 1.42;
     }
   }
 
@@ -245,6 +411,7 @@ export class TownWorld {
     });
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y + 0.05, z);
+    m.userData.skipGTAO = true;
     this.group.add(m);
   }
 
@@ -258,50 +425,145 @@ export class TownWorld {
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const z = pos.getZ(i);
-      pos.setY(i, getTerrainHeight(x, z));
+      let h = getTerrainHeight(x, z);
+      const lakeD = lakeNormalizedDist(x, z);
+      // 湖盆及近岸平滑下沉，杜绝粗糙地形三角面刺破 y=0.03 反射层与 y=0.055 冰面层形成锯齿切缝！
+      if (lakeD < 1.08) {
+        const basinDip = 1 - THREE.MathUtils.smoothstep(lakeD, 0.92, 1.08);
+        h -= 0.24 * basinDip;
+      }
+      pos.setY(i, h);
     }
     geo.computeVertexNormals();
 
-    const mat = makePhotoPBRMaterial(this.assets.textures.snow, {
-      color: 0xdbe6f2,
-      normalScale: 0.42,
-      roughness: 0.96,
-      metalness: 0.02,
-      envMapIntensity: 0.62,
-      aoMapIntensity: 0.65,
-    });
-    enhanceSnowGroundMaterial(mat, this.timeUniform);
-
-    const mesh = new THREE.Mesh(geo, mat);
+    const mesh = new THREE.Mesh(geo, this.snowMat);
     mesh.receiveShadow = true;
     this.group.add(mesh);
   }
 
   /**
-   * 物理写实深邃黑冰湖面 + 径向有机白霜岸线渐变（彻底消除机械切边与灰白水银反光！）
+   * 物理写实深邃黑冰湖面 + 实时平面镜面 Reflector + 碎裂冰纹与径向有机白霜岸线渐变
+   * - 下沉湖床 y=-0.24 -> 平面反射层 y=0.030 (renderOrder=-2, depthWrite=false) -> 半透黑冰裂纹层 y=0.055 (renderOrder=-1)
+   * - 三层严格错开高度、渲染顺序与 polygonOffset，彻底杜绝锯齿地形穿插与远近掠射角 Z-fighting！
    */
   private buildFrozenLake(): void {
+    const reflRx = LAKE_RX * 0.96;
+    const reflRz = LAKE_RZ * 0.96;
+    const reflectorGeo = new THREE.CircleGeometry(1, 56);
+    reflectorGeo.scale(reflRx, reflRz, 1);
+
+    const lakeReflectorShader = {
+      name: 'ArcticLakeReflectorShader',
+      uniforms: {
+        color: { value: null },
+        tDiffuse: { value: null },
+        textureMatrix: { value: null },
+        uSemiAxis: { value: new THREE.Vector2(reflRx, reflRz) },
+      },
+      vertexShader: /* glsl */ `
+        uniform mat4 textureMatrix;
+        uniform vec2 uSemiAxis;
+        varying vec4 vUv;
+        varying vec2 vEllipseNorm;
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
+        void main() {
+          vUv = textureMatrix * vec4(position, 1.0);
+          vEllipseNorm = position.xy / uSemiAxis;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+          #include <logdepthbuf_vertex>
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform vec3 color;
+        uniform sampler2D tDiffuse;
+        varying vec4 vUv;
+        varying vec2 vEllipseNorm;
+        #include <logdepthbuf_pars_fragment>
+        void main() {
+          #include <logdepthbuf_fragment>
+          if (vUv.w <= 1e-4) discard;
+          float r = length(vEllipseNorm);
+          float edgeMask = 1.0 - smoothstep(0.80, 0.99, r);
+          if (edgeMask < 0.01) discard;
+          vec2 projUv = clamp(vUv.xy / vUv.w, vec2(0.001), vec2(0.999));
+          vec4 base = texture2D(tDiffuse, projUv);
+          vec3 raw = base.rgb;
+          #if __VERSION__ >= 300
+          if (any(isnan(raw)) || any(isinf(raw))) raw = vec3(0.0);
+          #endif
+          vec3 refl = vec3(
+            (raw.r >= 0.0 && raw.r <= 1e4) ? min(raw.r, 4.5) : 0.0,
+            (raw.g >= 0.0 && raw.g <= 1e4) ? min(raw.g, 4.5) : 0.0,
+            (raw.b >= 0.0 && raw.b <= 1e4) ? min(raw.b, 4.5) : 0.0
+          );
+          float peak = max(refl.r, max(refl.g, refl.b));
+          // 深暗夜空染成冷冽极夜冰蓝，同时忠实保留栈桥暖灯、极光与暖窗的清晰倒影
+          vec3 iceTint = clamp(color * 4.5 + vec3(0.12, 0.17, 0.25), vec3(0.0), vec3(1.0));
+          vec3 tinted = refl * mix(iceTint, vec3(0.98, 0.99, 1.0), smoothstep(0.14, 1.05, peak));
+          tinted += vec3(0.005, 0.012, 0.024);
+          gl_FragColor = vec4(tinted, edgeMask);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    };
+
+    const reflector = new Reflector(reflectorGeo, {
+      color: 0x3b4d68,
+      textureWidth: 384,
+      textureHeight: 384,
+      clipBias: 0.003,
+      multisample: 0,
+      shader: lakeReflectorShader,
+    });
+    reflector.rotation.x = -Math.PI / 2;
+    reflector.position.set(LAKE_CENTER.x, 0.03, LAKE_CENTER.z);
+    reflector.renderOrder = -2;
+    reflector.userData.skipGTAO = true;
+
+    const reflMat = reflector.material as THREE.ShaderMaterial;
+    reflMat.transparent = true;
+    reflMat.depthWrite = false;
+    reflMat.polygonOffset = true;
+    reflMat.polygonOffsetFactor = -1;
+    reflMat.polygonOffsetUnits = -2;
+
+    // 防止 GTAOPass 的 overrideMaterial 预通道重复触发 Reflector 整场二次渲染！
+    const baseBeforeRender = reflector.onBeforeRender;
+    reflector.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+      if (scene.overrideMaterial) return;
+      baseBeforeRender.call(reflector, renderer, scene, camera, geometry, material, group);
+    };
+
+    this.lakeReflector = reflector;
+    this.group.add(reflector);
+
     const iceGeo = new THREE.PlaneGeometry(LAKE_RX * 2.18, LAKE_RZ * 2.18, 56, 56);
     iceGeo.rotateX(-Math.PI / 2);
     ensureUv2(iceGeo);
 
     const iceMat = new THREE.MeshPhysicalMaterial({
       color: 0x050d18,
-      normalMap: this.assets.textures.snow.normalMap,
-      normalScale: new THREE.Vector2(0.065, 0.065),
-      roughness: 0.055,
+      roughness: 0.06,
       metalness: 0.22,
       clearcoat: 1.0,
       clearcoatRoughness: 0.05,
-      envMapIntensity: 1.38,
+      envMapIntensity: 1.15,
       transparent: true,
-      depthWrite: true,
+      opacity: 0.38,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
     });
-    enhanceFrozenLakeMaterial(iceMat, LAKE_CENTER.x, LAKE_CENTER.z, LAKE_RX * 1.04, LAKE_RZ * 1.04);
+    enhanceFrozenLakeMaterial(iceMat, LAKE_CENTER.x, LAKE_CENTER.z, LAKE_RX * 1.04, LAKE_RZ * 1.04, this.timeUniform);
+    this.lakeIceMat = iceMat;
 
     const lake = new THREE.Mesh(iceGeo, iceMat);
-    lake.position.set(LAKE_CENTER.x, 0.04, LAKE_CENTER.z);
+    lake.position.set(LAKE_CENTER.x, 0.055, LAKE_CENTER.z);
     lake.receiveShadow = true;
+    lake.renderOrder = -1;
     this.group.add(lake);
   }
 
@@ -361,26 +623,10 @@ export class TownWorld {
   private buildRoadsAndStreetLamps(): void {
     const net = getRoadNetwork();
 
-    const roadMat = makePhotoPBRMaterial(this.assets.textures.asphaltSnow, {
-      color: 0xc2ccd8,
-      normalScale: 0.72,
-      roughness: 0.78,
-      metalness: 0.06,
-      envMapIntensity: 0.95,
-      transparent: true,
-    });
+    const roadMat = createProceduralAsphaltMaterial(this.timeUniform);
     roadMat.polygonOffset = true;
     roadMat.polygonOffsetFactor = -2;
     roadMat.polygonOffsetUnits = -2;
-    roadMat.onBeforeCompile = (shader) => {
-      shader.fragmentShader = shader.fragmentShader.replace(
-        '#include <alphamap_fragment>',
-        `#include <alphamap_fragment>
-        float edgeFade = smoothstep(0.0, 0.14, vMapUv.x) * smoothstep(1.0, 0.86, vMapUv.x);
-        diffuseColor.a *= edgeFade;`,
-      );
-    };
-    roadMat.customProgramCacheKey = () => 'photoreal-asphalt-snow-edge';
 
     this.group.add(this.createRoadRibbon(net.mainLoop, 220, 9.8, true, roadMat));
     this.group.add(this.createRoadRibbon(net.summitBranch, 76, 8.6, false, roadMat));
@@ -457,17 +703,17 @@ export class TownWorld {
     lamp.scale.setScalar(1.32);
     this.group.add(lamp);
 
-    const glow = new THREE.Sprite(
-      new THREE.SpriteMaterial({
-        map: this.warmGlowTex,
-        transparent: true,
-        opacity: 0.28,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      }),
-    );
+    // 柔和下洒雪夜丁达尔体积雾光锥（灯头下方柔和散射寒夜薄雾）
+    const mistCone = new THREE.Mesh(this.streetLampConeGeo, this.streetLampBeamMat);
+    mistCone.position.set(x, y + 2.48, z);
+    mistCone.castShadow = false;
+    mistCone.receiveShadow = false;
+    mistCone.userData.skipGTAO = true;
+    this.group.add(mistCone);
+
+    const glow = new THREE.Sprite(this.streetLampGlowMat);
     glow.position.set(x, y + 4.7, z);
-    glow.scale.set(3.2, 3.2, 1);
+    glow.scale.set(2.5, 2.5, 1);
     this.group.add(glow);
 
     if (addRealPointLight) {
@@ -484,31 +730,20 @@ export class TownWorld {
 
     const plazaGeo = new THREE.CylinderGeometry(18.5, 19.2, 0.22, 48);
     ensureUv2(plazaGeo);
-    const plazaMat = makePhotoPBRMaterial(this.assets.textures.stoneWall, {
-      color: 0x8a95a4,
-      normalScale: 0.55,
-      roughness: 0.85,
-      metalness: 0.04,
-      envMapIntensity: 0.65,
-    });
-    const plaza = new THREE.Mesh(plazaGeo, plazaMat);
+    const plaza = new THREE.Mesh(plazaGeo, this.stoneMat);
     plaza.position.set(cx, baseY + 0.04, cz);
     plaza.receiveShadow = true;
     this.group.add(plaza);
 
     this.addContactShadow(cx, baseY + 0.14, cz, 7.6, 7.6, 0.72);
 
-    // 15.5m 照片级写实圣诞巨树（枝裙低垂至 1.15m 更丰满挺拔！）
+    // 15.5m 照片级写实圣诞巨树（枝裙低垂至 1.15m 更丰满挺拔，配寒夜微风枝叶摇曳！）
     const treeGroup = new THREE.Group();
     treeGroup.position.set(cx, baseY + 0.15, cz);
 
     const barkGeo = new THREE.CylinderGeometry(0.22, 0.78, 12.5, 14);
     ensureUv2(barkGeo);
-    const barkMat = makePhotoPBRMaterial(this.assets.textures.pineBark, {
-      normalScale: 0.9,
-      roughness: 0.95,
-    });
-    const trunk = new THREE.Mesh(barkGeo, barkMat);
+    const trunk = new THREE.Mesh(barkGeo, this.barkMat);
     trunk.position.y = 6.2;
     trunk.castShadow = true;
     trunk.receiveShadow = true;
@@ -525,6 +760,7 @@ export class TownWorld {
       emissiveIntensity: 0.45,
       envMapIntensity: 0.72,
     });
+    enhanceWindFoliageMaterial(xmasFoliageMat, this.timeUniform);
     const crownMesh = new THREE.Mesh(xmasCrownGeo, xmasFoliageMat);
     crownMesh.castShadow = true;
     crownMesh.receiveShadow = true;
@@ -640,7 +876,7 @@ export class TownWorld {
   }
 
   /**
-   * 屋檐悬挂晶莹冰棱集群
+   * 屋檐悬挂晶莹冰棱集群（每侧檐口合并为单一 Draw Call）
    */
   private addEaveIcicles(
     parent: THREE.Object3D,
@@ -652,21 +888,31 @@ export class TownWorld {
     seed: number,
   ): void {
     const count = Math.max(4, Math.floor(spanLength * 2.2));
+    const geos: THREE.BufferGeometry[] = [];
     for (let i = 0; i < count; i++) {
       const frac = (i + 0.5) / count - 0.5;
       const hash = Math.abs(Math.sin((i + 1) * 19.37 + seed * 7.13));
       if (hash < 0.34) continue; // 自然错落留白，不呆板等距
       const icicleH = 0.22 + hash * 0.36;
       const icicleR = 0.02 + hash * 0.014;
-      const cone = new THREE.Mesh(new THREE.ConeGeometry(icicleR, icicleH, 5), this.icicleMat);
-      cone.rotation.x = Math.PI; // 尖端朝下
+      const coneGeo = new THREE.ConeGeometry(icicleR, icicleH, 5);
+      coneGeo.rotateX(Math.PI); // 尖端朝下
       const offset = frac * (spanLength - 0.5);
-      cone.position.set(
+      coneGeo.translate(
         alongZ ? xPos : xPos + offset,
         yPos - icicleH * 0.45,
         alongZ ? zPos + offset : zPos,
       );
-      parent.add(cone);
+      geos.push(coneGeo);
+    }
+    if (geos.length > 0) {
+      const merged = mergeGeometries(geos, false);
+      for (const g of geos) g.dispose();
+      if (merged) {
+        const mesh = new THREE.Mesh(merged, this.icicleMat);
+        mesh.userData.skipGTAO = true;
+        parent.add(mesh);
+      }
     }
   }
 
@@ -717,16 +963,8 @@ export class TownWorld {
       roughness: 0.86,
       metalness: 0.04,
     });
-    const roofSnowMat = makePhotoPBRMaterial(this.assets.textures.snow, {
-      color: 0xd6e4f2,
-      normalScale: 0.35,
-      roughness: 0.95,
-    });
-    const stoneMat = makePhotoPBRMaterial(this.assets.textures.stoneWall, {
-      color: 0x9aa4b0,
-      normalScale: 0.74,
-      roughness: 0.92,
-    });
+    const roofSnowMat = this.snowMat;
+    const stoneMat = this.stoneMat;
     const winMat = new THREE.MeshStandardMaterial({
       map: this.assets.textures.nordicWindow,
       emissiveMap: this.assets.textures.nordicWindow,
@@ -753,23 +991,29 @@ export class TownWorld {
     body.receiveShadow = true;
     g.add(body);
 
-    // 3) 四角粗壮深色结构立柱 + 屋檐横梁装饰带（彻底打破“光板盒子”感！）
-    const cornerGeo = new THREE.BoxGeometry(0.32, 4.25, 0.32);
+    // 3) 合并全屋深色木构细节（四角立柱、咬合原木角端、檐带、封檐板、外露椽尾、脊梁与雕头）为单一 Draw Call！
+    const trimGeos: THREE.BufferGeometry[] = [];
+    const pushTrimBox = (bw: number, bh: number, bd: number, px: number, py: number, pz: number, rotZ = 0) => {
+      const box = new THREE.BoxGeometry(bw, bh, bd);
+      if (rotZ !== 0) box.rotateZ(rotZ);
+      box.translate(px, py, pz);
+      trimGeos.push(box);
+    };
+
     for (const cx of [-3.58, 3.58]) {
       for (const cz of [-2.98, 2.98]) {
-        const col = new THREE.Mesh(cornerGeo, trimMat);
-        col.position.set(cx, 2.65, cz);
-        col.castShadow = true;
-        g.add(col);
+        pushTrimBox(0.32, 4.25, 0.32, cx, 2.65, cz);
+        for (let lv = 0; lv < 4; lv++) {
+          const ly = 1.15 + lv * 0.95;
+          pushTrimBox(0.46, 0.16, 0.16, cx + Math.sign(cx) * 0.14, ly, cz);
+          pushTrimBox(0.16, 0.16, 0.46, cx, ly + 0.16, cz + Math.sign(cz) * 0.14);
+        }
       }
     }
-    const bandFront = new THREE.Mesh(new THREE.BoxGeometry(7.46, 0.16, 0.14), trimMat);
-    bandFront.position.set(0, 0.72, 3.04);
-    const bandBack = bandFront.clone();
-    bandBack.position.z = -3.04;
-    g.add(bandFront, bandBack);
+    pushTrimBox(7.46, 0.16, 0.14, 0, 0.72, 3.04);
+    pushTrimBox(7.46, 0.16, 0.14, 0, 0.72, -3.04);
 
-    // 4) 山墙 + 双层屋顶（下层深木封檐板 + 上层厚实覆雪坡顶）+ 屋檐晶莹冰棱！
+    // 4) 山墙 + 双层雕塑感覆雪屋顶（外露深木椽尾 + 山墙脊梁雕头 + 有机波浪雪檐 + 晶莹冰棱！）
     const gableShape = new THREE.Shape();
     gableShape.moveTo(-3.65, 0);
     gableShape.lineTo(3.65, 0);
@@ -782,31 +1026,54 @@ export class TownWorld {
     gable.castShadow = true;
     g.add(gable);
 
-    const fasciaGeo = new THREE.BoxGeometry(4.92, 0.16, 7.12);
-    const roofTimberL = new THREE.Mesh(fasciaGeo, trimMat);
-    roofTimberL.position.set(-2.0, 5.74, 0);
-    roofTimberL.rotation.z = 0.56;
-    const roofTimberR = roofTimberL.clone();
-    roofTimberR.position.x = 2.0;
-    roofTimberR.rotation.z = -0.56;
-    g.add(roofTimberL, roofTimberR);
+    pushTrimBox(4.92, 0.16, 7.12, -2.0, 5.74, 0, 0.56);
+    pushTrimBox(4.92, 0.16, 7.12, 2.0, 5.74, 0, -0.56);
 
-    const slopeGeo = new THREE.BoxGeometry(5.05, 0.34, 7.28);
-    ensureUv2(slopeGeo);
-    const roofL = new THREE.Mesh(slopeGeo, roofSnowMat);
+    // 外露深色木椽尾（沿左右屋檐错落探出雪檐下方）
+    for (let rz = -3.2; rz <= 3.21; rz += 0.8) {
+      pushTrimBox(0.95, 0.14, 0.11, -3.82, 4.5, rz, 0.56);
+      pushTrimBox(0.95, 0.14, 0.11, 3.82, 4.5, rz, -0.56);
+    }
+
+    // 贯穿前后山墙的外挑大脊梁 + 斯堪的纳维亚脊头木雕顶饰 + 山墙横枋与立柱 + 侧檩探头
+    pushTrimBox(0.24, 0.28, 8.02, 0, 6.92, 0);
+    for (const zSign of [-1, 1]) {
+      pushTrimBox(0.3, 0.34, 0.22, 0, 6.92, zSign * 4.02);
+      pushTrimBox(0.14, 0.64, 0.14, 0, 7.18, zSign * 3.62);
+      pushTrimBox(2.65, 0.14, 0.14, 0, 5.82, zSign * 3.06);
+      for (const xSign of [-1, 1]) {
+        pushTrimBox(0.18, 0.22, 0.68, xSign * 1.85, 5.7, zSign * 3.45);
+      }
+    }
+
+    const mergedTrim = mergeGeometries(trimGeos, false);
+    for (const tg of trimGeos) tg.dispose();
+    if (mergedTrim) {
+      const trimMesh = new THREE.Mesh(mergedTrim, trimMat);
+      trimMesh.castShadow = true;
+      trimMesh.receiveShadow = true;
+      g.add(trimMesh);
+    }
+
+    const houseSeed = x * 0.37 + z * 0.23;
+    const slopeGeoL = buildSculptedSnowRoofGeometry(5.08, 0.36, 7.3, -1, houseSeed);
+    const slopeGeoR = buildSculptedSnowRoofGeometry(5.08, 0.36, 7.3, 1, houseSeed + 13.7);
+    const roofL = new THREE.Mesh(slopeGeoL, roofSnowMat);
     roofL.position.set(-1.98, 5.96, 0);
     roofL.rotation.z = 0.56;
     roofL.castShadow = true;
     roofL.receiveShadow = true;
-    const roofR = roofL.clone();
-    roofR.position.x = 1.98;
+    const roofR = new THREE.Mesh(slopeGeoR, roofSnowMat);
+    roofR.position.set(1.98, 5.96, 0);
     roofR.rotation.z = -0.56;
+    roofR.castShadow = true;
+    roofR.receiveShadow = true;
     g.add(roofL, roofR);
 
     // 屋脊厚雪条
-    const ridgeSnow = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.3, 8), roofSnowMat);
+    const ridgeSnow = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 7.34, 10), roofSnowMat);
     ridgeSnow.rotation.x = Math.PI / 2;
-    ridgeSnow.position.set(0, 7.24, 0);
+    ridgeSnow.position.set(0, 7.25, 0);
     g.add(ridgeSnow);
 
     // 两侧低檐悬挂晶莹冰棱
@@ -847,17 +1114,26 @@ export class TownWorld {
     const canopyTimber = new THREE.Mesh(new THREE.BoxGeometry(2.35, 0.12, 1.38), trimMat);
     canopyTimber.position.set(0, 3.32, 3.65);
     canopyTimber.rotation.x = 0.24;
-    const canopySnow = new THREE.Mesh(new THREE.BoxGeometry(2.42, 0.2, 1.44), roofSnowMat);
+    const canopySnow = new THREE.Mesh(buildSculptedCanopySnowGeometry(2.44, 0.22, 1.46, houseSeed + 4.1), roofSnowMat);
     canopySnow.position.set(0, 3.46, 3.66);
     canopySnow.rotation.x = 0.24;
     canopySnow.castShadow = true;
+    canopySnow.receiveShadow = true;
 
     const postL = new THREE.Mesh(new THREE.BoxGeometry(0.14, 2.9, 0.14), trimMat);
     postL.position.set(-0.98, 1.75, 4.18);
     postL.castShadow = true;
     const postR = postL.clone();
     postR.position.x = 0.98;
-    g.add(doorFrame, door, step, canopyTimber, canopySnow, postL, postR);
+    // 门廊立柱斜撑雀替木托架
+    const braceGeo = new THREE.BoxGeometry(0.1, 0.56, 0.1);
+    const braceL = new THREE.Mesh(braceGeo, trimMat);
+    braceL.position.set(-0.82, 2.96, 4.14);
+    braceL.rotation.z = -0.78;
+    const braceR = new THREE.Mesh(braceGeo, trimMat);
+    braceR.position.set(0.82, 2.96, 4.14);
+    braceR.rotation.z = 0.78;
+    g.add(doorFrame, door, step, canopyTimber, canopySnow, postL, postR, braceL, braceR);
 
     const lantern = this.cloneLitLantern(1.42);
     lantern.position.set(0.84, 2.72, 3.42);
@@ -901,6 +1177,7 @@ export class TownWorld {
       const m = new THREE.Mesh(planeGeo, this.flameMat);
       m.position.set(pos.x, pos.y + height * 0.45, pos.z);
       m.rotation.y = (i / 3) * Math.PI;
+      m.userData.skipGTAO = true;
       parent.add(m);
     }
   }
@@ -999,13 +1276,15 @@ export class TownWorld {
     deck.castShadow = true;
     this.group.add(deck);
 
+    const pierPostGeo = new THREE.BoxGeometry(0.18, 2.18, 0.18);
     let pierIdx = 0;
     for (let x = PIER_BOUNDS.minX + 3; x <= PIER_BOUNDS.maxX - 1; x += 6.5) {
       pierIdx++;
       for (const side of [-1, 1]) {
         const z = PIER_BOUNDS.centerZ + side * (PIER_BOUNDS.halfWidth - 0.22);
-        const post = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.85, 0.18), postMat);
-        post.position.set(x, PIER_BOUNDS.deckY + 0.42, z);
+        // 桩脚深入冰面之下（y=-0.115），倒影中木桩与冰面严丝合缝零悬空
+        const post = new THREE.Mesh(pierPostGeo, postMat);
+        post.position.set(x, PIER_BOUNDS.deckY + 0.255, z);
         post.castShadow = true;
         this.group.add(post);
 
@@ -1122,16 +1401,8 @@ export class TownWorld {
       roughness: 0.84,
       envMapIntensity: 0.36,
     });
-    const roofSnowMat = makePhotoPBRMaterial(this.assets.textures.snow, {
-      color: 0xd4e2f0,
-      normalScale: 0.35,
-      roughness: 0.95,
-    });
-    const stoneMat = makePhotoPBRMaterial(this.assets.textures.stoneWall, {
-      color: 0x949ea8,
-      normalScale: 0.7,
-      roughness: 0.92,
-    });
+    const roofSnowMat = this.snowMat;
+    const stoneMat = this.stoneMat;
     const frameMat = new THREE.MeshStandardMaterial({ color: 0x2a1d15, roughness: 0.85 });
     const glassMat = new THREE.MeshPhysicalMaterial({
       color: 0xc2daf0,
@@ -1235,12 +1506,26 @@ export class TownWorld {
     doorFrameR.position.x = CABIN_POS.doorHalfWidth + 0.04;
     cabin.add(doorFrameTop, doorFrameL, doorFrameR);
 
-    // 门廊前檐双木立柱 + 门廊横梁
+    // 门廊前檐双木立柱 + 纵横门廊承重梁 + 斜撑雀替木托架
+    const porchBraceGeo = new THREE.BoxGeometry(0.14, 0.82, 0.14);
+    const porchSideBeamGeo = new THREE.BoxGeometry(0.18, 0.2, 2.02);
     for (const px of [-2.12, 2.12]) {
       const porchCol = new THREE.Mesh(new THREE.BoxGeometry(0.2, wallH + 0.18, 0.2), frameMat);
       porchCol.position.set(px, wallH * 0.5, d * 0.5 + 1.85);
       porchCol.castShadow = true;
       cabin.add(porchCol);
+
+      const sideBeam = new THREE.Mesh(porchSideBeamGeo, frameMat);
+      sideBeam.position.set(px, wallH + 0.02, d * 0.5 + 0.92);
+      sideBeam.castShadow = true;
+
+      const kneeX = new THREE.Mesh(porchBraceGeo, frameMat);
+      kneeX.position.set(px - Math.sign(px) * 0.3, wallH - 0.28, d * 0.5 + 1.85);
+      kneeX.rotation.z = Math.sign(px) * 0.78;
+      const kneeZ = new THREE.Mesh(porchBraceGeo, frameMat);
+      kneeZ.position.set(px, wallH - 0.28, d * 0.5 + 1.55);
+      kneeZ.rotation.x = -0.78;
+      cabin.add(sideBeam, kneeX, kneeZ);
     }
     const porchBeam = new THREE.Mesh(new THREE.BoxGeometry(4.6, 0.2, 0.22), frameMat);
     porchBeam.position.set(0, wallH + 0.02, d * 0.5 + 1.85);
@@ -1271,7 +1556,7 @@ export class TownWorld {
     this.cabinDoorPivot.add(doorMesh, handle);
     cabin.add(this.cabinDoorPivot);
 
-    // 三角山墙 + 双坡厚雪顶 + 深色内顶板与木梁 + 檐下冰棱
+    // 三角山墙 + 雕塑感双坡厚雪顶 + 外露椽尾与大脊梁雕头 + 深色内顶板与木梁 + 檐下冰棱
     const gableShape = new THREE.Shape();
     gableShape.moveTo(-w * 0.5 - 0.1, 0);
     gableShape.lineTo(w * 0.5 + 0.1, 0);
@@ -1285,13 +1570,60 @@ export class TownWorld {
     gableFront.position.set(0, wallH - 0.05, d * 0.5 - 0.17);
     cabin.add(gableBack, gableFront);
 
-    const roofSlopeL = new THREE.Mesh(new THREE.BoxGeometry(w * 0.68, 0.32, d + 2.7), roofSnowMat);
+    const cabinRoofGeoL = buildSculptedSnowRoofGeometry(w * 0.68, 0.34, d + 2.74, -1, 41.2);
+    const cabinRoofGeoR = buildSculptedSnowRoofGeometry(w * 0.68, 0.34, d + 2.74, 1, 57.9);
+    const roofSlopeL = new THREE.Mesh(cabinRoofGeoL, roofSnowMat);
     roofSlopeL.position.set(-w * 0.27, wallH + 1.12, 0.4);
     roofSlopeL.rotation.z = 0.46;
-    const roofSlopeR = roofSlopeL.clone();
-    roofSlopeR.position.x = w * 0.27;
+    roofSlopeL.castShadow = true;
+    roofSlopeL.receiveShadow = true;
+    const roofSlopeR = new THREE.Mesh(cabinRoofGeoR, roofSnowMat);
+    roofSlopeR.position.set(w * 0.27, wallH + 1.12, 0.4);
     roofSlopeR.rotation.z = -0.46;
+    roofSlopeR.castShadow = true;
+    roofSlopeR.receiveShadow = true;
     cabin.add(roofSlopeL, roofSlopeR);
+
+    // 暖炉木屋屋脊厚雪条
+    const cabinRidgeSnow = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, d + 2.78, 10), roofSnowMat);
+    cabinRidgeSnow.rotation.x = Math.PI / 2;
+    cabinRidgeSnow.position.set(0, wallH + 2.44, 0.4);
+    cabin.add(cabinRidgeSnow);
+
+    // 暖炉木屋两侧外露深木椽尾 + 前后山墙挑出脊梁雕头
+    const cabinRafterGeo = new THREE.BoxGeometry(1.15, 0.15, 0.12);
+    for (let rz = -d * 0.5 - 0.5; rz <= d * 0.5 + 1.45; rz += 0.96) {
+      const rL = new THREE.Mesh(cabinRafterGeo, frameMat);
+      rL.position.set(-4.92, wallH - 0.18, rz);
+      rL.rotation.z = 0.46;
+      rL.castShadow = true;
+      const rR = new THREE.Mesh(cabinRafterGeo, frameMat);
+      rR.position.set(4.92, wallH - 0.18, rz);
+      rR.rotation.z = -0.46;
+      rR.castShadow = true;
+      cabin.add(rL, rR);
+    }
+
+    const cabinRidgeBeam = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.3, d + 3.65), frameMat);
+    cabinRidgeBeam.position.set(0, wallH + 2.14, 0.4);
+    cabinRidgeBeam.castShadow = true;
+    cabin.add(cabinRidgeBeam);
+
+    const cabinFinialGeo = new THREE.BoxGeometry(0.34, 0.36, 0.24);
+    const cabinKingGeo = new THREE.BoxGeometry(0.16, 0.7, 0.16);
+    const cabinCollarGeo = new THREE.BoxGeometry(3.4, 0.16, 0.16);
+    for (const [zFinial, zKing, zCollar] of [
+      [-d * 0.5 - 1.44, -d * 0.5 - 1.0, -d * 0.5 - 0.2],
+      [d * 0.5 + 2.24, d * 0.5 + 1.8, d * 0.5 + 0.2],
+    ]) {
+      const fin = new THREE.Mesh(cabinFinialGeo, frameMat);
+      fin.position.set(0, wallH + 2.14, zFinial);
+      const kp = new THREE.Mesh(cabinKingGeo, frameMat);
+      kp.position.set(0, wallH + 2.4, zKing);
+      const col = new THREE.Mesh(cabinCollarGeo, frameMat);
+      col.position.set(0, wallH + 1.12, zCollar);
+      cabin.add(fin, kp, col);
+    }
 
     this.addEaveIcicles(cabin, d + 1.8, -w * 0.55, wallH - 0.12, 0.35, true, 77);
     this.addEaveIcicles(cabin, d + 1.8, w * 0.55, wallH - 0.12, 0.35, true, 88);
@@ -1335,7 +1667,10 @@ export class TownWorld {
 
     const cabinFireLight = new THREE.PointLight(0xff9244, 15, 16, 1.75);
     cabinFireLight.position.set(-0.92, 1.25, -d * 0.5 + 2.35);
-    cabinFireLight.castShadow = true;
+    // 严格限制点光源 6 面阴影相机距离为 16m，并在 update() 中仅玩家距小屋 < 26m 时开启，节省 6x 整场渲染开销！
+    cabinFireLight.castShadow = false;
+    cabinFireLight.shadow.camera.near = 0.25;
+    cabinFireLight.shadow.camera.far = 16;
     cabinFireLight.shadow.mapSize.set(512, 512);
     cabinFireLight.shadow.bias = -0.002;
     cabin.add(cabinFireLight);
@@ -1503,6 +1838,173 @@ export class TownWorld {
   }
 
   /**
+   * 沿主干道 6 处风景弯道手工布置北欧路标灯柱、雪覆原木栅栏与巨石古桩小景：
+   * 自动沿道路外侧安全偏置 (>= 6.8m)，绝不阻塞行车与停车区！
+   */
+  private buildCuratedScenicVignettes(): void {
+    const net = getRoadNetwork();
+
+    const timberMat = makePhotoPBRMaterial(this.assets.textures.cabinWood, {
+      color: 0x8a7562,
+      normalScale: 0.72,
+      roughness: 0.92,
+    });
+    const darkCapMat = new THREE.MeshStandardMaterial({ color: 0x261b13, roughness: 0.88 });
+    const postGeo = new THREE.BoxGeometry(0.18, 2.65, 0.18);
+    const armGeo = new THREE.BoxGeometry(0.78, 0.11, 0.11);
+    const braceGeo = new THREE.BoxGeometry(0.42, 0.08, 0.08);
+    const signBoardGeo = new THREE.BoxGeometry(0.72, 0.22, 0.06);
+    const fencePostGeo = new THREE.BoxGeometry(0.14, 1.35, 0.14);
+    const fenceRailGeo = new THREE.BoxGeometry(2.35, 0.09, 0.07);
+    const railSnowGeo = new THREE.BoxGeometry(2.32, 0.06, 0.09);
+
+    const lanternGlowMat = new THREE.SpriteMaterial({
+      map: this.warmGlowTex,
+      transparent: true,
+      opacity: 0.26,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    // 6 处风景弯道：广场东口、篝火营地岔口、东北冰湖极光弯、盘山观景台入口、暖炉小屋岔口、西南雪坡弯
+    const spots: { anchorX: number; anchorZ: number; outX: number; outZ: number; withFence: boolean; seed: number }[] = [
+      { anchorX: 38, anchorZ: 74, outX: 46, outZ: 84, withFence: true, seed: 11 },
+      { anchorX: 82, anchorZ: 18, outX: 91, outZ: 23, withFence: false, seed: 23 },
+      { anchorX: 70, anchorZ: -64, outX: 79, outZ: -73, withFence: true, seed: 37 },
+      { anchorX: 32, anchorZ: -74, outX: 24, outZ: -84, withFence: false, seed: 53 },
+      { anchorX: -78, anchorZ: -56, outX: -82, outZ: -46, withFence: false, seed: 71 },
+      { anchorX: -68, anchorZ: 36, outX: -78, outZ: 40, withFence: true, seed: 89 },
+    ];
+
+    for (const sp of spots) {
+      // 找到距锚点最近的道路采样点与切线方向
+      let best = net.samples[0];
+      let bestD2 = Infinity;
+      for (let i = 0; i < net.samples.length; i++) {
+        const s = net.samples[i];
+        const dx = s.x - sp.anchorX;
+        const dz = s.z - sp.anchorZ;
+        const d2 = dx * dx + dz * dz;
+        if (d2 < bestD2) {
+          bestD2 = d2;
+          best = s;
+        }
+      }
+
+      const nx = -best.tz;
+      const nz = best.tx;
+      const toOutX = sp.outX - best.x;
+      const toOutZ = sp.outZ - best.z;
+      const side = nx * toOutX + nz * toOutZ >= 0 ? 1 : -1;
+
+      // 沿外法线步进至距任何道路 >= 7.0m 且远离冰湖
+      let vx = best.x + nx * side * 7.4;
+      let vz = best.z + nz * side * 7.4;
+      let safe = false;
+      for (let offset = 7.4; offset <= 10.6; offset += 0.8) {
+        const tx = best.x + nx * side * offset;
+        const tz = best.z + nz * side * offset;
+        if (net.distanceToRoad(tx, tz) >= 6.8 && !isOnFrozenLake(tx, tz) && lakeNormalizedDist(tx, tz) > 1.08) {
+          vx = tx;
+          vz = tz;
+          safe = true;
+          break;
+        }
+      }
+      if (!safe) continue;
+
+      const vy = getTerrainHeight(vx, vz);
+      const roadAngle = Math.atan2(best.tx, best.tz);
+
+      const vignette = new THREE.Group();
+      vignette.position.set(vx, vy, vz);
+      vignette.rotation.y = roadAngle;
+
+      // 1) 北欧木质路标灯柱 + 挑臂黄铜灯笼 + 柱顶积雪帽（柱脚深埋入雪坡 0.35m 绝不悬空）
+      const post = new THREE.Mesh(postGeo, timberMat);
+      post.position.set(0, 0.98, 0);
+      post.castShadow = true;
+      post.receiveShadow = true;
+
+      const cap = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.1, 0.26), darkCapMat);
+      cap.position.set(0, 2.32, 0);
+      const capSnow = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.08, 0.28), this.snowMat);
+      capSnow.position.set(0, 2.4, 0);
+
+      // local +X 指向 (-nx, -nz)，因此 +side 精准朝向道路内侧！
+      const inwardSign = side;
+      const arm = new THREE.Mesh(armGeo, darkCapMat);
+      arm.position.set(inwardSign * 0.34, 2.08, 0);
+      const brace = new THREE.Mesh(braceGeo, darkCapMat);
+      brace.position.set(inwardSign * 0.18, 1.88, 0);
+      brace.rotation.z = inwardSign * 0.78;
+      const board = new THREE.Mesh(signBoardGeo, timberMat);
+      board.position.set(inwardSign * 0.24, 1.56, 0.09);
+
+      const lantern = this.cloneLitLantern(1.18);
+      lantern.position.set(inwardSign * 0.64, 1.62, 0);
+
+      const glow = new THREE.Sprite(lanternGlowMat);
+      glow.position.set(inwardSign * 0.64, 1.82, 0);
+      glow.scale.set(1.75, 1.75, 1);
+
+      vignette.add(post, cap, capSnow, arm, brace, board, lantern, glow);
+
+      // 2) 外弯搭配 2 跨积雪乡村原木防雪栅栏（3 根深扎地基木桩稳固衔接）
+      if (sp.withFence) {
+        const fenceX = -inwardSign * 0.32;
+        const startPost = new THREE.Mesh(fencePostGeo, timberMat);
+        startPost.position.set(fenceX, 0.38, 0.55);
+        startPost.castShadow = true;
+        vignette.add(startPost);
+        for (let b = 0; b < 2; b++) {
+          const zMid = 1.72 + b * 2.35;
+          const endPost = new THREE.Mesh(fencePostGeo, timberMat);
+          endPost.position.set(fenceX, 0.38, zMid + 1.17);
+          endPost.castShadow = true;
+          const railTop = new THREE.Mesh(fenceRailGeo, timberMat);
+          railTop.position.set(fenceX, 0.82, zMid);
+          railTop.rotation.y = Math.PI / 2;
+          railTop.castShadow = true;
+          const railBot = new THREE.Mesh(fenceRailGeo, timberMat);
+          railBot.position.set(fenceX, 0.44, zMid);
+          railBot.rotation.y = Math.PI / 2;
+          const rSnow = new THREE.Mesh(railSnowGeo, this.snowMat);
+          rSnow.position.set(fenceX, 0.89, zMid);
+          rSnow.rotation.y = Math.PI / 2;
+          vignette.add(endPost, railTop, railBot, rSnow);
+        }
+      }
+
+      this.group.add(vignette);
+
+      // 3) 路标后方外侧成对覆雪花岗岩巨石 + 沧桑古树桩，增强近景视觉层次
+      const rx1 = vx + nx * side * 1.45 + best.tx * 1.15;
+      const rz1 = vz + nz * side * 1.45 + best.tz * 1.15;
+      if (net.distanceToRoad(rx1, rz1) >= 6.8 && !isOnFrozenLake(rx1, rz1)) {
+        const rock1 = this.assets.models.rock.clone();
+        const s1 = 4.4 + (sp.seed % 5) * 0.45;
+        rock1.scale.set(s1, s1 * 0.82, s1 * 0.94);
+        rock1.rotation.set(0.05, sp.seed * 1.3, -0.04);
+        rock1.position.set(rx1, getTerrainHeight(rx1, rz1) - 0.14, rz1);
+        this.group.add(rock1);
+      }
+
+      const sx2 = vx + nx * side * 1.7 - best.tx * 1.35;
+      const sz2 = vz + nz * side * 1.7 - best.tz * 1.35;
+      if (net.distanceToRoad(sx2, sz2) >= 6.8 && !isOnFrozenLake(sx2, sz2)) {
+        const stump = this.assets.models.stump.clone();
+        stump.scale.setScalar(0.84 + (sp.seed % 3) * 0.12);
+        stump.rotation.y = sp.seed * 0.9;
+        stump.position.set(sx2, getTerrainHeight(sx2, sz2) + 0.03, sz2);
+        this.group.add(stump);
+      }
+
+      this.collisions.addCircle(vx, vz, 0.55, true, true);
+    }
+  }
+
+  /**
    * 340+ 棵多形态 3A SpeedTree 写实针叶密林（挺拔高山云杉 + 丰满覆雪冷杉 + 林缘低矮幼松灌木！）
    * 仅 8 次 Draw Calls，枝裙低垂至 0.6m 贴雪生长，并带实例微色差！
    */
@@ -1535,7 +2037,8 @@ export class TownWorld {
       new THREE.Color('#c2d3ce'),
     ];
 
-    const isBlockedArea = (x: number, z: number, minRoadDist: number, minLakeD: number): boolean => {
+    const isBlockedArea = (x: number, z: number, minRoadDist: number, minLakeD: number, maxDist: number): boolean => {
+      if (Math.hypot(x, z) > maxDist) return true;
       if (lakeNormalizedDist(x, z) < minLakeD) return true;
       if (net.distanceToRoad(x, z) < minRoadDist) return true;
       if (Math.hypot(x, z - 62) < 34) return true;
@@ -1544,18 +2047,22 @@ export class TownWorld {
       if (z > -126 && z < -62 && x > -22 && x < 44) return true; // 雪山观景台全景走廊
       if (Math.hypot(x - CABIN_POS.x, z - CABIN_POS.z) < 14.5) return true;
       if (Math.hypot(x + 48, z + 12) < 13.5) return true;
+      // 避开过陡崖坡，防止树冠边缘悬空
+      const dhx = getTerrainHeight(x + 1.5, z) - getTerrainHeight(x - 1.5, z);
+      const dhz = getTerrainHeight(x, z + 1.5) - getTerrainHeight(x, z - 1.5);
+      if (Math.hypot(dhx, dhz) / 3.0 > 0.55) return true;
       return false;
     };
 
-    // 生成 255 棵成年高矮冷杉（A 挺拔高山云杉 / B 丰满低垂冷杉）
+    // 生成 255 棵成年高矮冷杉（严格限定于 dist <= 150m 的山谷缓坡，绝不生成在 158m+ 陡峭外环山脊造成浮空锥体！）
     let attempts = 0;
-    while (tallList.length + broadList.length < 255 && attempts < 4200) {
+    while (tallList.length + broadList.length < 255 && attempts < 5200) {
       attempts++;
       const angle = rand() * Math.PI * 2;
-      const dist = 24 + Math.pow(rand(), 0.72) * 176;
+      const dist = 24 + Math.pow(rand(), 0.74) * 126;
       const x = Math.cos(angle) * dist;
       const z = Math.sin(angle) * dist;
-      if (isBlockedArea(x, z, 8.4, 1.15)) continue;
+      if (isBlockedArea(x, z, 8.4, 1.15, 150)) continue;
 
       const y = getTerrainHeight(x, z);
       const tint = foliageTints[Math.floor(rand() * foliageTints.length)];
@@ -1566,25 +2073,22 @@ export class TownWorld {
       }
     }
 
-    // 生成 90 棵林缘低矮雪松幼苗与灌木丛（自然填补树脚与路侧留白，营造 3A 层次感！）
+    // 生成 90 棵林缘低矮雪松幼苗与灌木丛（严格限定于 dist <= 144m，自然填补树脚与路侧留白）
     attempts = 0;
-    while (saplingList.length < 90 && attempts < 2200) {
+    while (saplingList.length < 90 && attempts < 2800) {
       attempts++;
       const angle = rand() * Math.PI * 2;
-      const dist = 26 + Math.pow(rand(), 0.78) * 155;
+      const dist = 26 + Math.pow(rand(), 0.8) * 118;
       const x = Math.cos(angle) * dist;
       const z = Math.sin(angle) * dist;
-      if (isBlockedArea(x, z, 6.9, 1.09)) continue;
+      if (isBlockedArea(x, z, 6.9, 1.09, 144)) continue;
 
       const y = getTerrainHeight(x, z);
       const tint = foliageTints[Math.floor(rand() * foliageTints.length)];
       saplingList.push({ x, y, z, scale: 0.7 + rand() * 0.68, rot: rand() * Math.PI * 2, tint });
     }
 
-    const trunkMat = makePhotoPBRMaterial(this.assets.textures.pineBark, {
-      normalScale: 0.85,
-      roughness: 0.95,
-    });
+    const trunkMat = this.barkMat;
     const foliageMat = new THREE.MeshStandardMaterial({
       map: this.assets.textures.spruceBranch,
       alphaTest: 0.34,
@@ -1595,6 +2099,7 @@ export class TownWorld {
       emissiveIntensity: 0.4,
       envMapIntensity: 0.68,
     });
+    enhanceWindFoliageMaterial(foliageMat, this.timeUniform);
     const contactMat = new THREE.MeshBasicMaterial({
       map: this.contactShadowTex,
       transparent: true,
@@ -1604,6 +2109,10 @@ export class TownWorld {
       polygonOffsetFactor: -1,
     });
 
+    const upVec = new THREE.Vector3(0, 1, 0);
+    const slopeNormal = new THREE.Vector3();
+    const slopeQuat = new THREE.Quaternion();
+
     const addVariant = (
       list: TreePlacement[],
       trunkH: number,
@@ -1611,10 +2120,12 @@ export class TownWorld {
       crownGeo: THREE.BufferGeometry,
       shadowSize: number,
       addColliders: boolean,
+      sinkDepth: number,
     ) => {
       if (list.length === 0) return;
-      const trunkGeo = new THREE.CylinderGeometry(trunkRBot * 0.28, trunkRBot, trunkH, 8);
-      trunkGeo.translate(0, trunkH * 0.5, 0);
+      // 树干底部向下延伸 0.55m 并配合下沉放置，确保山坡树脚 100% 扎实扎入雪地绝不浮空
+      const trunkGeo = new THREE.CylinderGeometry(trunkRBot * 0.28, trunkRBot * 1.12, trunkH + 0.55, 8);
+      trunkGeo.translate(0, trunkH * 0.5 - 0.275, 0);
       ensureUv2(trunkGeo);
 
       const shadowGeo = new THREE.PlaneGeometry(shadowSize, shadowSize);
@@ -1627,11 +2138,12 @@ export class TownWorld {
       trunks.castShadow = true;
       crowns.castShadow = true;
       crowns.receiveShadow = true;
+      shadows.userData.skipGTAO = true;
 
       const dummy = new THREE.Object3D();
       for (let i = 0; i < list.length; i++) {
         const c = list[i];
-        dummy.position.set(c.x, c.y - 0.12, c.z);
+        dummy.position.set(c.x, c.y - sinkDepth, c.z);
         dummy.rotation.set(0, c.rot, 0);
         dummy.scale.setScalar(c.scale);
         dummy.updateMatrix();
@@ -1639,12 +2151,18 @@ export class TownWorld {
         crowns.setMatrixAt(i, dummy.matrix);
         crowns.setColorAt(i, c.tint);
 
-        dummy.position.set(c.x, c.y + 0.06, c.z);
-        dummy.rotation.set(0, 0, 0);
+        // 接触阴影自动贴合局部坡面法线，避免斜坡阴影方片半边悬空
+        const dhx = getTerrainHeight(c.x + 1.0, c.z) - getTerrainHeight(c.x - 1.0, c.z);
+        const dhz = getTerrainHeight(c.x, c.z + 1.0) - getTerrainHeight(c.x, c.z - 1.0);
+        slopeNormal.set(-dhx * 0.5, 1.0, -dhz * 0.5).normalize();
+        slopeQuat.setFromUnitVectors(upVec, slopeNormal);
+        dummy.position.set(c.x, c.y + 0.05, c.z);
+        dummy.quaternion.copy(slopeQuat);
+        dummy.scale.setScalar(c.scale);
         dummy.updateMatrix();
         shadows.setMatrixAt(i, dummy.matrix);
 
-        if (addColliders && Math.hypot(c.x, c.z) < 168) {
+        if (addColliders && Math.hypot(c.x, c.z) < 155) {
           this.collisions.addCircle(c.x, c.z, 0.72 * c.scale, true, true);
         }
       }
@@ -1658,8 +2176,9 @@ export class TownWorld {
       10.1,
       0.34,
       buildPhotorealSpruceCrownGeometry(8, 8, 0.72, 10.4, 2.75, 0.22, 1),
-      5.2,
+      4.8,
       true,
+      0.35,
     );
     // 变体 B：丰满覆雪宽冠冷杉（枝裙 0.60m 起几乎垂地，雪感浑厚）
     addVariant(
@@ -1667,8 +2186,9 @@ export class TownWorld {
       7.9,
       0.38,
       buildPhotorealSpruceCrownGeometry(7, 9, 0.6, 8.2, 3.45, 0.27, 29),
-      6.0,
+      5.5,
       true,
+      0.35,
     );
     // 变体 C：低矮雪松幼苗灌木（0.18m 贴地生长，自然过渡林缘）
     addVariant(
@@ -1676,8 +2196,9 @@ export class TownWorld {
       2.85,
       0.16,
       buildPhotorealSpruceCrownGeometry(5, 7, 0.18, 3.1, 1.72, 0.24, 57),
-      3.0,
+      2.8,
       false,
+      0.22,
     );
   }
 
@@ -1691,6 +2212,9 @@ export class TownWorld {
 
   update(dt: number, elapsed: number, playerPos: THREE.Vector3): void {
     this.timeUniform.value = elapsed;
+    this.lastPlayerPos.copy(playerPos);
+    this.syncCabinShadow(playerPos);
+    this.syncLakeReflector(playerPos);
 
     if (this.celebrationBoost > 0) {
       this.celebrationBoost = Math.max(0, this.celebrationBoost - dt);

@@ -1,7 +1,6 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
-import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
 
 export interface PhotoPBRSet {
   map: THREE.Texture;
@@ -11,14 +10,9 @@ export interface PhotoPBRSet {
 
 export interface LoadedAssets {
   nightEnvMap: THREE.Texture;
-  nightSkyEquirect: THREE.Texture;
   textures: {
-    snow: PhotoPBRSet;
-    asphaltSnow: PhotoPBRSet;
     cabinWood: PhotoPBRSet;
     oakFloor: PhotoPBRSet;
-    stoneWall: PhotoPBRSet;
-    pineBark: PhotoPBRSet;
     spruceBranch: THREE.Texture;
     xmasBranch: THREE.Texture;
     nordicWindow: THREE.Texture;
@@ -39,6 +33,110 @@ export interface LoadedAssets {
 }
 
 export type AssetProgressCallback = (percent: number, label: string) => void;
+
+/**
+ * 程序化午夜星空物理环境贴图烘焙器（替代 1.6 MB `night_sky_1k.hdr`）：
+ * 在临时 Scene 中构建深邃午夜星空穹顶 + 清冷月光主高光 + 翡翠极光弧带 + 远村暖黄微辉 + 深蓝雪地反光半球，
+ * 通过 `PMREMGenerator.fromScene(envScene, 0.04)` 零网络开销烘焙出无 NaN/Inf 的物理级 CubeUV 环境光！
+ */
+export function buildProceduralNightEnvMap(renderer: THREE.WebGLRenderer): THREE.Texture {
+  const envScene = new THREE.Scene();
+
+  const skyGeo = new THREE.SphereGeometry(40, 48, 24);
+  const skyMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    toneMapped: false,
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec3 vDir;
+
+      float hash3(vec3 p) {
+        p = fract(p * 0.1031);
+        p += dot(p, p.zyx + 31.32);
+        return fract((p.x + p.y) * p.z);
+      }
+
+      void main() {
+        vec3 d = normalize(vDir);
+        float up = clamp(d.y, 0.0, 1.0);
+        float down = clamp(-d.y, 0.0, 1.0);
+
+        // 上半球：深邃北欧午夜蓝天顶 -> 压暗地平线防止冰湖出现灰白水银反光
+        vec3 horizon = vec3(0.052, 0.092, 0.172);
+        vec3 midSky  = vec3(0.026, 0.058, 0.135);
+        vec3 zenith  = vec3(0.012, 0.026, 0.072);
+        vec3 upperCol = mix(horizon, midSky, smoothstep(0.0, 0.30, up));
+        upperCol = mix(upperCol, zenith, smoothstep(0.24, 0.85, up));
+
+        // 下半球：深邃雪夜地面冷蓝漫反射，保证车漆与车身下部阴影具有自然层次
+        vec3 groundRim = vec3(0.026, 0.046, 0.082);
+        vec3 nadir     = vec3(0.012, 0.022, 0.042);
+        vec3 lowerCol  = mix(groundRim, nadir, smoothstep(0.0, 0.65, down));
+
+        vec3 col = mix(lowerCol, upperCol, smoothstep(-0.04, 0.05, d.y));
+
+        // 清冷月光主光源高光（与场景 moonLight 方向对齐，赋予跑车清漆与冰面锐利高光）
+        vec3 moonDir = normalize(vec3(-0.42, 0.42, -0.80));
+        float mDot = max(1e-4, dot(d, moonDir));
+        float moonCore = pow(mDot, 160.0) * 3.4;
+        float moonGlow = pow(mDot, 20.0) * 0.34 + pow(mDot, 5.0) * 0.08;
+        col += vec3(0.76, 0.88, 1.05) * moonGlow + vec3(1.10, 1.20, 1.35) * moonCore;
+
+        // 北向柔和翡翠-青蓝极光弧带（映射在冰湖与车顶漆面）
+        float northMask = smoothstep(-0.15, -0.72, d.z);
+        float wave = sin(d.x * 5.2 + 0.6) * 0.07 + cos(d.x * 2.8 - 0.4) * 0.05;
+        float b1d = (d.y - (0.31 + wave)) / 0.10;
+        float b2d = (d.y - (0.43 - wave * 0.7)) / 0.13;
+        float band1 = exp(-b1d * b1d);
+        float band2 = exp(-b2d * b2d);
+        float curtains = 0.65 + 0.35 * sin(d.x * 16.0 + d.y * 5.0);
+        vec3 auroraCol = mix(vec3(0.08, 0.46, 0.36), vec3(0.10, 0.32, 0.56), smoothstep(0.24, 0.52, d.y));
+        col += auroraCol * (band1 * 0.78 + band2 * 0.42) * curtains * northMask;
+
+        // 南向圣诞村落极克制暖黄地平线微光（车漆侧影呈现冷暖对比）
+        float vYd = (d.y - 0.05) / 0.12;
+        float villageArc = smoothstep(0.18, 0.78, d.z) * exp(-vYd * vYd);
+        col += vec3(0.24, 0.13, 0.05) * villageArc;
+
+        // 精细星空点缀（仅上半球）
+        if (d.y > 0.08) {
+          vec3 starCell = floor(d * 180.0);
+          float s = hash3(starCell);
+          if (s > 0.992) {
+            float starAmp = smoothstep(0.992, 1.0, s) * smoothstep(0.08, 0.32, d.y);
+            col += vec3(0.85, 0.93, 1.15) * starAmp * 1.45;
+          }
+        }
+
+        // 严格钳制有限正值，彻底杜绝 HalfFloat NaN / Inf 溢出
+        col = clamp(col, vec3(0.0), vec3(4.8));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  const skyDome = new THREE.Mesh(skyGeo, skyMat);
+  envScene.add(skyDome);
+
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileCubemapShader();
+  const renderTarget = pmrem.fromScene(envScene, 0.04);
+  const envTex = renderTarget.texture;
+
+  // 清理临时几何体、材质与 PMREM 内部着色器资源（保留 renderTarget.texture）
+  skyGeo.dispose();
+  skyMat.dispose();
+  pmrem.dispose();
+
+  return envTex;
+}
 
 function configureTexture(
   tex: THREE.Texture,
@@ -63,16 +161,14 @@ export async function loadAllRealisticAssets(
 ): Promise<LoadedAssets> {
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   const texLoader = new THREE.TextureLoader();
-  const rgbeLoader = new RGBELoader();
-  // 以 FloatType 加载以便精准清洗 NaN/Inf 与校准午夜深蓝 IBL 色调，彻底杜绝 HalfFloat Bloom 黑屏与灰白湖面！
-  rgbeLoader.setDataType(THREE.FloatType);
 
   const dracoLoader = new DRACOLoader();
   dracoLoader.setDecoderPath('./draco/');
   const gltfLoader = new GLTFLoader();
   gltfLoader.setDRACOLoader(dracoLoader);
 
-  const totalTasks = 21;
+  // 2 组英雄 PBR 材质 + 3 张枝叶/木窗贴图 + 11 个 Draco 写实 3D 模型 = 16 项网络资源
+  const totalTasks = 16;
   let completed = 0;
 
   const track = <T>(p: Promise<T>, label: string): Promise<T> =>
@@ -159,17 +255,11 @@ export async function loadAllRealisticAssets(
     return root;
   };
 
-  onProgress?.(10, '正在加载极速压缩 WebP 照片材质与 Draco 写实 3D 模型…');
+  onProgress?.(10, '正在加载精简英雄 WebP 材质与 11 个 Draco 写实 3D 模型…');
 
-  // 并行加载所有真实 HDRI、WebP 照片扫描 PBR 纹理与 Draco 压缩写实 3D 模型
   const [
-    rawHdri,
-    snow,
-    asphaltSnow,
     cabinWood,
     oakFloor,
-    stoneWall,
-    pineBark,
     spruceBranch,
     xmasBranch,
     nordicWindow,
@@ -185,13 +275,8 @@ export async function loadAllRealisticAssets(
     rock,
     stump,
   ] = await Promise.all([
-    track(rgbeLoader.loadAsync('./assets/hdri/night_sky_1k.hdr'), '真实夜空物理 HDRI 已加载'),
-    loadPBR('snow_02', 42, 42, '照片级粉雪 PBR 材质已就绪'),
-    loadPBR('asphalt_snow', 1, 1, '积雪沥青公路 PBR 材质已就绪', true),
     loadPBR('brown_planks_04', 2, 2, '北欧木屋原木 PBR 材质已就绪'),
     loadPBR('oak_wood_planks', 3, 3, '室内橡木地板 PBR 材质已就绪'),
-    loadPBR('castle_wall_slates', 3, 3, '天然石材 PBR 材质已就绪'),
-    loadPBR('pine_bark', 2, 3, '欧洲红松树皮 PBR 材质已就绪'),
     track(
       texLoader.loadAsync('./assets/textures/foliage/spruce_branch.webp').then((t) => {
         t.colorSpace = THREE.SRGBColorSpace;
@@ -229,48 +314,15 @@ export async function loadAllRealisticAssets(
     loadModel('./assets/models/tree_stump_01.glb', '林间覆雪古树桩已加载'),
   ]);
 
-  // 清洗 HDR 浮点像素并压暗灰白地平线辉光、微调深邃午夜蓝偏色，让冰湖与车漆反射清冷深蓝星空而非亮灰水银！
-  onProgress?.(94, '正在烘焙深邃午夜星空物理环境光贴图…');
-  const hdrData = rawHdri.image?.data as Float32Array | undefined;
-  const hdrW = rawHdri.image?.width ?? 0;
-  const hdrH = rawHdri.image?.height ?? 0;
-  if (hdrData && hdrW > 0 && hdrH > 0) {
-    const rgbTint = [0.74, 0.88, 1.18];
-    for (let y = 0; y < hdrH; y++) {
-      const v = y / Math.max(1, hdrH - 1);
-      const horizonDist = Math.abs(v - 0.5);
-      const horizonDamper = 0.48 + 0.52 * THREE.MathUtils.smoothstep(horizonDist, 0.02, 0.24);
-      const energyScale = 0.56 * horizonDamper;
-      for (let x = 0; x < hdrW; x++) {
-        const idx = (y * hdrW + x) * 4;
-        for (let c = 0; c < 3; c++) {
-          let val = hdrData[idx + c];
-          if (!Number.isFinite(val) || val < 0) val = 0;
-          else if (val > 6.5) val = 6.5;
-          hdrData[idx + c] = val * energyScale * rgbTint[c];
-        }
-        hdrData[idx + 3] = 1.0;
-      }
-    }
-    rawHdri.needsUpdate = true;
-  }
-  rawHdri.mapping = THREE.EquirectangularReflectionMapping;
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  pmrem.compileEquirectangularShader();
-  const nightEnvMap = pmrem.fromEquirectangular(rawHdri).texture;
-  pmrem.dispose();
+  onProgress?.(94, '正在实时烘焙程序化深邃午夜星空环境光贴图…');
+  const nightEnvMap = buildProceduralNightEnvMap(renderer);
   dracoLoader.dispose();
 
   return {
     nightEnvMap,
-    nightSkyEquirect: rawHdri,
     textures: {
-      snow,
-      asphaltSnow,
       cabinWood,
       oakFloor,
-      stoneWall,
-      pineBark,
       spruceBranch,
       xmasBranch,
       nordicWindow,

@@ -121,9 +121,9 @@ export function createCarbonFiberTextures(): {
   for (let y = 0; y < size; y += step) {
     for (let x = 0; x < size; x += step) {
       const diag = ((x + y) / step) % 2 === 0;
-      ctx1.fillStyle = diag ? '#222730' : '#151820';
+      ctx1.fillStyle = diag ? '#2a303c' : '#141820';
       ctx1.fillRect(x + 1, y + 1, step - 2, step - 2);
-      ctx2.fillStyle = diag ? '#383838' : '#707070';
+      ctx2.fillStyle = diag ? '#2e2e2e' : '#7c7c7c';
       ctx2.fillRect(x + 1, y + 1, step - 2, step - 2);
     }
   }
@@ -186,6 +186,118 @@ export function createHeadlightIESTexture(): THREE.CanvasTexture {
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+/**
+ * 挡风玻璃边角冰霜与微晶贴图（数据通道打包）：
+ * - R: 枝状冰花与柔和冰霜薄纱结构
+ * - G: 高频微晶冰针（驱动视角相关冰晶微闪高光）
+ * - B: 低频雾气凝结疏密变化（让边角霜线自然柔和不生硬）
+ */
+export function createWindshieldFrostTexture(): THREE.CanvasTexture {
+  const size = 512;
+  const [canvas, ctx] = makeCanvas(size, size);
+  ctx.fillStyle = 'rgb(18, 0, 96)';
+  ctx.fillRect(0, 0, size, size);
+
+  // 确定性伪随机，避免每次刷新冰晶图案跳变
+  let seed = 12242345;
+  const rand = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+
+  // 多尺度柔和凝霜云团（写入 R + B 通道，平铺无缝）
+  ctx.globalCompositeOperation = 'lighter';
+  for (let i = 0; i < 68; i++) {
+    const cx = rand() * size;
+    const cy = rand() * size;
+    const rad = 28 + rand() * 78;
+    const rVal = Math.round(14 + rand() * 24);
+    const bVal = Math.round(18 + rand() * 34);
+    for (const ox of [-size, 0, size]) {
+      for (const oy of [-size, 0, size]) {
+        const px = cx + ox;
+        const py = cy + oy;
+        if (px + rad < 0 || px - rad > size || py + rad < 0 || py - rad > size) continue;
+        const g = ctx.createRadialGradient(px, py, 2, px, py, rad);
+        g.addColorStop(0, `rgba(${rVal}, 0, ${bVal}, 0.55)`);
+        g.addColorStop(0.55, `rgba(${Math.round(rVal * 0.45)}, 0, ${Math.round(bVal * 0.6)}, 0.25)`);
+        g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(px - rad, py - rad, rad * 2, rad * 2);
+      }
+    }
+  }
+
+  // 细腻六角枝状冰霜结晶簇（写入 R 冰霜 + G 微晶棱面）
+  const drawCrystalCluster = (cx: number, cy: number, armLen: number, baseAngle: number): void => {
+    const arms = 6;
+    ctx.lineCap = 'round';
+    for (let a = 0; a < arms; a++) {
+      const ang = baseAngle + (a / arms) * Math.PI * 2 + (rand() - 0.5) * 0.14;
+      const ex = cx + Math.cos(ang) * armLen;
+      const ey = cy + Math.sin(ang) * armLen;
+      ctx.strokeStyle = 'rgba(72, 48, 20, 0.55)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+
+      const branches = 3;
+      for (let b = 1; b <= branches; b++) {
+        const t = b / (branches + 0.5);
+        const bx = cx + Math.cos(ang) * armLen * t;
+        const by = cy + Math.sin(ang) * armLen * t;
+        const bLen = armLen * (0.42 - t * 0.22);
+        for (const sign of [-1, 1]) {
+          const bAng = ang + sign * 0.68;
+          ctx.strokeStyle = 'rgba(54, 72, 12, 0.48)';
+          ctx.lineWidth = 0.85;
+          ctx.beginPath();
+          ctx.moveTo(bx, by);
+          ctx.lineTo(bx + Math.cos(bAng) * bLen, by + Math.sin(bAng) * bLen);
+          ctx.stroke();
+        }
+      }
+    }
+  };
+
+  for (let i = 0; i < 82; i++) {
+    const cx = rand() * size;
+    const cy = rand() * size;
+    const armLen = 10 + rand() * 24;
+    const ang = rand() * Math.PI * 2;
+    for (const ox of [-size, 0, size]) {
+      for (const oy of [-size, 0, size]) {
+        const px = cx + ox;
+        const py = cy + oy;
+        if (px + armLen < 0 || px - armLen > size || py + armLen < 0 || py - armLen > size) continue;
+        drawCrystalCluster(px, py, armLen, ang);
+      }
+    }
+  }
+
+  // 高频微小冰晶闪点（主要写入 G 通道，供着色器做视角微闪）
+  for (let i = 0; i < 1400; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 0.6 + rand() * 1.3;
+    const gIntensity = Math.round(110 + rand() * 145);
+    const rIntensity = Math.round(35 + rand() * 55);
+    ctx.fillStyle = `rgba(${rIntensity}, ${gIntensity}, 18, 0.65)`;
+    ctx.fillRect(x, y, r, r);
+  }
+
+  ctx.globalCompositeOperation = 'source-over';
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.anisotropy = 4;
+  tex.needsUpdate = true;
   return tex;
 }
 

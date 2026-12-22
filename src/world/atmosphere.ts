@@ -1,7 +1,14 @@
 import * as THREE from 'three';
 import type { QualityMode, WeatherMode } from '../types';
-import { createGlowTexture, createSnowflakeTexture } from './textures';
+import { createGlowTexture } from './textures';
 import { isInsideCabin } from './terrain';
+
+export interface SnowMotionContext {
+  carVelocity?: THREE.Vector3;
+  headlightOrigin?: THREE.Vector3;
+  headlightDir?: THREE.Vector3;
+  headlightPower?: number;
+}
 
 interface FireworkParticle {
   x: number;
@@ -33,13 +40,19 @@ export class AtmosphereSystem {
   skyMat: THREE.ShaderMaterial;
   auroraMat: THREE.ShaderMaterial;
 
-  private snowPoints!: THREE.Points;
+  private snowMesh!: THREE.Mesh;
+  private snowGeometry!: THREE.InstancedBufferGeometry;
+  private snowMaterial!: THREE.ShaderMaterial;
   private snowPositions!: Float32Array;
+  private snowPosAttr!: THREE.InstancedBufferAttribute;
   private snowSpeeds!: Float32Array;
   private snowPhases!: Float32Array;
-  private snowCount = 2600;
-  private snowBoxSize = 95;
-  private snowHeight = 46;
+  private readonly maxSnowCount = 2600;
+  private qualitySnowCap = 2600;
+  private snowBoxSize = 92;
+  private snowHeight = 42;
+  private tmpSantaPos = new THREE.Vector3();
+  private tmpSantaDir = new THREE.Vector3();
 
   private fwMaxParticles = 800;
   private fwPositions: Float32Array;
@@ -73,7 +86,7 @@ export class AtmosphereSystem {
   ) {
     this.onFireworkBurst = callbacks?.onFireworkBurst;
     this.onSantaPass = callbacks?.onSantaPass;
-    this.snowCount = quality === 'smooth' ? 1400 : 2800;
+    this.qualitySnowCap = quality === 'smooth' ? 1300 : this.maxSnowCount;
 
     // 超锐度深邃圣诞午夜星空穹顶（保留真实 HDRI 做物理环境光反射，背景用零像素模糊的清冽星空）
     this.skyMat = new THREE.ShaderMaterial({
@@ -99,7 +112,7 @@ export class AtmosphereSystem {
         }
 
         void main() {
-          vec3 d = normalize(vDir);
+          vec3 d = normalize(vDir + vec3(0.0, 1e-6, 0.0));
           float h = clamp(d.y, 0.0, 1.0);
 
           // 深邃清冽的北欧午夜蓝夜空渐变
@@ -118,18 +131,20 @@ export class AtmosphereSystem {
             col += vec3(0.78, 0.88, 1.0) * star * 0.95;
           }
 
-          // 柔和清冷高空月辉（不爆亮成白斑）
+          // 柔和清冷高空月辉（严格正底数 pow 防 NaN，不爆亮成白斑）
           vec3 moonDir = normalize(vec3(-0.42, 0.42, -0.80));
-          float mDot = max(dot(d, moonDir), 0.0);
+          float mDot = clamp(dot(d, moonDir), 1e-4, 1.0);
           float moonDisc = smoothstep(0.9990, 0.9994, mDot);
           float moonHalo = pow(mDot, 28.0) * 0.14 + pow(mDot, 240.0) * 0.28;
           col += vec3(0.68, 0.82, 0.98) * moonHalo + vec3(0.94, 0.97, 1.0) * moonDisc * 0.95;
 
-          gl_FragColor = vec4(col, 1.0);
+          gl_FragColor = vec4(clamp(col, 0.0, 4.0), 1.0);
         }
       `,
     });
-    this.group.add(new THREE.Mesh(new THREE.SphereGeometry(340, 32, 20), this.skyMat));
+    const skyMesh = new THREE.Mesh(new THREE.SphereGeometry(340, 32, 20), this.skyMat);
+    skyMesh.userData.skipGTAO = true;
+    this.group.add(skyMesh);
 
     // 优雅克制的北欧极光丝带（在深蓝星空下清晰流转）
     this.auroraMat = new THREE.ShaderMaterial({
@@ -160,23 +175,28 @@ export class AtmosphereSystem {
         uniform float uIntensity;
 
         void main() {
+          // Clamp vUv to [0, 1] so 4x MSAA edge extrapolation can never push (1.0 - uv.y) negative into pow() -> NaN
+          vec2 uv = clamp(vUv, 0.0, 1.0);
           float curtain =
-            0.5 + 0.5 * sin(vUv.x * 22.0 + uTime * 0.35 + sin(vUv.x * 8.0 - uTime * 0.15) * 2.2);
+            0.5 + 0.5 * sin(uv.x * 22.0 + uTime * 0.35 + sin(uv.x * 8.0 - uTime * 0.15) * 2.2);
           float streaks =
-            0.55 + 0.45 * sin(vUv.x * 54.0 - uTime * 0.55 + vUv.y * 2.2);
+            0.55 + 0.45 * sin(uv.x * 54.0 - uTime * 0.55 + uv.y * 2.2);
 
-          float vertFade = smoothstep(0.0, 0.24, vUv.y) * pow(1.0 - vUv.y, 1.75);
-          float edgeFade = smoothstep(0.0, 0.18, vUv.x) * smoothstep(1.0, 0.82, vUv.x);
+          float vertFade =
+            smoothstep(0.0, 0.24, uv.y) *
+            pow(max(1e-4, 1.0 - uv.y), 1.75) *
+            smoothstep(1.0, 0.92, uv.y);
+          float edgeFade = smoothstep(0.0, 0.18, uv.x) * smoothstep(1.0, 0.82, uv.x);
 
           vec3 emerald = vec3(0.12, 0.68, 0.52);
           vec3 teal    = vec3(0.14, 0.52, 0.68);
           vec3 violet  = vec3(0.38, 0.22, 0.58);
 
-          vec3 col = mix(emerald, teal, smoothstep(0.2, 0.6, vUv.y));
-          col = mix(col, violet, smoothstep(0.58, 0.94, vUv.y));
+          vec3 col = mix(emerald, teal, smoothstep(0.2, 0.6, uv.y));
+          col = mix(col, violet, smoothstep(0.58, 0.94, uv.y));
 
-          float alpha = curtain * streaks * vertFade * edgeFade * uIntensity;
-          gl_FragColor = vec4(col, alpha);
+          float alpha = clamp(curtain * streaks * vertFade * edgeFade * uIntensity, 0.0, 1.0);
+          gl_FragColor = vec4(clamp(col, 0.0, 2.0), alpha);
         }
       `,
     });
@@ -184,11 +204,13 @@ export class AtmosphereSystem {
     const auroraRibbon1 = this.createAuroraRibbon(320, 58, 48);
     auroraRibbon1.position.set(-10, 54, -172);
     auroraRibbon1.rotation.y = 0.16;
+    auroraRibbon1.userData.skipGTAO = true;
     this.group.add(auroraRibbon1);
 
     const auroraRibbon2 = this.createAuroraRibbon(260, 48, 40);
     auroraRibbon2.position.set(44, 62, -148);
     auroraRibbon2.rotation.y = -0.34;
+    auroraRibbon2.userData.skipGTAO = true;
     this.group.add(auroraRibbon2);
 
     this.buildSnowParticles();
@@ -234,35 +256,206 @@ export class AtmosphereSystem {
   }
 
   private buildSnowParticles(): void {
-    const count = this.snowCount;
+    const count = this.maxSnowCount;
     this.snowPositions = new Float32Array(count * 3);
     this.snowSpeeds = new Float32Array(count);
     this.snowPhases = new Float32Array(count);
+    const flakeMeta = new Float32Array(count * 4);
 
     for (let i = 0; i < count; i++) {
       this.snowPositions[i * 3] = (Math.random() - 0.5) * this.snowBoxSize;
       this.snowPositions[i * 3 + 1] = Math.random() * this.snowHeight;
       this.snowPositions[i * 3 + 2] = (Math.random() - 0.5) * this.snowBoxSize;
-      this.snowSpeeds[i] = 1.9 + Math.random() * 2.5;
-      this.snowPhases[i] = Math.random() * Math.PI * 2;
+
+      const fallSpeed = 1.85 + Math.random() * 2.45;
+      const phase = Math.random() * Math.PI * 2;
+      const baseRadius = 0.022 + Math.random() * 0.023; // ~0.044..0.090m crisp delicate crystals
+      const seed = Math.random();
+
+      this.snowSpeeds[i] = fallSpeed;
+      this.snowPhases[i] = phase;
+
+      flakeMeta[i * 4] = baseRadius;
+      flakeMeta[i * 4 + 1] = phase;
+      flakeMeta[i * 4 + 2] = fallSpeed;
+      flakeMeta[i * 4 + 3] = seed;
     }
 
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(this.snowPositions, 3));
+    const geo = new THREE.InstancedBufferGeometry();
+    geo.setAttribute(
+      'position',
+      new THREE.BufferAttribute(
+        new Float32Array([
+          -0.5, -0.5, 0,
+           0.5, -0.5, 0,
+          -0.5,  0.5, 0,
+           0.5,  0.5, 0,
+        ]),
+        3,
+      ),
+    );
+    geo.setAttribute(
+      'uv',
+      new THREE.BufferAttribute(
+        new Float32Array([
+          0, 0,
+          1, 0,
+          0, 1,
+          1, 1,
+        ]),
+        2,
+      ),
+    );
+    geo.setIndex([0, 1, 2, 2, 1, 3]);
 
-    // 更真实细密的雪粒尺寸与自然冷白透明度
-    const mat = new THREE.PointsMaterial({
-      size: 0.22,
-      map: createSnowflakeTexture(),
+    this.snowPosAttr = new THREE.InstancedBufferAttribute(this.snowPositions, 3);
+    this.snowPosAttr.setUsage(THREE.DynamicDrawUsage);
+    geo.setAttribute('aInstancePos', this.snowPosAttr);
+    geo.setAttribute('aFlakeMeta', new THREE.InstancedBufferAttribute(flakeMeta, 4));
+    geo.instanceCount = this.qualitySnowCap;
+
+    // Single-draw-call instanced motion-streaked, near-faded, headlight-illuminated snowfall
+    this.snowMaterial = new THREE.ShaderMaterial({
       transparent: true,
-      opacity: 0.68,
       depthWrite: false,
-      color: 0xdbe8f8,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      fog: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uWindVel: { value: new THREE.Vector3(1.2, 0, 0.6) },
+        uFallMul: { value: 1.0 },
+        uCarVelocity: { value: new THREE.Vector3(0, 0, 0) },
+        uHeadlightOrigin: { value: new THREE.Vector3(0, -999, 0) },
+        uHeadlightDir: { value: new THREE.Vector3(0, 0, -1) },
+        uHeadlightPower: { value: 0.0 },
+        uOpacity: { value: 0.86 },
+        uSizeScale: { value: 1.0 },
+        uFogDensity: { value: 0.0065 },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec3 aInstancePos;
+        attribute vec4 aFlakeMeta; // x=baseRadius, y=phase, z=fallSpeed, w=seed
+
+        uniform float uTime;
+        uniform vec3 uWindVel;
+        uniform float uFallMul;
+        uniform vec3 uCarVelocity;
+        uniform vec3 uHeadlightOrigin;
+        uniform vec3 uHeadlightDir;
+        uniform float uHeadlightPower;
+        uniform float uOpacity;
+        uniform float uSizeScale;
+        uniform float uFogDensity;
+
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vUv = uv;
+
+          vec3 worldCenter = (modelMatrix * vec4(aInstancePos, 1.0)).xyz;
+          vec4 mvCenter = viewMatrix * vec4(worldCenter, 1.0);
+          float viewDist = -mvCenter.z;
+
+          // Collapse flakes behind/too close to camera or beyond box fadeout
+          if (viewDist < 1.15 || viewDist > 47.0) {
+            vColor = vec3(0.0);
+            vAlpha = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+
+          float flutterX = sin(uTime * 1.1 + aFlakeMeta.y) * 0.6;
+          float flutterZ = cos(uTime * 0.9 + aFlakeMeta.y) * 0.5;
+          vec3 flakeVelWorld = vec3(
+            uWindVel.x + flutterX,
+            -aFlakeMeta.z * uFallMul,
+            uWindVel.z + flutterZ
+          );
+
+          // Relative velocity projected onto camera image plane (including perspective radial rush!)
+          vec3 relVelWorld = flakeVelWorld - uCarVelocity;
+          vec3 relVelView = (viewMatrix * vec4(relVelWorld, 0.0)).xyz;
+          vec2 vPlane = relVelView.xy + (relVelView.z / max(viewDist, 2.0)) * mvCenter.xy;
+
+          float speed2d = length(vPlane);
+          vec2 streakDir = speed2d > 0.001 ? (vPlane / speed2d) : vec2(0.0, -1.0);
+          vec2 perpDir = vec2(-streakDir.y, streakDir.x);
+
+          float carSpeed = length(uCarVelocity);
+          float driveBlend = smoothstep(1.2, 14.0, carSpeed);
+
+          // Crisp crystal size with gentle far-distance readability floor
+          float baseR = aFlakeMeta.x * uSizeScale * (1.0 + clamp(viewDist, 0.0, 42.0) * 0.018);
+          float windElong = min(speed2d * 0.0055, baseR * 0.55);
+          float driveElong = min(speed2d * (0.018 + 0.022 * driveBlend), 0.56);
+          float halfLen = baseR + mix(windElong, driveElong, driveBlend);
+          float streakFactor = clamp((halfLen - baseR) / max(baseR * 6.0, 0.01), 0.0, 1.0);
+          float halfWidth = baseR * mix(1.0, 0.68, streakFactor);
+
+          vec2 local = position.xy * 2.0;
+          vec3 viewOffset = vec3(perpDir * (local.x * halfWidth) + streakDir * (local.y * halfLen), 0.0);
+          gl_Position = projectionMatrix * vec4(mvCenter.xyz + viewOffset, 1.0);
+
+          // Headlight cone illumination (warm golden scatter #ffe3b0 vs moonlit blue #c8dcf4)
+          vec3 toFlake = worldCenter - uHeadlightOrigin;
+          float hlDist = length(toFlake);
+          vec3 toFlakeDir = toFlake / max(hlDist, 0.001);
+          float hlDirLen = length(uHeadlightDir);
+          vec3 hlDir = hlDirLen > 0.001 ? (uHeadlightDir / hlDirLen) : vec3(0.0, 0.0, -1.0);
+          float coneAlign = dot(toFlakeDir, hlDir);
+          float coneMask = smoothstep(0.76, 0.93, coneAlign);
+          float distMask = (1.0 - smoothstep(26.0, 42.5, hlDist)) * smoothstep(0.5, 2.2, hlDist);
+          float nearBoost = 1.0 / (1.0 + hlDist * hlDist * 0.0055);
+          float hlFactor = clamp(coneMask * distMask * uHeadlightPower * (0.68 + 0.92 * nearBoost), 0.0, 1.4);
+
+          vec3 coolSnow = vec3(0.784, 0.863, 0.957); // #c8dcf4
+          vec3 warmBeam = vec3(1.0, 0.890, 0.690);   // #ffe3b0
+          float twinkle = 0.84 + 0.16 * sin(uTime * (2.2 + aFlakeMeta.w * 2.8) + aFlakeMeta.y * 3.0);
+          vec3 col = mix(coolSnow, warmBeam, clamp(hlFactor * 1.1, 0.0, 1.0));
+          col *= twinkle * (0.92 + hlFactor * 0.65);
+          vColor = clamp(col, 0.0, 1.75);
+
+          // Smooth near-camera fadeout (zero giant blurry dots on camera lens!)
+          float nearFade = smoothstep(1.3, 3.6, viewDist);
+          float farFade = 1.0 - smoothstep(30.0, 44.5, viewDist);
+          float streakAlpha = mix(1.0, 0.82, streakFactor);
+          float beamVis = mix(0.72, 1.0, clamp(hlFactor, 0.0, 1.0));
+          float fogAtten = exp(-uFogDensity * uFogDensity * viewDist * viewDist * 0.65);
+
+          vAlpha = uOpacity * nearFade * farFade * streakAlpha * beamVis * fogAtten * (0.72 + 0.28 * aFlakeMeta.w);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vAlpha;
+
+        void main() {
+          vec2 uv = clamp(vUv, 0.0, 1.0);
+          vec2 p = uv * 2.0 - 1.0;
+          float r2 = dot(p, p);
+          if (r2 >= 1.0) discard;
+
+          float core = exp(-r2 * 5.2);
+          float halo = smoothstep(1.0, 0.12, sqrt(max(0.0, r2))) * 0.36;
+          float shape = clamp(core * 0.88 + halo, 0.0, 1.0);
+          float alpha = clamp(shape * vAlpha, 0.0, 1.0);
+          if (alpha < 0.008) discard;
+
+          gl_FragColor = vec4(clamp(vColor, 0.0, 1.75), alpha);
+        }
+      `,
     });
 
-    this.snowPoints = new THREE.Points(geo, mat);
-    this.snowPoints.frustumCulled = false;
-    this.group.add(this.snowPoints);
+    this.snowGeometry = geo;
+    this.snowMesh = new THREE.Mesh(geo, this.snowMaterial);
+    this.snowMesh.frustumCulled = false;
+    this.snowMesh.renderOrder = 4;
+    this.snowMesh.userData.skipGTAO = true;
+    this.group.add(this.snowMesh);
   }
 
   private buildSantaSleigh(): void {
@@ -359,8 +552,10 @@ export class AtmosphereSystem {
   }
 
   setQuality(quality: QualityMode): void {
-    const mat = this.snowPoints.material as THREE.PointsMaterial;
-    mat.size = quality === 'smooth' ? 0.26 : 0.21;
+    this.qualitySnowCap = quality === 'smooth' ? 1300 : this.maxSnowCount;
+    if (this.snowMaterial) {
+      this.snowMaterial.uniforms.uSizeScale.value = quality === 'smooth' ? 1.08 : 1.0;
+    }
   }
 
   triggerFinaleBoost(): void {
@@ -438,7 +633,13 @@ export class AtmosphereSystem {
     return this.snowIntensity;
   }
 
-  update(dt: number, elapsed: number, playerPos: THREE.Vector3, scene: THREE.Scene): void {
+  update(
+    dt: number,
+    elapsed: number,
+    playerPos: THREE.Vector3,
+    scene: THREE.Scene,
+    motionCtx?: SnowMotionContext,
+  ): void {
     this.skyMat.uniforms.uTime.value = elapsed;
     this.auroraMat.uniforms.uTime.value = elapsed;
 
@@ -452,51 +653,87 @@ export class AtmosphereSystem {
       dt * 1.4,
     );
 
+    let currentFogDensity = this.targetFogDensity;
     if (scene.fog instanceof THREE.FogExp2) {
       scene.fog.density = THREE.MathUtils.lerp(scene.fog.density, this.targetFogDensity, dt * 1.4);
+      currentFogDensity = scene.fog.density;
     }
 
-    const activeSnowCount = Math.floor(this.snowCount * this.snowIntensity);
+    const activeSnowCount = Math.min(
+      this.maxSnowCount,
+      Math.max(0, Math.floor(this.qualitySnowCap * this.snowIntensity)),
+    );
     const windX = this.weather === 'heavy_snow' ? 3.8 : this.weather === 'light_snow' ? 1.2 : 0.4;
     const windZ = this.weather === 'heavy_snow' ? 1.9 : 0.6;
-    const halfBox = this.snowBoxSize * 0.5;
+    const fallMul = this.weather === 'heavy_snow' ? 1.45 : 1.0;
+    const boxSize = this.snowBoxSize;
+    const halfBox = boxSize * 0.5;
+    const heightSpan = this.snowHeight;
+    const minY = playerPos.y - 4.0;
     const pos = this.snowPositions;
 
-    for (let i = 0; i < this.snowCount; i++) {
-      const idx = i * 3;
-      if (i >= activeSnowCount) {
-        pos[idx + 1] = -999;
-        continue;
-      }
+    // Update GPU snow uniforms for velocity motion streaks & headlight cone illumination
+    const uniforms = this.snowMaterial.uniforms;
+    uniforms.uTime.value = elapsed;
+    (uniforms.uWindVel.value as THREE.Vector3).set(windX, 0, windZ);
+    uniforms.uFallMul.value = fallMul;
+    uniforms.uFogDensity.value = currentFogDensity;
+    uniforms.uOpacity.value = this.weather === 'heavy_snow' ? 0.92 : this.weather === 'light_snow' ? 0.84 : 0.74;
 
-      if (pos[idx + 1] < -100) {
-        pos[idx] = playerPos.x + (Math.random() - 0.5) * this.snowBoxSize;
-        pos[idx + 1] = playerPos.y + Math.random() * this.snowHeight;
-        pos[idx + 2] = playerPos.z + (Math.random() - 0.5) * this.snowBoxSize;
-      }
-
-      const fallMul = this.weather === 'heavy_snow' ? 1.45 : 1.0;
-      pos[idx] += (windX + Math.sin(elapsed * 1.1 + this.snowPhases[i]) * 0.6) * dt;
-      pos[idx + 1] -= this.snowSpeeds[i] * fallMul * dt;
-      pos[idx + 2] += (windZ + Math.cos(elapsed * 0.9 + this.snowPhases[i]) * 0.5) * dt;
-
-      const dx = pos[idx] - playerPos.x;
-      const dz = pos[idx + 2] - playerPos.z;
-      if (dx > halfBox) pos[idx] -= this.snowBoxSize;
-      else if (dx < -halfBox) pos[idx] += this.snowBoxSize;
-
-      if (dz > halfBox) pos[idx + 2] -= this.snowBoxSize;
-      else if (dz < -halfBox) pos[idx + 2] += this.snowBoxSize;
-
-      if (pos[idx + 1] < playerPos.y - 5) {
-        pos[idx + 1] = playerPos.y + this.snowHeight - 3;
-      }
-
-      if (isInsideCabin(pos[idx], pos[idx + 2]) && pos[idx + 1] < 11) {
-        pos[idx + 1] = playerPos.y + this.snowHeight - 2;
-      }
+    if (motionCtx?.carVelocity) {
+      (uniforms.uCarVelocity.value as THREE.Vector3).copy(motionCtx.carVelocity);
+    } else {
+      (uniforms.uCarVelocity.value as THREE.Vector3).set(0, 0, 0);
     }
-    this.snowPoints.geometry.attributes.position.needsUpdate = true;
+
+    if (motionCtx?.headlightOrigin && motionCtx?.headlightDir && (motionCtx.headlightPower ?? 0) > 0) {
+      (uniforms.uHeadlightOrigin.value as THREE.Vector3).copy(motionCtx.headlightOrigin);
+      (uniforms.uHeadlightDir.value as THREE.Vector3).copy(motionCtx.headlightDir);
+      uniforms.uHeadlightPower.value = motionCtx.headlightPower ?? 0;
+    } else {
+      uniforms.uHeadlightPower.value = 0;
+    }
+
+    for (let i = 0; i < activeSnowCount; i++) {
+      const idx = i * 3;
+      let fx = pos[idx];
+      let fy = pos[idx + 1];
+      let fz = pos[idx + 2];
+
+      const phase = this.snowPhases[i];
+      fx += (windX + Math.sin(elapsed * 1.1 + phase) * 0.6) * dt;
+      fy -= this.snowSpeeds[i] * fallMul * dt;
+      fz += (windZ + Math.cos(elapsed * 0.9 + phase) * 0.5) * dt;
+
+      // Modulo wrap around player so fast driving and instant landmark teleports keep snow uniform
+      let dx = fx - playerPos.x;
+      if (dx > halfBox || dx < -halfBox) {
+        dx = ((((dx + halfBox) % boxSize) + boxSize) % boxSize) - halfBox;
+        fx = playerPos.x + dx;
+      }
+
+      let dz = fz - playerPos.z;
+      if (dz > halfBox || dz < -halfBox) {
+        dz = ((((dz + halfBox) % boxSize) + boxSize) % boxSize) - halfBox;
+        fz = playerPos.z + dz;
+      }
+
+      const dy = fy - minY;
+      if (dy < 0 || dy > heightSpan) {
+        fy = minY + ((((dy % heightSpan) + heightSpan) % heightSpan));
+      }
+
+      if (isInsideCabin(fx, fz) && fy < 12) {
+        fy = minY + heightSpan - 1.5;
+      }
+
+      pos[idx] = fx;
+      pos[idx + 1] = fy;
+      pos[idx + 2] = fz;
+    }
+
+    this.snowGeometry.instanceCount = activeSnowCount;
+    this.snowPosAttr.needsUpdate = true;
 
     for (let i = this.fwRockets.length - 1; i >= 0; i--) {
       const r = this.fwRockets[i];
@@ -573,7 +810,7 @@ export class AtmosphereSystem {
         this.santaActive = false;
         this.santaGroup.visible = false;
       } else {
-        const p = new THREE.Vector3().lerpVectors(
+        const p = this.tmpSantaPos.lerpVectors(
           this.santaPathStart,
           this.santaPathEnd,
           this.santaProgress,
@@ -581,7 +818,7 @@ export class AtmosphereSystem {
         p.y += Math.sin(this.santaProgress * Math.PI) * 14 + Math.sin(elapsed * 2.2) * 1.1;
         this.santaGroup.position.copy(p);
 
-        const dir = new THREE.Vector3().subVectors(this.santaPathEnd, this.santaPathStart);
+        const dir = this.tmpSantaDir.subVectors(this.santaPathEnd, this.santaPathStart);
         this.santaGroup.rotation.y = Math.atan2(-dir.z, dir.x);
         this.santaGroup.rotation.z = Math.cos(this.santaProgress * Math.PI) * 0.08;
 

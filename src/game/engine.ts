@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
@@ -24,7 +25,7 @@ import {
   getWalkGroundHeight,
   isInsideCabin,
 } from '../world/terrain';
-import { AtmosphereSystem } from '../world/atmosphere';
+import { AtmosphereSystem, type SnowMotionContext } from '../world/atmosphere';
 import { TownWorld } from '../world/town';
 import { loadAllRealisticAssets } from '../world/assets';
 import { CinematicGradeShader } from '../world/shaders';
@@ -50,6 +51,68 @@ function nextPaintFrame(): Promise<void> {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
 }
 
+/**
+ * 过滤透明、叠加雾锥、挡风玻璃、雪粒、反光冰湖与镂空针叶卡片的 GTAOPass：
+ * - 避免 MeshNormalMaterial 把挡风玻璃/光束锥/雪花/Reflector 渲染进深度缓冲造成误遮蔽或重复渲染
+ * - 保留椅子、树桩、岩石、建筑墙角、车内中控台与方向盘的扎实接触环境光遮蔽
+ */
+class FilteredGTAOPass extends GTAOPass {
+  private visibilityBackup = new Map<THREE.Object3D, boolean>();
+
+  override overrideVisibility(): void {
+    const cache = this.visibilityBackup;
+    cache.clear();
+    this.scene.traverse((obj) => {
+      cache.set(obj, obj.visible);
+      if (!obj.visible) return;
+      if (
+        (obj as THREE.Points).isPoints ||
+        (obj as THREE.Line).isLine ||
+        (obj as THREE.Sprite).isSprite ||
+        obj.userData?.skipGTAO === true ||
+        obj.type === 'Reflector' ||
+        'getRenderTarget' in obj
+      ) {
+        obj.visible = false;
+        return;
+      }
+      if (obj instanceof THREE.Mesh) {
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        if (mats.length > 0) {
+          let skipAll = true;
+          for (let i = 0; i < mats.length; i++) {
+            const m = mats[i];
+            if (!m) continue;
+            const isOverlayOrCutout =
+              m.transparent ||
+              m.depthWrite === false ||
+              m.blending === THREE.AdditiveBlending ||
+              m.alphaTest > 0;
+            if (!isOverlayOrCutout) {
+              skipAll = false;
+              break;
+            }
+          }
+          if (skipAll) {
+            obj.visible = false;
+          }
+        }
+      }
+    });
+  }
+
+  override restoreVisibility(): void {
+    const cache = this.visibilityBackup;
+    this.scene.traverse((obj) => {
+      const prev = cache.get(obj);
+      if (prev !== undefined) {
+        obj.visible = prev;
+      }
+    });
+    cache.clear();
+  }
+}
+
 export class ChristmasNightEngine {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
@@ -61,8 +124,22 @@ export class ChristmasNightEngine {
 
   private moonLight!: THREE.DirectionalLight;
   private composer: EffectComposer | null = null;
+  private gtaoPass: FilteredGTAOPass | null = null;
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
+  private composerMsaaSamples = 0;
+
+  private readonly fpsWindow = new Float32Array(60);
+  private fpsWindowIndex = 0;
+  private fpsWindowFilled = 0;
+  private lastFrameCalls = 0;
+  private lastFrameTriangles = 0;
+
+  private readonly snowCarVelocity = new THREE.Vector3();
+  private readonly snowMotionCtx: SnowMotionContext = {
+    carVelocity: this.snowCarVelocity,
+    headlightPower: 0,
+  };
 
   private sceneCanvas: HTMLCanvasElement;
   private windshieldCanvas: HTMLCanvasElement;
@@ -137,6 +214,7 @@ export class ChristmasNightEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.info.autoReset = false;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x040810);
@@ -159,9 +237,9 @@ export class ChristmasNightEngine {
       onProgress?.(pct, stage);
     });
 
-    // 真实星空银河 HDRI 驱动全场景物理环境光反射（深蓝校准版）；背景用超锐度午夜星空穹顶
+    // 程序化午夜星空 PMREM 驱动全场景物理环境光反射；背景用超锐度午夜星空穹顶
     this.scene.environment = assets.nightEnvMap;
-    this.scene.environmentIntensity = 0.92;
+    this.scene.environmentIntensity = 0.95;
     this.scene.background = new THREE.Color(0x040812);
 
     // 严格物理克制月光（深沉圣诞寒夜基调，突出暖灯与车头大灯戏剧张力）
@@ -252,6 +330,7 @@ export class ChristmasNightEngine {
         x: this.car.position.x,
         z: this.car.position.z,
       }),
+      getPerfStats: () => this.getPerfStats(),
     };
 
     return this.initDurationMs;
@@ -260,30 +339,152 @@ export class ChristmasNightEngine {
   private setupPostProcessing(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
-    // 明确使用安全的 HalfFloatType 渲染目标（不叠加 MSAA samples 以确保所有手机/桌面 WebGL 驱动 100% 兼容）
+    const isWebGL2 = this.renderer.capabilities.isWebGL2;
+    const samples = isWebGL2 ? Math.min(4, this.renderer.capabilities.maxSamples || 4) : 0;
+    this.composerMsaaSamples = samples;
+
+    // 启用真 WebGL2 4x MSAA + HalfFloatType 渲染目标，彻底消除方向盘、A柱与松针锯齿
     const rt = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
+      samples,
     });
     const composer = new EffectComposer(this.renderer, rt);
+    composer.setPixelRatio(this.renderer.getPixelRatio());
     composer.addPass(new RenderPass(this.scene, this.camera));
 
-    // 高阈值极克制 HDR Bloom（仅对真正强发光灯泡、炉火芯产生细微真实镜头晕光，画面保持锐利清透）
+    // 桌面端电影画质专属 GTAO 接触环境光遮蔽（移动端 <900px 自动关闭；0.65x 封顶 832px 兼顾 30+fps 与扎实接触阴影）
+    let gtao: FilteredGTAOPass | null = null;
+    if (isWebGL2) {
+      const gtaoW = Math.max(1, Math.min(832, Math.floor(w * 0.65)));
+      const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
+      gtao = new FilteredGTAOPass(this.scene, this.camera, gtaoW, gtaoH);
+      gtao.output = GTAOPass.OUTPUT.Default;
+      gtao.blendIntensity = 0.68;
+      gtao.updateGtaoMaterial({
+        radius: 0.48,
+        distanceExponent: 1.8,
+        thickness: 0.85,
+        samples: 8,
+        scale: 1.0,
+      });
+      gtao.updatePdMaterial({
+        lumaPhi: 10,
+        depthPhi: 2,
+        normalPhi: 3,
+        radius: 6,
+        radiusExponent: 1.8,
+        rings: 2,
+        samples: 8,
+      });
+
+      // 防御性 NaN/定义域钳制：杜绝远距离零向量、0 底数 pow 或 acos 越界在 HalfFloatType + Bloom 中扩散成黑块
+      gtao.gtaoMaterial.fragmentShader = gtao.gtaoMaterial.fragmentShader
+        .replaceAll(
+          'if (abs(viewDelta.z) < thickness) {',
+          'if (abs(viewDelta.z) < thickness && dot(viewDelta, viewDelta) > 1e-7) {',
+        )
+        .replace(
+          'vec2 sinHorizons = sqrt(1. - cosHorizons * cosHorizons);',
+          'cosHorizons = clamp(cosHorizons, -0.9999, 0.9999);\nvec2 sinHorizons = sqrt(max(vec2(0.0), 1. - cosHorizons * cosHorizons));',
+        )
+        .replace(
+          'ao = pow(ao, scale);',
+          'ao = (ao >= 0.0 && ao <= 1.0) ? pow(max(ao, 1e-4), scale) : 1.0;',
+        );
+      gtao.gtaoMaterial.needsUpdate = true;
+
+      gtao.blendMaterial.fragmentShader = gtao.blendMaterial.fragmentShader.replace(
+        'gl_FragColor = vec4(mix(vec3(1.), texel.rgb, intensity), texel.a);',
+        `vec3 aoRgb = vec3(
+          (texel.r >= 0.0 && texel.r <= 1.0) ? texel.r : 1.0,
+          (texel.g >= 0.0 && texel.g <= 1.0) ? texel.g : 1.0,
+          (texel.b >= 0.0 && texel.b <= 1.0) ? texel.b : 1.0
+        );
+        gl_FragColor = vec4(mix(vec3(1.0), aoRgb, intensity), 1.0);`,
+      );
+      gtao.blendMaterial.needsUpdate = true;
+
+      gtao.enabled = this.quality === 'cinematic' && w >= 900;
+      composer.addPass(gtao);
+    }
+
+    // 高阈值极克制 HDR Bloom（仅对真正强发光灯泡、炉火芯产生细微真实镜头晕光，并在入口清洗 NaN/Inf 杜绝全屏黑屏）
     const bloom = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
       0.28, // strength
       0.44, // radius
       0.95, // threshold
     );
+    bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragmentShader.replace(
+      'vec4 texel = texture2D( tDiffuse, vUv );',
+      `vec4 texel = texture2D( tDiffuse, vUv );
+      texel.rgb = vec3(
+        (texel.r >= 0.0 && texel.r <= 65000.0) ? min(texel.r, 12.0) : 0.0,
+        (texel.g >= 0.0 && texel.g <= 65000.0) ? min(texel.g, 12.0) : 0.0,
+        (texel.b >= 0.0 && texel.b <= 65000.0) ? min(texel.b, 12.0) : 0.0
+      );
+      texel.a = (texel.a >= 0.0 && texel.a <= 1.0) ? texel.a : 1.0;`,
+    );
+    bloom.materialHighPassFilter.needsUpdate = true;
     composer.addPass(bloom);
 
-    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出，再由电影调色 Pass 安全做 LDR 冷暖分离与暗角颗粒
-    composer.addPass(new OutputPass());
+    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出（同样做 NaN/Inf 安全防护），再由电影调色 Pass 做 LDR 暗角颗粒
+    const outputPass = new OutputPass();
+    outputPass.material.fragmentShader = outputPass.material.fragmentShader.replace(
+      'gl_FragColor = texture2D( tDiffuse, vUv );',
+      `vec4 rawOut = texture2D( tDiffuse, vUv );
+      rawOut.rgb = vec3(
+        (rawOut.r >= 0.0 && rawOut.r <= 65000.0) ? min(rawOut.r, 64.0) : 0.0,
+        (rawOut.g >= 0.0 && rawOut.g <= 65000.0) ? min(rawOut.g, 64.0) : 0.0,
+        (rawOut.b >= 0.0 && rawOut.b <= 65000.0) ? min(rawOut.b, 64.0) : 0.0
+      );
+      rawOut.a = (rawOut.a >= 0.0 && rawOut.a <= 1.0) ? rawOut.a : 1.0;
+      gl_FragColor = rawOut;`,
+    );
+    outputPass.material.needsUpdate = true;
+    composer.addPass(outputPass);
     const grade = new ShaderPass(CinematicGradeShader);
     composer.addPass(grade);
 
     this.composer = composer;
+    this.gtaoPass = gtao;
     this.bloomPass = bloom;
     this.gradePass = grade;
+  }
+
+  getPerfStats(): {
+    fps: number;
+    avgFrameMs: number;
+    sampleCount: number;
+    calls: number;
+    triangles: number;
+    geometries: number;
+    textures: number;
+    pixelRatio: number;
+    gtaoEnabled: boolean;
+    msaaSamples: number;
+    quality: QualityMode;
+  } {
+    let sumMs = 0;
+    for (let i = 0; i < this.fpsWindowFilled; i++) {
+      sumMs += this.fpsWindow[i];
+    }
+    const avgFrameMs = this.fpsWindowFilled > 0 ? sumMs / this.fpsWindowFilled : 0;
+    const fps = avgFrameMs > 0 ? Math.round((1000 / avgFrameMs) * 10) / 10 : 0;
+
+    return {
+      fps,
+      avgFrameMs: Math.round(avgFrameMs * 100) / 100,
+      sampleCount: this.fpsWindowFilled,
+      calls: this.lastFrameCalls,
+      triangles: this.lastFrameTriangles,
+      geometries: this.renderer.info.memory.geometries,
+      textures: this.renderer.info.memory.textures,
+      pixelRatio: this.renderer.getPixelRatio(),
+      gtaoEnabled: Boolean(this.gtaoPass?.enabled && this.quality === 'cinematic'),
+      msaaSamples: this.composerMsaaSamples,
+      quality: this.quality,
+    };
   }
 
   startLoop(): void {
@@ -291,7 +492,15 @@ export class ChristmasNightEngine {
     const tick = (now: number) => {
       this.rafId = requestAnimationFrame(tick);
       if (!this.ready) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
+      const rawMs = now - this.lastTime;
+      if (rawMs > 0 && rawMs < 500) {
+        this.fpsWindow[this.fpsWindowIndex] = rawMs;
+        this.fpsWindowIndex = (this.fpsWindowIndex + 1) % this.fpsWindow.length;
+        if (this.fpsWindowFilled < this.fpsWindow.length) {
+          this.fpsWindowFilled++;
+        }
+      }
+      const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000));
       this.lastTime = now;
       this.elapsed += dt;
       this.step(dt);
@@ -314,13 +523,20 @@ export class ChristmasNightEngine {
     this.quality = q;
     const isCinematic = q === 'cinematic';
     const maxDpr = isCinematic ? 1.75 : 1.2;
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+    this.renderer.setPixelRatio(dpr);
 
     this.renderer.shadowMap.enabled = isCinematic;
     if (this.moonLight) this.moonLight.castShadow = isCinematic;
     if (this.car) this.car.setShadowsEnabled(isCinematic);
-    if (this.town) this.town.setShadowsEnabled(isCinematic);
+    if (this.town) {
+      this.town.setShadowsEnabled(isCinematic);
+      this.town.setQuality(q);
+    }
     if (this.atmosphere) this.atmosphere.setQuality(q);
+    if (this.gtaoPass) {
+      this.gtaoPass.enabled = isCinematic && window.innerWidth >= 900 && this.renderer.capabilities.isWebGL2;
+    }
     this.resize();
   }
 
@@ -339,7 +555,18 @@ export class ChristmasNightEngine {
     this.camera.updateProjectionMatrix();
 
     if (this.composer) {
+      this.composer.setPixelRatio(this.renderer.getPixelRatio());
       this.composer.setSize(w, h);
+    }
+    if (this.town) {
+      this.town.setQuality(this.quality);
+    }
+    if (this.gtaoPass) {
+      this.gtaoPass.enabled =
+        this.quality === 'cinematic' && w >= 900 && this.renderer.capabilities.isWebGL2;
+      const gtaoW = Math.max(1, Math.min(832, Math.floor(w * 0.65)));
+      const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
+      this.gtaoPass.setSize(gtaoW, gtaoH);
     }
     if (this.bloomPass) {
       this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
@@ -655,6 +882,7 @@ export class ChristmasNightEngine {
   }
 
   private renderCurrentFrame(): void {
+    this.renderer.info.reset();
     if (this.quality === 'cinematic' && this.composer) {
       if (this.gradePass) {
         this.gradePass.uniforms.uTime.value = this.elapsed;
@@ -663,6 +891,8 @@ export class ChristmasNightEngine {
     } else {
       this.renderer.render(this.scene, this.camera);
     }
+    this.lastFrameCalls = this.renderer.info.render.calls;
+    this.lastFrameTriangles = this.renderer.info.render.triangles;
   }
 
   private step(dt: number): void {
@@ -704,8 +934,19 @@ export class ChristmasNightEngine {
       this.moonLight.target.position.set(targetPos.x, targetPos.y, targetPos.z);
     }
 
+    const hl = this.car.getHeadlightBeamInfo();
+    if (this.started && this.mode === 'drive') {
+      this.snowCarVelocity.set(this.car.vx, 0, this.car.vz);
+    } else {
+      this.snowCarVelocity.set(0, 0, 0);
+    }
+    this.snowMotionCtx.carVelocity = this.snowCarVelocity;
+    this.snowMotionCtx.headlightOrigin = hl.origin;
+    this.snowMotionCtx.headlightDir = hl.direction;
+    this.snowMotionCtx.headlightPower = hl.power;
+
     this.town.update(dt, this.elapsed, playerPos);
-    this.atmosphere.update(dt, this.elapsed, playerPos, this.scene);
+    this.atmosphere.update(dt, this.elapsed, playerPos, this.scene, this.snowMotionCtx);
 
     if (this.finaleFireworksLeft > 0) {
       this.finaleFireworkTimer -= dt;
@@ -854,15 +1095,22 @@ export class ChristmasNightEngine {
     const h = this.windshieldCanvas.height;
 
     const snowRate = this.atmosphere.getSnowIntensity() * (1 + Math.abs(this.car.forwardSpeed) * 0.09);
-    const maxFlakes = this.atmosphere.weather === 'heavy_snow' ? 110 : 52;
+    const maxFlakes = this.atmosphere.weather === 'heavy_snow' ? 68 : 34;
 
-    if (this.windshieldFlakes.length < maxFlakes && Math.random() < snowRate * dt * 24) {
-      this.windshieldFlakes.push({
-        x: 0.04 + Math.random() * 0.92,
-        y: 0.04 + Math.random() * 0.64,
-        r: 1.8 + Math.random() * 3.4,
-        alpha: 0.24 + Math.random() * 0.42,
-      });
+    if (this.windshieldFlakes.length < maxFlakes && Math.random() < snowRate * dt * 20) {
+      const fx = 0.16 + Math.random() * 0.74;
+      const fy = 0.12 + Math.random() * 0.44;
+      // 避开右上后视镜遮挡区域与左侧 A 柱，只在前挡风玻璃透视区内生成细腻融雪水珠
+      const overMirror = fx > 0.56 && fx < 0.87 && fy < 0.27;
+      const overLeftPillar = fx < 0.19 && fy < 0.34;
+      if (!overMirror && !overLeftPillar) {
+        this.windshieldFlakes.push({
+          x: fx,
+          y: fy,
+          r: 1.15 + Math.random() * 2.0,
+          alpha: 0.15 + Math.random() * 0.26,
+        });
+      }
     }
 
     const sweepVal = this.car.getWiperSweepValue();
@@ -871,8 +1119,8 @@ export class ChristmasNightEngine {
 
     for (let i = this.windshieldFlakes.length - 1; i >= 0; i--) {
       const f = this.windshieldFlakes[i];
-      f.alpha -= dt * 0.035;
-      if (wiperMoving && f.y > 0.14 && f.y < 0.72) {
+      f.alpha -= dt * 0.04;
+      if (wiperMoving && f.y > 0.12 && f.y < 0.62) {
         if (Math.abs(f.x - wiperNormX) < 0.12) {
           this.windshieldFlakes.splice(i, 1);
           continue;
@@ -885,26 +1133,33 @@ export class ChristmasNightEngine {
 
     ctx.clearRect(0, 0, w, h);
 
-    // 挡风玻璃四周寒夜薄霜边缘（微妙氛围感，不遮挡中央清晰画面）
-    const frostGrad = ctx.createRadialGradient(w * 0.5, h * 0.46, Math.min(w, h) * 0.34, w * 0.5, h * 0.5, Math.max(w, h) * 0.74);
+    // 极克制挡风玻璃四周微霜边缘（与 3D 挡风玻璃真实结晶霜层互补，不遮挡后视镜与中央视野）
+    const frostGrad = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.44,
+      Math.min(w, h) * 0.38,
+      w * 0.5,
+      h * 0.5,
+      Math.max(w, h) * 0.76,
+    );
     frostGrad.addColorStop(0, 'rgba(180, 218, 255, 0)');
-    frostGrad.addColorStop(0.84, 'rgba(175, 212, 248, 0.02)');
-    frostGrad.addColorStop(1, 'rgba(195, 228, 255, 0.14)');
+    frostGrad.addColorStop(0.88, 'rgba(175, 212, 248, 0.015)');
+    frostGrad.addColorStop(1, 'rgba(195, 228, 255, 0.08)');
     ctx.fillStyle = frostGrad;
     ctx.fillRect(0, 0, w, h);
 
-    // 融雪冰珠（带微暖下缘折射高光）
+    // 仅在透明玻璃区域绘制细腻融雪微珠
     for (let i = 0; i < this.windshieldFlakes.length; i++) {
       const f = this.windshieldFlakes[i];
       const px = f.x * w;
       const py = f.y * h;
-      const g = ctx.createRadialGradient(px, py - f.r * 0.25, 0, px, py, f.r * 2.0);
+      const g = ctx.createRadialGradient(px, py - f.r * 0.25, 0, px, py, f.r * 1.75);
       g.addColorStop(0, `rgba(245, 252, 255, ${f.alpha})`);
-      g.addColorStop(0.55, `rgba(196, 226, 255, ${f.alpha * 0.45})`);
+      g.addColorStop(0.55, `rgba(196, 226, 255, ${f.alpha * 0.42})`);
       g.addColorStop(1, 'rgba(180, 215, 255, 0)');
       ctx.fillStyle = g;
       ctx.beginPath();
-      ctx.arc(px, py, f.r * 2.0, 0, Math.PI * 2);
+      ctx.arc(px, py, f.r * 1.75, 0, Math.PI * 2);
       ctx.fill();
     }
   }
