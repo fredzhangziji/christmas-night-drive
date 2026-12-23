@@ -20,6 +20,7 @@ import type {
   ShareBlessing,
   SurfaceType,
   WeatherMode,
+  WorldButtonProjection,
 } from '../types';
 import {
   CABIN_POS,
@@ -34,6 +35,7 @@ import {
   getTerrainHeight,
   getWalkGroundHeight,
   isInsideCabin,
+  isOnFrozenLake,
   isOnPier,
 } from '../world/terrain';
 import { AtmosphereSystem, type SnowMotionContext } from '../world/atmosphere';
@@ -57,6 +59,71 @@ export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onLandmarkDiscovered: (landmark: LandmarkState, isAllDone: boolean) => void;
   onToast: (message: string) => void;
+  onGiftOverlayFrame?: (proj: WorldButtonProjection | null) => void;
+}
+
+export type GameEngineOptions = EngineCallbacks;
+
+const MAX_FOOTPRINTS = 60;
+const FOOTPRINT_STRIDE_M = 0.68;
+const ZONE_BANNER_DURATION_SEC = 3.8;
+
+/**
+ * 步行积雪凹印贴图（柔和冬靴前掌+鞋跟冷蓝凹陷阴影与微亮雪边，64×128，1 Draw Call 复用）
+ */
+function createSnowFootprintTexture(): THREE.CanvasTexture {
+  const w = 64;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, w, h);
+
+    // 外围一圈极柔和被踩出的微亮雪脊
+    ctx.save();
+    ctx.filter = 'blur(4px)';
+    ctx.fillStyle = 'rgba(226, 240, 255, 0.24)';
+    ctx.beginPath();
+    ctx.ellipse(32, 42, 22, 34, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(32, 95, 16, 22, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    // 柔和冷蓝凹陷靴底印（前掌偏宽圆 + 足弓微收 + 浑圆靴跟）
+    ctx.save();
+    ctx.filter = 'blur(2.5px)';
+    const soleGrad = ctx.createRadialGradient(32, 62, 6, 32, 64, 58);
+    soleGrad.addColorStop(0, 'rgba(24, 46, 78, 0.62)');
+    soleGrad.addColorStop(0.68, 'rgba(34, 60, 96, 0.46)');
+    soleGrad.addColorStop(1, 'rgba(42, 70, 110, 0.14)');
+    ctx.fillStyle = soleGrad;
+    ctx.beginPath();
+    ctx.ellipse(32, 42, 17, 29, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(32, 95, 12.5, 17.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // 细微足弓连接
+    ctx.fillRect(22, 64, 20, 16);
+    ctx.restore();
+
+    // 细腻雪地靴防滑沟槽阴影
+    ctx.save();
+    ctx.filter = 'blur(1px)';
+    ctx.fillStyle = 'rgba(18, 34, 60, 0.28)';
+    for (const ty of [26, 38, 50, 90, 102]) {
+      ctx.fillRect(19, ty, 26, 3.2);
+    }
+    ctx.restore();
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
 }
 
 export type InitProgressCallback = (percent: number, stageText: string) => void;
@@ -259,6 +326,38 @@ export class ChristmasNightEngine {
   private walkerSurface: SurfaceType = 'snow';
   private wasInCabin = false;
 
+  // 步行雪地脚印环形缓冲（单一 InstancedMesh，1 Draw Call，零阴影与零每帧分配）
+  private footprintMesh: THREE.InstancedMesh | null = null;
+  private footprintCursor = 0;
+  private footprintCount = 0;
+  private footprintDistAccum = 0.35;
+  private footprintSide = 1;
+  private readonly tmpFpDummy = new THREE.Object3D();
+  private readonly tmpFpUp = new THREE.Vector3(0, 1, 0);
+  private readonly tmpFpNormal = new THREE.Vector3();
+  private readonly tmpFpQuatA = new THREE.Quaternion();
+  private readonly tmpFpQuatB = new THREE.Quaternion();
+
+  // 60fps 3D 神秘礼盒屏幕投影缓存（零每帧分配）
+  private readonly giftAnchorWorld = new THREE.Vector3();
+  private readonly giftAnchorNdc = new THREE.Vector3();
+  private readonly giftCamToAnchor = new THREE.Vector3();
+  private readonly giftCamForward = new THREE.Vector3();
+  private readonly giftOverlayScratch: WorldButtonProjection = {
+    visible: false,
+    x: 0,
+    y: 0,
+    inRange: false,
+    distanceM: 0,
+    label: '',
+    actionId: 'open_surprise_gift',
+  };
+  private latestGiftOverlay: WorldButtonProjection | null = null;
+
+  // 区域提示横幅 3.8s 自动淡出状态
+  private activeZoneId: string | null = null;
+  private zoneBannerTimer = 0;
+
   private introAngle = 0.25;
   private rafId = 0;
   private lastTime = 0;
@@ -451,6 +550,7 @@ export class ChristmasNightEngine {
           this.callbacks.onToast(
             '🧸 拆开啦！Jellycat 姜饼人跳出来向你招手，还在法拉利中控台留了迷你同款陪你兜风！',
           );
+          this.updateGiftOverlayProjection();
           this.emitHud();
         },
         onGingerbreadGreet: () => {
@@ -483,6 +583,7 @@ export class ChristmasNightEngine {
       this.isMobile,
     );
     this.car.setCockpitVisible(this.cockpitView, true);
+    this.buildSnowFootprints();
 
     // 统计场景组装后的实际 THREE.PointLight 数量（汇报于 debugStats.pointLightCount）
     this.scenePointLightCount = this.countScenePointLights();
@@ -578,6 +679,7 @@ export class ChristmasNightEngine {
       throwSnowball: () => this.throwSnowballNow(),
       exitCampfireSit: () => this.exitCampfireSit(),
       openSurpriseGift: () => this.activities.openSurpriseGiftNow(),
+      triggerOpenSurpriseGift: () => this.triggerOpenSurpriseGift(),
       isDeferredLoaded: () => this.deferredAssetsLoaded,
       renderSyncForCapture: () => this.renderSyncForCapture(),
     };
@@ -843,47 +945,52 @@ export class ChristmasNightEngine {
     }
   }
 
+  private recordDebugFrame(rawMs: number): void {
+    const rawDt = rawMs / 1000;
+    // 跳过 > 0.25s 的单帧卡顿（切后台、微信最小化或浏览器截屏停顿），确保 minFps 真实反映 GPU 渲染下限
+    const validSample = rawMs > 0 && rawDt <= 0.25 && !document.hidden;
+    if (validSample) {
+      this.fpsWindow[this.fpsWindowIndex] = rawMs;
+      this.fpsWindowIndex = (this.fpsWindowIndex + 1) % this.fpsWindow.length;
+      if (this.fpsWindowFilled < this.fpsWindow.length) {
+        this.fpsWindowFilled++;
+      }
+
+      this.activeRuntimeSec += rawDt;
+
+      if (this.activeRuntimeSec >= 2.0) {
+        this.minFpsBucketSec += rawDt;
+        this.minFpsBucketFrames++;
+        if (this.minFpsBucketSec >= 0.25) {
+          const bucketFps =
+            Math.round((this.minFpsBucketFrames / this.minFpsBucketSec) * 10) / 10;
+          this.minFpsHistory.push({ timeSec: this.activeRuntimeSec, fps: bucketFps });
+          this.minFpsBucketSec = 0;
+          this.minFpsBucketFrames = 0;
+          const cutoff = this.activeRuntimeSec - 10.0;
+          while (this.minFpsHistory.length > 0 && this.minFpsHistory[0].timeSec < cutoff) {
+            this.minFpsHistory.shift();
+          }
+        }
+      }
+
+      this.updateMobileAdaptiveDpr(rawDt);
+    } else if (rawDt > 0.25 || document.hidden) {
+      this.adaptiveAccumSec = 0;
+      this.adaptiveFrameCount = 0;
+      this.adaptiveHighFpsStreakSec = 0;
+      this.minFpsBucketSec = 0;
+      this.minFpsBucketFrames = 0;
+    }
+  }
+
   startLoop(): void {
     this.lastTime = performance.now();
     const tick = (now: number) => {
       this.rafId = requestAnimationFrame(tick);
       if (!this.ready) return;
       const rawMs = now - this.lastTime;
-      const validSample = rawMs > 0 && rawMs < 500 && !document.hidden;
-      if (validSample) {
-        this.fpsWindow[this.fpsWindowIndex] = rawMs;
-        this.fpsWindowIndex = (this.fpsWindowIndex + 1) % this.fpsWindow.length;
-        if (this.fpsWindowFilled < this.fpsWindow.length) {
-          this.fpsWindowFilled++;
-        }
-
-        const frameSec = rawMs / 1000;
-        this.activeRuntimeSec += frameSec;
-
-        if (this.activeRuntimeSec >= 2.0) {
-          this.minFpsBucketSec += frameSec;
-          this.minFpsBucketFrames++;
-          if (this.minFpsBucketSec >= 0.25) {
-            const bucketFps =
-              Math.round((this.minFpsBucketFrames / this.minFpsBucketSec) * 10) / 10;
-            this.minFpsHistory.push({ timeSec: this.activeRuntimeSec, fps: bucketFps });
-            this.minFpsBucketSec = 0;
-            this.minFpsBucketFrames = 0;
-            const cutoff = this.activeRuntimeSec - 10.0;
-            while (this.minFpsHistory.length > 0 && this.minFpsHistory[0].timeSec < cutoff) {
-              this.minFpsHistory.shift();
-            }
-          }
-        }
-
-        this.updateMobileAdaptiveDpr(frameSec);
-      } else if (rawMs >= 500 || document.hidden) {
-        this.adaptiveAccumSec = 0;
-        this.adaptiveFrameCount = 0;
-        this.adaptiveHighFpsStreakSec = 0;
-        this.minFpsBucketSec = 0;
-        this.minFpsBucketFrames = 0;
-      }
+      this.recordDebugFrame(rawMs);
 
       const dt = Math.min(0.05, Math.max(0.001, rawMs / 1000));
       this.lastTime = now;
@@ -900,8 +1007,13 @@ export class ChristmasNightEngine {
     this.car.setCockpitVisible(this.cockpitView, true);
     this.lookYawOffset = 0;
     this.lookPitch = -0.02;
+    this.activeZoneId = null;
+    this.zoneBannerTimer = 0;
+    this.updateDriveCamera(0);
+    this.updateZoneBannerState(0);
+    this.updateGiftOverlayProjection();
     this.emitHud();
-    this.callbacks.onToast('🎁 圣诞树下有个发光的姜饼人礼盒，开过去或下车拆开看看吧！');
+    this.callbacks.onToast('🎁 圣诞树下有个发光的姜饼人礼盒，开过去或走近点击礼盒上的高亮按钮就能拆开！');
   }
 
   setShareBlessing(blessing: ShareBlessing | null): void {
@@ -1075,6 +1187,7 @@ export class ChristmasNightEngine {
     this.applyPhotoFilterUniform();
     this.updateCameraProjectionFov();
     this.updatePhotoCamera();
+    this.updateGiftOverlayProjection();
     this.sound.playClick();
     this.emitHud();
   }
@@ -1103,6 +1216,7 @@ export class ChristmasNightEngine {
     this.applyPhotoFilterUniform();
     this.updateCameraProjectionFov();
     this.updatePhotoCamera();
+    this.updateGiftOverlayProjection();
     this.sound.playClick();
     this.emitHud();
   }
@@ -1125,6 +1239,7 @@ export class ChristmasNightEngine {
         this.updateWalkCamera(0);
       }
     }
+    this.updateGiftOverlayProjection();
     this.emitHud();
   }
 
@@ -1196,6 +1311,7 @@ export class ChristmasNightEngine {
     this.walkerSurface = getSurfaceType(resolved.x, resolved.z, true);
     this.walkerYaw = -this.car.heading;
     this.walkerPitch = -0.02;
+    this.footprintDistAccum = 0.35;
     this.car.setCockpitVisible(false, false);
     this.clearWindshieldCanvas();
     this.emitHud();
@@ -1295,29 +1411,58 @@ export class ChristmasNightEngine {
     this.emitHud();
   }
 
-  setPinnedTarget(id: string | null): void {
+  setPinnedTarget(id: string | null, silent = false): void {
     this.pinnedTargetId = id;
     this.pinnedTargetWasDone = false;
 
     if (id === null) {
-      this.callbacks.onToast('🧭 已恢复自动任务指引');
+      if (!silent) {
+        this.callbacks.onToast('🧭 已恢复自动任务指引');
+      }
     } else {
       const lm = this.landmarks.find((l) => l.id === id);
       if (lm) {
         this.pinnedTargetWasDone = lm.discovered;
-        this.callbacks.onToast(`🧭 已锁定指引方向：${lm.icon} ${lm.name}，跟随顶部罗盘前进`);
+        if (!silent) {
+          this.callbacks.onToast(`🧭 已锁定指引方向：${lm.icon} ${lm.name}，跟随顶部罗盘前进`);
+        }
       } else {
         const quests = this.activities ? this.activities.getQuestChecklist(this.landmarks) : [];
         const q = quests.find((item) => item.id === id);
         if (q) {
           this.pinnedTargetWasDone = q.done;
-          this.callbacks.onToast(`🧭 已锁定指引方向：${q.icon} ${q.title}，跟随顶部罗盘前进`);
-        } else {
+          if (!silent) {
+            this.callbacks.onToast(`🧭 已锁定指引方向：${q.icon} ${q.title}，跟随顶部罗盘前进`);
+          }
+        } else if (!silent) {
           this.callbacks.onToast('🧭 已锁定指引方向，跟随顶部罗盘前进');
         }
       }
     }
     this.emitHud();
+  }
+
+  /**
+   * 点击 3D 礼盒上方高亮按钮时调用：6.5m 内直接开盒并立即刷新 HUD，远距则静默锁定指引并温馨提示走近
+   */
+  triggerOpenSurpriseGift(): boolean {
+    if (!this.ready || !this.started || !this.activities) return false;
+    if (this.activities.getState().gingerbreadUnboxed) return false;
+
+    const pos = this.getCurrentPlayerPos();
+    if (this.activities.isSurpriseGiftOpenable(pos.x, pos.z)) {
+      const opened = this.activities.openSurpriseGiftDirect();
+      if (opened) {
+        this.updateGiftOverlayProjection();
+        this.emitHud();
+        return true;
+      }
+      return false;
+    }
+
+    this.setPinnedTarget('open_surprise_gift', true);
+    this.callbacks.onToast('🎁 再靠近一点就能直接拆开礼盒啦（开车过去或点「下车散步」走近）');
+    return false;
   }
 
   pinLandmark(id: string | null): void {
@@ -1420,7 +1565,9 @@ export class ChristmasNightEngine {
           ? 8.8
           : nearCampfire
             ? 6.2
-            : 3.5
+            : nearSurpriseGift
+              ? 4.6
+              : 3.5
         : nearTreeCenter
           ? 4.8
           : nearCampfire
@@ -1499,6 +1646,8 @@ export class ChristmasNightEngine {
       this.updateWalkCamera(0);
     }
 
+    this.updateZoneBannerState(0);
+    this.updateGiftOverlayProjection();
     this.sound.playClick();
     this.callbacks.onToast(`🚗 已抵达「${label}」附近`);
     this.emitHud();
@@ -1555,6 +1704,8 @@ export class ChristmasNightEngine {
       this.lookPitch = -0.02;
     }
 
+    this.updateZoneBannerState(0);
+    this.updateGiftOverlayProjection();
     this.sound.playClick();
     this.callbacks.onToast(`🚗 已驶抵「${lm.icon} ${lm.name}」附近${lm.walkPreferred ? '，建议下车步行进去看看！' : ''}`);
     this.emitHud();
@@ -1719,6 +1870,166 @@ export class ChristmasNightEngine {
     };
   }
 
+  private resolveCurrentZone(
+    inCabin: boolean,
+    nearby: LandmarkState | null,
+  ): { id: string | null; title: string | null; sub: string | null } {
+    if (inCabin) {
+      return {
+        id: 'cabin_interior',
+        title: '🏠 森林暖炉小屋 · 温暖室内',
+        sub: '室外大雪纷飞，炉火正暖，透过落地窗看看极光与雪林',
+      };
+    }
+    if (nearby) {
+      return {
+        id: `landmark:${nearby.id}`,
+        title: `${nearby.icon} ${nearby.name}`,
+        sub: nearby.discovered ? `已点亮 · ${nearby.blessing}` : nearby.subtitle,
+      };
+    }
+    if (this.mode === 'drive' && this.car.surface === 'ice') {
+      return {
+        id: 'frozen_lake',
+        title: '❄️ 极光结冰湖面',
+        sub: '抓地力降低，轻打方向可体验雪夜冰面漂移',
+      };
+    }
+    return { id: null, title: null, sub: null };
+  }
+
+  private updateZoneBannerState(dt: number): void {
+    if (!this.started) return;
+    const pos = this.getCurrentPlayerPos();
+    const inCabin = this.mode === 'walk' && isInsideCabin(pos.x, pos.z);
+    const nearby = this.findNearbyLandmark();
+    const zone = this.resolveCurrentZone(inCabin, nearby);
+
+    if (zone.id !== this.activeZoneId) {
+      this.activeZoneId = zone.id;
+      this.zoneBannerTimer = zone.id ? ZONE_BANNER_DURATION_SEC : 0;
+    } else if (dt > 0 && this.zoneBannerTimer > 0) {
+      this.zoneBannerTimer = Math.max(0, this.zoneBannerTimer - dt);
+    }
+  }
+
+  private updateGiftOverlayProjection(): void {
+    const unboxed = !this.activities || this.activities.getState().gingerbreadUnboxed;
+    if (!this.started || this.photoMode || unboxed) {
+      this.giftOverlayScratch.visible = false;
+      this.latestGiftOverlay = null;
+      this.callbacks.onGiftOverlayFrame?.(null);
+      return;
+    }
+
+    this.camera.updateMatrixWorld();
+    const anchor = this.activities.getSurpriseGiftAnchorWorld(this.giftAnchorWorld);
+    const playerPos = this.getCurrentPlayerPos();
+    const dist = Math.hypot(anchor.x - playerPos.x, anchor.z - playerPos.z);
+
+    this.camera.getWorldDirection(this.giftCamForward);
+    this.giftCamToAnchor.subVectors(anchor, this.camera.position);
+    const inFront = this.giftCamToAnchor.dot(this.giftCamForward) > 0.05;
+
+    this.giftAnchorNdc.copy(anchor).project(this.camera);
+    const width = this.sceneCanvas.clientWidth || window.innerWidth;
+    const height = this.sceneCanvas.clientHeight || window.innerHeight;
+    const x = (this.giftAnchorNdc.x * 0.5 + 0.5) * width;
+    const y = (-this.giftAnchorNdc.y * 0.5 + 0.5) * height;
+    const pad = 24;
+
+    const inBounds =
+      inFront &&
+      this.giftAnchorNdc.z >= -1 &&
+      this.giftAnchorNdc.z <= 1 &&
+      dist <= 28 &&
+      x >= pad &&
+      x <= width - pad &&
+      y >= pad &&
+      y <= height - pad;
+
+    if (!inBounds) {
+      this.giftOverlayScratch.visible = false;
+      this.giftOverlayScratch.x = x;
+      this.giftOverlayScratch.y = y;
+      this.giftOverlayScratch.inRange = false;
+      this.giftOverlayScratch.distanceM = Math.round(dist);
+      this.giftOverlayScratch.label = '';
+      this.latestGiftOverlay = null;
+      this.callbacks.onGiftOverlayFrame?.(null);
+      return;
+    }
+
+    const inRange = this.activities.isSurpriseGiftOpenable(playerPos.x, playerPos.z);
+    const distanceM = Math.round(dist);
+    this.giftOverlayScratch.visible = true;
+    this.giftOverlayScratch.x = x;
+    this.giftOverlayScratch.y = y;
+    this.giftOverlayScratch.inRange = inRange;
+    this.giftOverlayScratch.distanceM = distanceM;
+    this.giftOverlayScratch.label = inRange
+      ? '✨ 打开神秘礼物'
+      : `🎁 神秘礼盒 · ${distanceM}m`;
+    this.giftOverlayScratch.actionId = 'open_surprise_gift';
+
+    this.latestGiftOverlay = this.giftOverlayScratch;
+    this.callbacks.onGiftOverlayFrame?.(this.giftOverlayScratch);
+  }
+
+  private buildSnowFootprints(): void {
+    const geo = new THREE.PlaneGeometry(0.18, 0.34);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshBasicMaterial({
+      map: createSnowFootprintTexture(),
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      polygonOffsetUnits: -3,
+    });
+    const mesh = new THREE.InstancedMesh(geo, mat, MAX_FOOTPRINTS);
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.frustumCulled = false;
+    mesh.userData.skipGTAO = true;
+    mesh.count = 0;
+    this.footprintMesh = mesh;
+    this.scene.add(mesh);
+  }
+
+  private stampSnowFootprint(walkYaw: number): void {
+    if (!this.footprintMesh) return;
+    this.footprintSide = -this.footprintSide;
+
+    const rightX = Math.cos(walkYaw);
+    const rightZ = -Math.sin(walkYaw);
+    const fx = this.walkerPos.x + rightX * (0.14 * this.footprintSide);
+    const fz = this.walkerPos.z + rightZ * (0.14 * this.footprintSide);
+    const fy = getTerrainHeight(fx, fz) + 0.025;
+
+    const dhx = getTerrainHeight(fx + 0.25, fz) - getTerrainHeight(fx - 0.25, fz);
+    const dhz = getTerrainHeight(fx, fz + 0.25) - getTerrainHeight(fx, fz - 0.25);
+    this.tmpFpNormal.set(-dhx / 0.5, 1, -dhz / 0.5).normalize();
+
+    this.tmpFpQuatA.setFromUnitVectors(this.tmpFpUp, this.tmpFpNormal);
+    this.tmpFpQuatB.setFromAxisAngle(this.tmpFpUp, walkYaw - this.footprintSide * 0.08);
+
+    this.tmpFpDummy.position.set(fx, fy, fz);
+    this.tmpFpDummy.quaternion.copy(this.tmpFpQuatA).multiply(this.tmpFpQuatB);
+    this.tmpFpDummy.scale.set(1, 1, 1);
+    this.tmpFpDummy.updateMatrix();
+
+    const slot = this.footprintCursor % MAX_FOOTPRINTS;
+    this.footprintMesh.setMatrixAt(slot, this.tmpFpDummy.matrix);
+    this.footprintCursor++;
+    if (this.footprintCount < MAX_FOOTPRINTS) {
+      this.footprintCount++;
+      this.footprintMesh.count = this.footprintCount;
+    }
+    this.footprintMesh.instanceMatrix.needsUpdate = true;
+  }
+
   getHudSnapshot(): HudSnapshot {
     const pos = this.getCurrentPlayerPos();
     const inCabin = this.mode === 'walk' && isInsideCabin(pos.x, pos.z);
@@ -1743,19 +2054,11 @@ export class ChristmasNightEngine {
       ? this.activities.getActiveGuide(pos.x, pos.z, this.landmarks, this.pinnedTargetId)
       : null;
 
-    let activeZoneTitle: string | null = null;
-    let activeZoneSub: string | null = null;
-
-    if (inCabin) {
-      activeZoneTitle = '🏠 森林暖炉小屋 · 温暖室内';
-      activeZoneSub = '室外大雪纷飞，炉火正暖，透过落地窗看看极光与雪林';
-    } else if (nearby) {
-      activeZoneTitle = `${nearby.icon} ${nearby.name}`;
-      activeZoneSub = nearby.discovered ? `已点亮 · ${nearby.blessing}` : nearby.subtitle;
-    } else if (this.mode === 'drive' && this.car.surface === 'ice') {
-      activeZoneTitle = '❄️ 极光结冰湖面';
-      activeZoneSub = '抓地力降低，轻打方向可体验雪夜冰面漂移';
-    }
+    this.updateZoneBannerState(0);
+    const zone = this.resolveCurrentZone(inCabin, nearby);
+    const showZoneBanner = zone.id !== null && this.zoneBannerTimer > 0;
+    const activeZoneTitle = showZoneBanner ? zone.title : null;
+    const activeZoneSub = showZoneBanner ? zone.sub : null;
 
     return {
       mode: this.mode,
@@ -1789,6 +2092,7 @@ export class ChristmasNightEngine {
       snowmenCount: actState.snowmenCount,
       gingerbreadUnboxed: actState.gingerbreadUnboxed,
       activePrompt,
+      giftOverlay: this.latestGiftOverlay ? { ...this.latestGiftOverlay } : null,
       activeGuide,
       quests,
       pinnedTargetId: this.pinnedTargetId,
@@ -1983,6 +2287,11 @@ export class ChristmasNightEngine {
     this.updateDynamicLightPool(dt);
     this.renderCurrentFrame();
 
+    if (this.started && !this.photoMode) {
+      this.updateZoneBannerState(dt);
+    }
+    this.updateGiftOverlayProjection();
+
     if (this.started) {
       this.hudEmitTimer += dt;
       if (this.hudEmitTimer >= 0.085) {
@@ -2076,6 +2385,23 @@ export class ChristmasNightEngine {
       if (this.stepDistAccum >= stride) {
         this.stepDistAccum = 0;
         this.sound.playFootstep(this.walkerSurface);
+      }
+
+      // 步行踩雪留印（仅户外非木屋/非栈桥/非冰湖的深雪地，每 0.68m 左右脚交替印下）
+      const onStampableSnow =
+        this.walkerSurface === 'snow' &&
+        !isInsideCabin(this.walkerPos.x, this.walkerPos.z) &&
+        !isOnPier(this.walkerPos.x, this.walkerPos.z) &&
+        !isOnFrozenLake(this.walkerPos.x, this.walkerPos.z);
+      if (onStampableSnow && moved > 0.0001) {
+        this.footprintDistAccum += moved;
+        const moveYaw = Math.atan2(-mx, -mz);
+        while (this.footprintDistAccum >= FOOTPRINT_STRIDE_M) {
+          this.footprintDistAccum -= FOOTPRINT_STRIDE_M;
+          this.stampSnowFootprint(moveYaw);
+        }
+      } else if (!onStampableSnow) {
+        this.footprintDistAccum = Math.min(this.footprintDistAccum, 0.35);
       }
     } else {
       this.walkBobPhase = THREE.MathUtils.lerp(
@@ -2206,3 +2532,5 @@ export class ChristmasNightEngine {
     }
   }
 }
+
+export type GameEngine = ChristmasNightEngine;

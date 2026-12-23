@@ -60,8 +60,56 @@ const MAX_SNOW_ANGELS = 10;
 const SNOWBALL_POOL_SIZE = 12;
 const SNOWBALL_GRAVITY = -14;
 const POWDER_PARTICLE_COUNT = 64;
-const CONFETTI_PARTICLE_COUNT = 48;
+const CONFETTI_PARTICLE_COUNT = 64;
+const FIREFLY_TRAIL_COUNT = 14;
 const UNBOX_ANIM_DURATION = 1.4;
+const SURPRISE_GIFT_INTERACT_RADIUS = 6.5;
+const GREET_HOP_DURATION = 1.4;
+
+type SparkleBurstStyle = 'unbox' | 'cinnamon' | 'gold' | 'celebration';
+
+const SPARKLE_PALETTES: Record<SparkleBurstStyle, readonly THREE.Color[]> = {
+  unbox: [
+    new THREE.Color(0xffe27a),
+    new THREE.Color(0xffb84d),
+    new THREE.Color(0xfff4d6),
+    new THREE.Color(0xff7a7c),
+  ],
+  cinnamon: [
+    new THREE.Color(0xffe08a),
+    new THREE.Color(0xf0a64b),
+    new THREE.Color(0xd87b36),
+    new THREE.Color(0xfff1cc),
+  ],
+  gold: [
+    new THREE.Color(0xffe38a),
+    new THREE.Color(0xffbe55),
+    new THREE.Color(0xfff3cf),
+    new THREE.Color(0xff9e44),
+  ],
+  celebration: [
+    new THREE.Color(0xffe38a),
+    new THREE.Color(0xffb84d),
+    new THREE.Color(0xfff6d8),
+    new THREE.Color(0xff6e73),
+    new THREE.Color(0x9cf0c2),
+  ],
+};
+
+const FIREFLY_PALETTE: readonly THREE.Color[] = [
+  new THREE.Color(0xffe89e),
+  new THREE.Color(0xffd26e),
+  new THREE.Color(0xfff2c6),
+  new THREE.Color(0xffbe5c),
+];
+
+const GINGERBREAD_GREET_LINES: readonly string[] = [
+  '🧸 姜饼人开心地蹦了一下：「圣诞快乐！副驾上我也一直在陪你看雪哦～」',
+  '🧸 姜饼人挥挥小手：「外面的松树和雪光好美，我们再去冰湖边转转吧！」',
+  '🧸 姜饼人歪歪脑袋笑了：「刚出炉的肉桂香配上雪夜暖灯，今晚真是太治愈啦！」',
+  '🧸 姜饼人晃了晃红蝴蝶结：「听说给四栋木屋送完礼物，整条雪街都会亮起暖灯呢～」',
+  '🧸 姜饼人高高举起小手：「记得去篝火边暖暖手，还要一起等零点的圣诞烟花哦！」',
+];
 
 function toColoredGeo(
   raw: THREE.BufferGeometry,
@@ -219,7 +267,7 @@ function buildHeroSurpriseBoxParts(): {
   const d = 0.94;
   const wall = 0.062;
   const velvetHex = 0xb81828;
-  const velvetInnerHex = 0xe8d5b0;
+  const velvetInnerHex = 0xd6bc94;
   const goldHex = 0xf0c65a;
   const goldDeepHex = 0xd9a43c;
 
@@ -286,18 +334,18 @@ function buildHeroSurpriseBoxParts(): {
     baseParts.push(toColoredGeo(trimX, goldDeepHex));
   }
 
-  // 2) 盒内蓬松香槟奶油雪梨纸托垫（严格收于内壁 0.40m 以内，随拆盒轻柔承托姜饼人玩偶脚底，零穿模零悬空）
+  // 2) 盒内蓬松香槟奶油雪梨纸托垫（柔和哑光香槟色，避免近距离车灯与 Bloom 下过曝发白）
   const cushionParts: THREE.BufferGeometry[] = [];
   const mainPad = new THREE.CylinderGeometry(0.34, 0.36, 0.24, 16);
   mainPad.translate(0, -0.12, 0);
-  cushionParts.push(toColoredGeo(mainPad, 0xf2e4c8));
+  cushionParts.push(toColoredGeo(mainPad, 0xdfc9a2));
 
   for (let i = 0; i < 8; i++) {
     const ang = (i / 8) * Math.PI * 2;
     const puff = new THREE.SphereGeometry(0.115, 9, 7);
     puff.scale(1.12, 0.62, 0.88);
     puff.translate(Math.cos(ang) * 0.24, -0.035 + (i % 2) * 0.022, Math.sin(ang) * 0.24);
-    cushionParts.push(toColoredGeo(puff, i % 2 === 0 ? 0xf8eed9 : 0xebd8b4));
+    cushionParts.push(toColoredGeo(puff, i % 2 === 0 ? 0xe5d2af : 0xd4bc94));
   }
 
   // 3) 可分离铰链礼盒盖（枢轴在后沿 z = 0，盖体向前延伸至 z = +0.98，带饱满立体金蝴蝶结）
@@ -524,8 +572,26 @@ interface ConfettiParticle {
   active: boolean;
   pos: THREE.Vector3;
   vel: THREE.Vector3;
+  minY: number;
+  baseR: number;
+  baseG: number;
+  baseB: number;
   age: number;
   life: number;
+}
+
+interface FireflyMote {
+  baseX: number;
+  baseY: number;
+  baseZ: number;
+  t: number;
+  phase: number;
+  speedX: number;
+  speedY: number;
+  speedZ: number;
+  baseR: number;
+  baseG: number;
+  baseB: number;
 }
 
 /**
@@ -555,11 +621,15 @@ export class ActivitiesSystem {
 
   // B) 神秘圣诞礼盒 & 3D Jellycat 姜饼人玩偶
   private gingerbreadUnboxed = false;
+  private unboxAnimating = false;
   private unboxProgress = 0;
   private gingerbreadExcitedTimer = 0;
+  private gingerbreadGreetHopTimer = 0;
+  private gingerbreadGreetIndex = 0;
   private surpriseGiftGroup = new THREE.Group();
   private surpriseLidPivot = new THREE.Group();
   private surpriseCushionMesh!: THREE.Mesh;
+  private surpriseInteriorGlowSprite!: THREE.Sprite;
   private surpriseBeaconGroup = new THREE.Group();
   private surpriseBeaconRing!: THREE.Mesh;
   private surpriseBeaconChevron!: THREE.Mesh;
@@ -570,8 +640,15 @@ export class ActivitiesSystem {
   private gingerbreadRig!: GingerbreadPlushRig;
   private confettiParticles: ConfettiParticle[] = [];
   private confettiPositions!: Float32Array;
+  private confettiColors!: Float32Array;
   private confettiPoints!: THREE.Points;
   private confettiNextCursor = 0;
+  private fireflyMotes: FireflyMote[] = [];
+  private fireflyPositions!: Float32Array;
+  private fireflyColors!: Float32Array;
+  private fireflyMat!: THREE.PointsMaterial;
+  private fireflyPoints!: THREE.Points;
+  private fireflyFade = 1;
 
   // C) 礼物任务状态与模型
   private readonly giftsTotal: number;
@@ -656,6 +733,7 @@ export class ActivitiesSystem {
     this.giftsTotal = HOUSE_DOORS.length;
 
     this.buildSurpriseGiftBox();
+    this.buildFireflyGuideTrail();
     this.buildGiftPickupStack();
     this.buildDoorstepMarkers();
     this.buildTreeSwitchPost();
@@ -697,14 +775,31 @@ export class ActivitiesSystem {
     // 盒内香槟金雪梨纸软垫（拆盒时托起姜饼人至盒口高度）
     const cushionMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
-      roughness: 0.88,
-      metalness: 0.02,
-      envMapIntensity: 0.35,
+      roughness: 0.92,
+      metalness: 0.01,
+      envMapIntensity: 0.24,
     });
     this.surpriseCushionMesh = new THREE.Mesh(cushionGeo, cushionMat);
     this.surpriseCushionMesh.position.set(0, 0.34, 0);
     this.surpriseCushionMesh.receiveShadow = true;
     this.surpriseGiftGroup.add(this.surpriseCushionMesh);
+
+    // 盒口后缘柔和暖金背光晕（开盒后衰减至 <=0.22 轻暖边光，既烘托仪式感又绝不糊白姜饼人五官与绒毛）
+    this.surpriseInteriorGlowSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.warmGlowTex,
+        color: 0xffbe78,
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.surpriseInteriorGlowSprite.position.set(0, 0.78, -0.12);
+    this.surpriseInteriorGlowSprite.scale.set(1.18, 0.88, 1);
+    this.surpriseInteriorGlowSprite.visible = false;
+    this.surpriseInteriorGlowSprite.userData.skipGTAO = true;
+    this.surpriseGiftGroup.add(this.surpriseInteriorGlowSprite);
 
     // 可翻开的后沿铰链礼盒盖
     this.surpriseLidPivot.position.set(0, 0.74, -0.49);
@@ -774,7 +869,7 @@ export class ActivitiesSystem {
 
     this.surpriseGiftGroup.add(this.surpriseBeaconGroup);
 
-    // 柔和无阴影暖金展示补光：优先注册进动态光源池（场景零新增 PointLight），未传光源池时再回退
+    // 柔和无阴影暖琥珀展示补光（克制强度 1.2–1.5 + 8m 柔衰，与法拉利车灯叠加时亦绝不过曝发白）
     if (this.lightPool) {
       const accentWorldPos = new THREE.Vector3(0.35, 1.52, 1.05)
         .applyAxisAngle(new THREE.Vector3(0, 1, 0), this.surpriseGiftGroup.rotation.y)
@@ -782,48 +877,42 @@ export class ActivitiesSystem {
       this.surpriseVirtualLight = this.lightPool.register({
         id: 'surprise_gift_accent',
         position: accentWorldPos,
-        color: 0xffdea8,
-        intensity: 1.6,
-        distance: 5.4,
+        color: 0xffbe78,
+        intensity: 1.35,
+        distance: 8,
         decay: 1.8,
         priority: 11,
         enabled: true,
       });
     } else {
-      this.surpriseAccentLight = new THREE.PointLight(0xffdea8, 1.6, 5.4, 1.8);
+      this.surpriseAccentLight = new THREE.PointLight(0xffbe78, 1.35, 8, 1.8);
       this.surpriseAccentLight.castShadow = false;
       this.surpriseAccentLight.position.set(0.35, 1.52, 1.05);
       this.surpriseGiftGroup.add(this.surpriseAccentLight);
     }
 
-    // 拆盒与打招呼金色星屑彩带粒子池（1 Draw Call，skipGTAO）
+    // 世界空间共用金色星屑庆典粒子池（拆盒 / 姜饼人打招呼 / 木屋送礼复用同一 Draw Call，skipGTAO）
     this.confettiPositions = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
-    const confettiColors = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
-    const sparklePalette = [
-      new THREE.Color(0xffe27a),
-      new THREE.Color(0xffb84d),
-      new THREE.Color(0xfff4d6),
-      new THREE.Color(0xff6b72),
-    ];
+    this.confettiColors = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
     for (let i = 0; i < CONFETTI_PARTICLE_COUNT; i++) {
       this.confettiParticles.push({
         active: false,
         pos: new THREE.Vector3(0, -999, 0),
         vel: new THREE.Vector3(),
+        minY: 0,
+        baseR: 1,
+        baseG: 0.85,
+        baseB: 0.48,
         age: 0,
         life: 1.4,
       });
       this.confettiPositions[i * 3 + 1] = -999;
-      const col = sparklePalette[i % sparklePalette.length];
-      confettiColors[i * 3] = col.r;
-      confettiColors[i * 3 + 1] = col.g;
-      confettiColors[i * 3 + 2] = col.b;
     }
     const confettiGeo = new THREE.BufferGeometry();
     confettiGeo.setAttribute('position', new THREE.BufferAttribute(this.confettiPositions, 3));
-    confettiGeo.setAttribute('color', new THREE.BufferAttribute(confettiColors, 3));
+    confettiGeo.setAttribute('color', new THREE.BufferAttribute(this.confettiColors, 3));
     const confettiMat = new THREE.PointsMaterial({
-      size: 0.24,
+      size: 0.25,
       map: this.warmGlowTex,
       vertexColors: true,
       transparent: true,
@@ -835,29 +924,121 @@ export class ActivitiesSystem {
     this.confettiPoints.frustumCulled = false;
     this.confettiPoints.visible = false;
     this.confettiPoints.userData.skipGTAO = true;
-    this.surpriseGiftGroup.add(this.confettiPoints);
+    this.group.add(this.confettiPoints);
 
     this.group.add(this.surpriseGiftGroup);
     this.collisions.addCircle(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z, 0.75);
   }
 
-  private spawnConfettiBurst(count: number, originY: number, boost = 1.0): void {
+  /**
+   * 出生点附近 (15.5, 36.5) 弯向圣诞神秘礼盒 (4.2, 33.8) 的童话金色萤火引导微尘（仅 1 Draw Call，开盒即柔和淡出隐藏）
+   */
+  private buildFireflyGuideTrail(): void {
+    this.fireflyPositions = new Float32Array(FIREFLY_TRAIL_COUNT * 3);
+    this.fireflyColors = new Float32Array(FIREFLY_TRAIL_COUNT * 3);
+
+    const startX = 15.5;
+    const startZ = 36.5;
+    const ctrlX = 10.1;
+    const ctrlZ = 34.3;
+    const endX = SURPRISE_GIFT_POS.x + 0.45;
+    const endZ = SURPRISE_GIFT_POS.z + 0.12;
+
+    for (let i = 0; i < FIREFLY_TRAIL_COUNT; i++) {
+      const t = i / (FIREFLY_TRAIL_COUNT - 1);
+      const omt = 1 - t;
+      let bx = omt * omt * startX + 2 * omt * t * ctrlX + t * t * endX;
+      let bz = omt * omt * startZ + 2 * omt * t * ctrlZ + t * t * endZ;
+
+      // 沿法线微幅错落排布，营造自然漂浮的童话萤火感而非死板直线
+      const tx = 2 * omt * (ctrlX - startX) + 2 * t * (endX - ctrlX);
+      const tz = 2 * omt * (ctrlZ - startZ) + 2 * t * (endZ - ctrlZ);
+      const tLen = Math.hypot(tx, tz) || 1;
+      const nx = -tz / tLen;
+      const nz = tx / tLen;
+      const meander = Math.sin(i * 1.85 + 0.4) * 0.28 * Math.sin(t * Math.PI);
+      bx += nx * meander;
+      bz += nz * meander;
+
+      const hoverOffset = 0.36 + ((i * 3) % 5) * 0.045;
+      const by = getTerrainHeight(bx, bz) + hoverOffset;
+      const col = FIREFLY_PALETTE[i % FIREFLY_PALETTE.length];
+
+      this.fireflyMotes.push({
+        baseX: bx,
+        baseY: by,
+        baseZ: bz,
+        t,
+        phase: i * 0.93 + 0.35,
+        speedX: 0.95 + (i % 4) * 0.22,
+        speedY: 1.45 + (i % 3) * 0.28,
+        speedZ: 0.88 + ((i + 2) % 4) * 0.21,
+        baseR: col.r,
+        baseG: col.g,
+        baseB: col.b,
+      });
+
+      const idx = i * 3;
+      this.fireflyPositions[idx] = bx;
+      this.fireflyPositions[idx + 1] = by;
+      this.fireflyPositions[idx + 2] = bz;
+      this.fireflyColors[idx] = col.r;
+      this.fireflyColors[idx + 1] = col.g;
+      this.fireflyColors[idx + 2] = col.b;
+    }
+
+    const fireflyGeo = new THREE.BufferGeometry();
+    fireflyGeo.setAttribute('position', new THREE.BufferAttribute(this.fireflyPositions, 3));
+    fireflyGeo.setAttribute('color', new THREE.BufferAttribute(this.fireflyColors, 3));
+
+    this.fireflyMat = new THREE.PointsMaterial({
+      size: 0.34,
+      map: this.warmGlowTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+
+    this.fireflyPoints = new THREE.Points(fireflyGeo, this.fireflyMat);
+    this.fireflyPoints.frustumCulled = false;
+    this.fireflyPoints.visible = !this.gingerbreadUnboxed;
+    this.fireflyPoints.userData.skipGTAO = true;
+    this.group.add(this.fireflyPoints);
+  }
+
+  private spawnSparkleBurst(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    count: number,
+    boost = 1.0,
+    style: SparkleBurstStyle = 'gold',
+  ): void {
+    const palette = SPARKLE_PALETTES[style];
+    const groundMinY = getTerrainHeight(worldX, worldZ) + 0.08;
     for (let i = 0; i < count; i++) {
       const p = this.confettiParticles[this.confettiNextCursor];
       this.confettiNextCursor = (this.confettiNextCursor + 1) % CONFETTI_PARTICLE_COUNT;
       const ang = (i / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.55;
       const radialSpd = (0.65 + Math.random() * 1.45) * boost;
+      const col = palette[i % palette.length];
       p.active = true;
       p.age = 0;
-      p.life = 0.95 + Math.random() * 0.75;
+      p.life = 0.9 + Math.random() * 0.72;
+      p.minY = groundMinY;
+      p.baseR = col.r;
+      p.baseG = col.g;
+      p.baseB = col.b;
       p.pos.set(
-        (Math.random() - 0.5) * 0.34,
-        originY + Math.random() * 0.16,
-        (Math.random() - 0.5) * 0.34,
+        worldX + (Math.random() - 0.5) * 0.36,
+        worldY + Math.random() * 0.18,
+        worldZ + (Math.random() - 0.5) * 0.36,
       );
       p.vel.set(
         Math.cos(ang) * radialSpd,
-        (2.1 + Math.random() * 2.1) * boost,
+        (2.0 + Math.random() * 2.1) * boost,
         Math.sin(ang) * radialSpd,
       );
     }
@@ -1241,15 +1422,56 @@ export class ActivitiesSystem {
   }
 
   /**
+   * 写入神秘礼盒蝴蝶结顶部的世界空间锚点（供 3D 屏幕投影高亮按钮精准贴合）
+   */
+  getSurpriseGiftAnchorWorld(out: THREE.Vector3): THREE.Vector3 {
+    out.set(
+      SURPRISE_GIFT_POS.x,
+      getTerrainHeight(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z) + 1.18,
+      SURPRISE_GIFT_POS.z,
+    );
+    return out;
+  }
+
+  /**
+   * 判断玩家当前是否在神秘礼盒 6.5m 可开启范围内（驾车与步行通用）
+   */
+  isSurpriseGiftOpenable(playerX: number, playerZ: number): boolean {
+    return (
+      !this.gingerbreadUnboxed &&
+      !this.unboxAnimating &&
+      Math.hypot(playerX - SURPRISE_GIFT_POS.x, playerZ - SURPRISE_GIFT_POS.z) <=
+        SURPRISE_GIFT_INTERACT_RADIUS
+    );
+  }
+
+  /**
+   * 直接触发神秘礼盒开箱动画与回调（供 3D 礼盒高亮按钮点击调用）
+   */
+  openSurpriseGiftDirect(): boolean {
+    if (this.gingerbreadUnboxed || this.unboxAnimating) return false;
+    return this.openSurpriseGiftNow();
+  }
+
+  /**
    * 打开神秘圣诞礼盒并唤出 3D Jellycat 姜饼人玩偶（供交互触发及 QA 测试直接调用）
    */
   openSurpriseGiftNow(): boolean {
-    if (this.gingerbreadUnboxed) return false;
+    if (this.gingerbreadUnboxed || this.unboxAnimating) return false;
     this.gingerbreadUnboxed = true;
+    this.unboxAnimating = true;
     this.unboxProgress = 0.001;
     this.gingerbreadExcitedTimer = 4.5;
     this.gingerbreadRig.group.visible = true;
-    this.spawnConfettiBurst(CONFETTI_PARTICLE_COUNT, 0.72, 1.15);
+    this.surpriseInteriorGlowSprite.visible = true;
+    this.spawnSparkleBurst(
+      SURPRISE_GIFT_POS.x,
+      this.surpriseGiftGroup.position.y + 0.72,
+      SURPRISE_GIFT_POS.z,
+      44,
+      1.12,
+      'unbox',
+    );
     this.callbacks.onGingerbreadUnboxed?.();
     return true;
   }
@@ -1386,7 +1608,7 @@ export class ActivitiesSystem {
 
   /**
    * 统一交互提示仲裁：
-   * 打开神秘圣诞礼物 (4.6m) > 未点亮地标 > 领取礼物 > 门口送礼 > 点亮巨树 > 坐下烤火 > 和姜饼人玩偶打招呼 (3.8m)
+   * 打开神秘圣诞礼物 (6.5m) > 未点亮地标 > 领取礼物 > 门口送礼 > 点亮巨树 > 坐下烤火 > 和姜饼人玩偶打招呼 (4.2m)
    */
   getActivePrompt(
     mode: PlayMode,
@@ -1398,8 +1620,8 @@ export class ActivitiesSystem {
       playerPos.z - SURPRISE_GIFT_POS.z,
     );
 
-    // 1) 靠近神秘大礼盒 (4.6m 内) 优先弹出开箱惊喜提示！
-    if (!this.gingerbreadUnboxed && distSurprise <= 4.6) {
+    // 1) 靠近神秘大礼盒 (6.5m 内，驾车与步行通用) 优先弹出开箱惊喜提示！
+    if (this.isSurpriseGiftOpenable(playerPos.x, playerPos.z)) {
       return {
         id: 'open_surprise_gift',
         icon: '🎁',
@@ -1475,8 +1697,8 @@ export class ActivitiesSystem {
       }
     }
 
-    // 7) 拆盒后走近姜饼人玩偶打招呼（3.8m 内）
-    if (this.gingerbreadUnboxed && this.unboxProgress >= 0.85 && distSurprise <= 3.8) {
+    // 7) 拆盒后走近姜饼人玩偶打招呼（4.2m 内）
+    if (this.gingerbreadUnboxed && this.unboxProgress >= 0.85 && distSurprise <= 4.2) {
       return {
         id: 'greet_gingerbread',
         icon: '🧸',
@@ -1489,14 +1711,25 @@ export class ActivitiesSystem {
 
   executePrompt(prompt: ActivityPrompt): boolean {
     if (prompt.id === 'open_surprise_gift') {
-      return this.openSurpriseGiftNow();
+      return this.openSurpriseGiftDirect();
     }
 
     if (prompt.id === 'greet_gingerbread') {
       if (!this.gingerbreadUnboxed) return false;
-      this.gingerbreadExcitedTimer = 3.2;
-      this.spawnConfettiBurst(24, 1.05, 0.88);
+      this.gingerbreadExcitedTimer = Math.max(this.gingerbreadExcitedTimer, 1.55);
+      this.gingerbreadGreetHopTimer = GREET_HOP_DURATION;
+      this.spawnSparkleBurst(
+        SURPRISE_GIFT_POS.x,
+        this.surpriseGiftGroup.position.y + 1.05,
+        SURPRISE_GIFT_POS.z,
+        26,
+        0.86,
+        'cinnamon',
+      );
+      const line = GINGERBREAD_GREET_LINES[this.gingerbreadGreetIndex];
+      this.gingerbreadGreetIndex = (this.gingerbreadGreetIndex + 1) % GINGERBREAD_GREET_LINES.length;
       this.callbacks.onGingerbreadGreet?.();
+      this.callbacks.onToast(line);
       return true;
     }
 
@@ -1546,7 +1779,14 @@ export class ActivitiesSystem {
       this.giftsCarried = Math.max(0, this.giftsCarried - 1);
       this.giftsDelivered++;
 
+      this.spawnSparkleBurst(target.x, target.y + 0.52, target.z, 22, 0.85, 'gold');
       this.callbacks.onGiftDelivered(target.doorId, target.doorName, this.giftsDelivered, this.giftsTotal);
+      if (this.giftsDelivered === this.giftsTotal) {
+        this.spawnSparkleBurst(target.x, target.y + 0.78, target.z, 36, 1.32, 'celebration');
+        this.callbacks.onToast(
+          `🎉 圣诞派送大圆满！全部 ${this.giftsTotal} 户木屋都收到礼物啦，满街暖灯与星火为你点亮！`,
+        );
+      }
       return true;
     }
 
@@ -2011,6 +2251,7 @@ export class ActivitiesSystem {
     // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人玩偶互动 + 暖金悬空信标
     if (!this.gingerbreadUnboxed) {
       this.surpriseBeaconGroup.visible = true;
+      this.surpriseInteriorGlowSprite.visible = false;
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.0);
       const bob = Math.sin(elapsed * 2.5) * 0.14;
       this.surpriseBeaconChevron.position.y = 2.15 + bob;
@@ -2021,7 +2262,7 @@ export class ActivitiesSystem {
       const rScale = 0.96 + pulse * 0.14;
       this.surpriseBeaconRing.scale.set(rScale, rScale, 1);
       (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.38 + pulse * 0.28;
-      this.setSurpriseLight(1.45 + pulse * 0.55, 11);
+      this.setSurpriseLight(1.25 + pulse * 0.32, 11);
     } else {
       if (this.unboxProgress < 1) {
         this.unboxProgress = Math.min(1, this.unboxProgress + dt / UNBOX_ANIM_DURATION);
@@ -2061,25 +2302,96 @@ export class ActivitiesSystem {
           (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.72 * fadeRemain;
           (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.48 * fadeRemain;
         }
-        this.setSurpriseLight(THREE.MathUtils.lerp(1.8, 4.6, riseSmooth), 11);
+
+        // 盒口内侧微暖背光：随盒盖揭开轻闪一下后平滑回落至 <= 0.20 柔暖边光，杜绝过曝
+        this.surpriseInteriorGlowSprite.visible = true;
+        const rimFlash = Math.sin(riseRaw * Math.PI) * 0.22;
+        const rimBase = THREE.MathUtils.lerp(0.04, 0.19, riseSmooth);
+        (this.surpriseInteriorGlowSprite.material as THREE.SpriteMaterial).opacity =
+          rimBase + rimFlash;
+
+        const openLight = THREE.MathUtils.lerp(1.45, 1.35, riseSmooth) + Math.sin(riseRaw * Math.PI) * 0.26;
+        this.setSurpriseLight(openLight, 11);
+
+        if (this.unboxProgress >= 1) {
+          this.unboxAnimating = false;
+        }
       } else {
+        this.unboxAnimating = false;
         this.surpriseLidPivot.rotation.x = -1.95;
         this.surpriseCushionMesh.position.y = 0.71;
-        this.gingerbreadRig.group.position.set(0, 0.71, 0.08);
-        this.gingerbreadRig.group.scale.setScalar(0.72);
         this.surpriseBeaconGroup.visible = false;
+
+        if (this.gingerbreadGreetHopTimer > 0) {
+          this.gingerbreadGreetHopTimer = Math.max(0, this.gingerbreadGreetHopTimer - dt);
+          const hopT = 1 - this.gingerbreadGreetHopTimer / GREET_HOP_DURATION;
+          const hopArc = Math.abs(Math.sin(hopT * Math.PI * 2)) * 0.16 * (1 - hopT * 0.25);
+          const squash = Math.sin(hopT * Math.PI * 4) * 0.045 * (1 - hopT);
+          this.gingerbreadRig.group.position.set(0, 0.71 + hopArc, 0.08);
+          this.gingerbreadRig.group.scale.set(
+            0.72 * (1 - squash),
+            0.72 * (1 + squash * 1.25),
+            0.72 * (1 - squash),
+          );
+        } else {
+          this.gingerbreadRig.group.position.set(0, 0.71, 0.08);
+          this.gingerbreadRig.group.scale.setScalar(0.72);
+        }
+
+        // 开盒后维持克制的暖琥珀背光晕（opacity <= 0.21）与 1.2–1.44 柔光，让肉桂绒毛与黑豆眼始终锐利立体
+        this.surpriseInteriorGlowSprite.visible = true;
+        (this.surpriseInteriorGlowSprite.material as THREE.SpriteMaterial).opacity =
+          0.18 + Math.sin(elapsed * 2.1) * 0.03;
+
         const exciteRatio = THREE.MathUtils.clamp(this.gingerbreadExcitedTimer / 4.5, 0, 1);
         const unboxedPriority = THREE.MathUtils.lerp(5, 11, exciteRatio);
-        this.setSurpriseLight(4.5 + Math.sin(elapsed * 2.2) * 0.25, unboxedPriority);
+        this.setSurpriseLight(1.32 + Math.sin(elapsed * 2.2) * 0.12, unboxedPriority);
       }
 
       if (this.gingerbreadExcitedTimer > 0) {
         this.gingerbreadExcitedTimer = Math.max(0, this.gingerbreadExcitedTimer - dt);
       }
-      this.gingerbreadRig.animate(elapsed, this.gingerbreadExcitedTimer > 0);
+      this.gingerbreadRig.animate(
+        elapsed,
+        this.gingerbreadExcitedTimer > 0 || this.gingerbreadGreetHopTimer > 0,
+      );
     }
 
-    // 金色拆盒星屑粒子更新
+    // 2b) 出生点 -> 神秘礼盒童话金色萤火微尘更新（开盒后 0.55s 内柔和淡出并彻底隐藏）
+    if (this.fireflyPoints.visible) {
+      if (this.gingerbreadUnboxed) {
+        this.fireflyFade = Math.max(0, this.fireflyFade - dt * 1.85);
+        if (this.fireflyFade <= 0.005) {
+          this.fireflyFade = 0;
+          this.fireflyMat.opacity = 0;
+          this.fireflyPoints.visible = false;
+        }
+      }
+      if (this.fireflyPoints.visible) {
+        const lift = (1 - this.fireflyFade) * 0.42;
+        for (let i = 0; i < this.fireflyMotes.length; i++) {
+          const m = this.fireflyMotes[i];
+          const idx = i * 3;
+          this.fireflyPositions[idx] = m.baseX + Math.sin(elapsed * m.speedX + m.phase) * 0.14;
+          this.fireflyPositions[idx + 1] =
+            m.baseY + Math.sin(elapsed * m.speedY + m.phase * 1.37) * 0.08 + lift;
+          this.fireflyPositions[idx + 2] =
+            m.baseZ + Math.cos(elapsed * m.speedZ + m.phase * 0.83) * 0.14;
+
+          const wave = 0.5 + 0.5 * Math.sin(elapsed * 2.5 - m.t * 5.8);
+          const twinkle = 0.5 + 0.5 * Math.sin(elapsed * (3.1 + (i % 4) * 0.6) + m.phase);
+          const lum = (0.48 + 0.34 * wave + 0.22 * twinkle) * this.fireflyFade;
+          this.fireflyColors[idx] = m.baseR * lum;
+          this.fireflyColors[idx + 1] = m.baseG * lum;
+          this.fireflyColors[idx + 2] = m.baseB * lum;
+        }
+        this.fireflyMat.opacity = 0.88 * this.fireflyFade;
+        this.fireflyPoints.geometry.attributes.position.needsUpdate = true;
+        this.fireflyPoints.geometry.attributes.color.needsUpdate = true;
+      }
+    }
+
+    // 世界空间星屑粒子更新（拆盒 / 姜饼人打招呼 / 木屋送礼庆典共用，带柔和淡入淡出闪烁）
     if (this.confettiPoints.visible) {
       let anyConfetti = false;
       for (let i = 0; i < this.confettiParticles.length; i++) {
@@ -2087,12 +2399,18 @@ export class ActivitiesSystem {
         const idx = i * 3;
         if (!p.active) {
           this.confettiPositions[idx + 1] = -999;
+          this.confettiColors[idx] = 0;
+          this.confettiColors[idx + 1] = 0;
+          this.confettiColors[idx + 2] = 0;
           continue;
         }
         p.age += dt;
         if (p.age >= p.life) {
           p.active = false;
           this.confettiPositions[idx + 1] = -999;
+          this.confettiColors[idx] = 0;
+          this.confettiColors[idx + 1] = 0;
+          this.confettiColors[idx + 2] = 0;
           continue;
         }
         anyConfetti = true;
@@ -2100,10 +2418,19 @@ export class ActivitiesSystem {
         p.vel.multiplyScalar(1 - Math.min(0.85, dt * 1.25));
         p.pos.addScaledVector(p.vel, dt);
         this.confettiPositions[idx] = p.pos.x + Math.sin(elapsed * 5.2 + i) * 0.012;
-        this.confettiPositions[idx + 1] = Math.max(0.05, p.pos.y);
+        this.confettiPositions[idx + 1] = Math.max(p.minY, p.pos.y);
         this.confettiPositions[idx + 2] = p.pos.z + Math.cos(elapsed * 4.7 + i) * 0.012;
+
+        const lifeT = Math.min(1, p.age / p.life);
+        const fade = lifeT < 0.1 ? lifeT / 0.1 : Math.pow(1 - (lifeT - 0.1) / 0.9, 1.35);
+        const twinkle = 0.78 + 0.22 * Math.sin(elapsed * 14 + i * 2.1);
+        const lum = fade * twinkle;
+        this.confettiColors[idx] = p.baseR * lum;
+        this.confettiColors[idx + 1] = p.baseG * lum;
+        this.confettiColors[idx + 2] = p.baseB * lum;
       }
       this.confettiPoints.geometry.attributes.position.needsUpdate = true;
+      this.confettiPoints.geometry.attributes.color.needsUpdate = true;
       if (!anyConfetti) {
         this.confettiPoints.visible = false;
       }

@@ -343,16 +343,137 @@ body,
   pointer-events: auto;
 }
 
+/* ========== 3D 世界锚定：姜饼人神秘礼盒浮动高亮按钮 ========== */
+.world-gift-btn {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 214, 128, 0.85);
+  background: rgba(26, 20, 14, 0.78);
+  color: #fff3d6;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.44),
+    0 0 16px rgba(255, 204, 112, 0.34),
+    inset 0 1px 0 rgba(255, 236, 190, 0.24);
+  cursor: pointer;
+  will-change: transform;
+  transition:
+    background 0.22s ease,
+    border-color 0.22s ease,
+    color 0.22s ease,
+    box-shadow 0.22s ease,
+    padding 0.2s ease,
+    font-size 0.2s ease;
+}
+
+.world-gift-btn::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  top: calc(100% - 1px);
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 7px solid rgba(255, 214, 128, 0.88);
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.45));
+  pointer-events: none;
+}
+
+.world-gift-btn:active {
+  scale: 0.96;
+  filter: brightness(0.96);
+}
+
+/* 走近/驶近（<= 6.5m）：高亮节日金红发光主行动按钮 */
+.world-gift-btn.is-ready {
+  min-height: 40px;
+  padding: 8px 18px;
+  border: 2px solid #ffe49c;
+  background: linear-gradient(135deg, #b8252d 0%, #d94a2b 54%, #d4711c 100%);
+  color: #fffef9;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-shadow:
+    0 1px 3px rgba(48, 8, 4, 0.72),
+    0 0 10px rgba(255, 224, 148, 0.32);
+  box-shadow:
+    0 10px 28px rgba(217, 74, 43, 0.52),
+    0 0 0 3px rgba(255, 222, 138, 0.36),
+    0 0 28px rgba(255, 190, 88, 0.76),
+    inset 0 1px 0 rgba(255, 240, 196, 0.55);
+  animation:
+    worldGiftPulse 1.85s ease-in-out infinite,
+    worldGiftFloat 2.4s ease-in-out infinite;
+}
+
+.world-gift-btn.is-ready::after {
+  border-left-width: 7px;
+  border-right-width: 7px;
+  border-top: 8px solid #ffe49c;
+  filter: drop-shadow(0 2px 6px rgba(255, 174, 68, 0.65));
+}
+
+.world-gift-btn.is-ready:hover {
+  filter: brightness(1.07);
+}
+
+@keyframes worldGiftPulse {
+  0%,
+  100% {
+    box-shadow:
+      0 10px 26px rgba(217, 74, 43, 0.48),
+      0 0 0 2px rgba(255, 228, 156, 0.4),
+      0 0 24px rgba(255, 190, 88, 0.68),
+      inset 0 1px 0 rgba(255, 240, 196, 0.52);
+  }
+  50% {
+    box-shadow:
+      0 12px 34px rgba(217, 74, 43, 0.62),
+      0 0 0 7px rgba(255, 218, 128, 0.24),
+      0 0 38px rgba(255, 210, 114, 0.94),
+      inset 0 1px 0 rgba(255, 246, 212, 0.7);
+  }
+}
+
+@keyframes worldGiftFloat {
+  0%,
+  100% {
+    translate: 0 0;
+  }
+  50% {
+    translate: 0 -5px;
+  }
+}
+
 /* 顶部统一垂直容器：彻底避免顶部栏、地标横幅、互动按钮、Toast 之间发生任何重叠 */
 .hud-top-area {
   position: absolute;
   top: max(10px, env(safe-area-inset-top));
   left: max(12px, env(safe-area-inset-left));
   right: max(12px, env(safe-area-inset-right));
+  z-index: 4;
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 8px;
+  gap: 7px;
   pointer-events: none;
 }
 
@@ -586,7 +707,7 @@ body,
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
   pointer-events: none;
 }
@@ -761,7 +882,7 @@ body,
 
 .location-banner {
   max-width: min(92vw, 420px);
-  padding: 7px 16px;
+  padding: 6px 15px;
   border-radius: 14px;
   background: rgba(8, 16, 28, 0.62);
   border: 1px solid rgba(247, 201, 126, 0.25);
@@ -769,6 +890,14 @@ body,
   -webkit-backdrop-filter: blur(10px);
   text-align: center;
   pointer-events: none;
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 0.38s ease, transform 0.38s ease;
+}
+
+.location-banner.fading {
+  opacity: 0;
+  transform: translateY(-4px);
 }
 
 .location-title {
@@ -848,6 +977,7 @@ body,
   left: max(14px, env(safe-area-inset-left));
   right: max(14px, env(safe-area-inset-right));
   bottom: max(28px, env(safe-area-inset-bottom));
+  z-index: 4;
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -1108,6 +1238,7 @@ body,
   bottom: 4px;
   left: 50%;
   transform: translateX(-50%);
+  z-index: 3;
   font-size: 11px;
   color: rgba(185, 206, 230, 0.58);
   white-space: nowrap;
@@ -1772,7 +1903,7 @@ body,
   .hud-top-area {
     left: max(10px, env(safe-area-inset-left));
     right: max(10px, env(safe-area-inset-right));
-    gap: 6px;
+    gap: 5px;
   }
 
   .icon-label {
@@ -1828,7 +1959,19 @@ body,
   }
 
   .top-center-stack {
-    gap: 6px;
+    gap: 5px;
+  }
+
+  .world-gift-btn {
+    min-height: 28px;
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+
+  .world-gift-btn.is-ready {
+    min-height: 40px;
+    padding: 8px 16px;
+    font-size: 13.5px;
   }
 
   .mission-guide-pill {
@@ -1896,7 +2039,7 @@ body,
   }
 
   .location-banner {
-    padding: 6px 13px;
+    padding: 5px 12px;
   }
 
   .interact-btn {

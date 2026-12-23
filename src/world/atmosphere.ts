@@ -82,9 +82,22 @@ export class AtmosphereSystem {
   private skyBlessingAlpha = 0;
   private skyBlessingTargetAlpha = 0;
 
+  // 冬季高空轻盈流星（单一复用锥形叠加面片，1 次 Draw Call，零逐帧对象分配）
+  private shootingStarMesh!: THREE.Mesh;
+  private shootingStarMat!: THREE.ShaderMaterial;
+  private shootingStarActive = false;
+  private shootingStarProgress = 0;
+  private shootingStarDuration = 1.15;
+  private shootingStarCooldown = 4.2;
+  private shootingStarTrailFrac = 0.34;
+  private shootingStarStart = new THREE.Vector3();
+  private shootingStarEnd = new THREE.Vector3();
+  private shootingStarHead = new THREE.Vector3();
+  private shootingStarTail = new THREE.Vector3();
+
   weather: WeatherMode = 'light_snow';
   private targetFogDensity = 0.0068;
-  private targetAuroraAlpha = 0.24;
+  private targetAuroraAlpha = 0.46;
   private snowIntensity = 0.65;
   private finaleBoost = 0;
 
@@ -221,7 +234,7 @@ export class AtmosphereSystem {
     skyMesh.userData.skipGTAO = true;
     this.group.add(skyMesh);
 
-    // 优雅克制的北欧极光丝带（在深蓝星空下清晰流转）
+    // 优雅丰润的北欧极光幕帘（翡翠绿底缘 -> 极地青蓝 -> 轻盈紫罗兰高幕，独立世界相位流转，绝不刺眼）
     this.auroraMat = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -230,64 +243,83 @@ export class AtmosphereSystem {
       fog: false,
       uniforms: {
         uTime: { value: 0 },
-        uIntensity: { value: 0.34 },
+        uIntensity: { value: 0.46 },
       },
       vertexShader: /* glsl */ `
         varying vec2 vUv;
+        varying float vPhaseOff;
         uniform float uTime;
         void main() {
           vUv = uv;
           vec3 p = position;
-          float wave = sin(uv.x * 10.0 + uTime * 0.24) * 9.0 + cos(uv.x * 5.0 - uTime * 0.16) * 6.0;
+          vec4 worldOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float phaseOff = worldOrigin.x * 0.045 + worldOrigin.z * 0.025;
+          vPhaseOff = phaseOff;
+          float wave = sin(uv.x * 9.0 + uTime * 0.22 + phaseOff) * 10.5
+                     + cos(uv.x * 4.5 - uTime * 0.15 - phaseOff * 0.6) * 6.5;
           p.z += wave * uv.y;
-          p.y += sin(uv.x * 7.0 + uTime * 0.2) * 3.0;
+          p.y += sin(uv.x * 6.5 + uTime * 0.18 + phaseOff) * 3.4;
           gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
         }
       `,
       fragmentShader: /* glsl */ `
         varying vec2 vUv;
+        varying float vPhaseOff;
         uniform float uTime;
         uniform float uIntensity;
 
         void main() {
           // Clamp vUv to [0, 1] so 4x MSAA edge extrapolation can never push (1.0 - uv.y) negative into pow() -> NaN
           vec2 uv = clamp(vUv, 0.0, 1.0);
+          float foldWarp =
+            sin(uv.x * 5.6 - uTime * 0.15 + vPhaseOff) * 2.1 +
+            cos(uv.x * 11.2 + uTime * 0.21 - vPhaseOff * 0.7) * 0.85;
           float curtain =
-            0.5 + 0.5 * sin(uv.x * 22.0 + uTime * 0.35 + sin(uv.x * 8.0 - uTime * 0.15) * 2.2);
-          float streaks =
-            0.55 + 0.45 * sin(uv.x * 54.0 - uTime * 0.55 + uv.y * 2.2);
+            0.46 + 0.54 * sin(uv.x * 18.0 + uTime * 0.30 + foldWarp);
+          float raysA =
+            0.56 + 0.44 * sin(uv.x * 44.0 - uTime * 0.48 + uv.y * 2.4 + foldWarp * 0.55);
+          float raysB =
+            0.66 + 0.34 * sin(uv.x * 82.0 + uTime * 0.62 - uv.y * 3.6 + vPhaseOff * 2.1);
+          float upwardPulse = 0.90 + 0.10 * sin(uv.y * 8.5 - uTime * 1.1 + uv.x * 6.0);
 
           float vertFade =
-            smoothstep(0.0, 0.24, uv.y) *
-            pow(max(1e-4, 1.0 - uv.y), 1.75) *
-            smoothstep(1.0, 0.92, uv.y);
-          float edgeFade = smoothstep(0.0, 0.18, uv.x) * smoothstep(1.0, 0.82, uv.x);
+            smoothstep(0.0, 0.20, uv.y) *
+            pow(max(1e-4, 1.0 - uv.y), 1.55) *
+            smoothstep(1.0, 0.88, uv.y);
+          float dyRim = (uv.y - 0.17) / 0.13;
+          float lowerRim = exp(-dyRim * dyRim);
+          float edgeFade = smoothstep(0.0, 0.16, uv.x) * smoothstep(1.0, 0.84, uv.x);
 
-          vec3 emerald = vec3(0.12, 0.68, 0.52);
-          vec3 teal    = vec3(0.14, 0.52, 0.68);
-          vec3 violet  = vec3(0.38, 0.22, 0.58);
+          vec3 emerald = vec3(0.14, 0.78, 0.54);
+          vec3 teal    = vec3(0.13, 0.58, 0.74);
+          vec3 violet  = vec3(0.44, 0.24, 0.66);
+          vec3 roseTip = vec3(0.54, 0.24, 0.54);
 
-          vec3 col = mix(emerald, teal, smoothstep(0.2, 0.6, uv.y));
-          col = mix(col, violet, smoothstep(0.58, 0.94, uv.y));
+          vec3 col = mix(emerald, teal, smoothstep(0.18, 0.54, uv.y));
+          col = mix(col, violet, smoothstep(0.50, 0.84, uv.y));
+          col = mix(col, roseTip, smoothstep(0.76, 0.96, uv.y) * 0.42);
+          col *= (0.88 + lowerRim * 0.34) * upwardPulse;
 
-          float alpha = clamp(curtain * streaks * vertFade * edgeFade * uIntensity, 0.0, 1.0);
-          gl_FragColor = vec4(clamp(col, 0.0, 2.0), alpha);
+          float density = curtain * raysA * raysB * (vertFade + lowerRim * 0.18 * smoothstep(0.0, 0.12, uv.y));
+          float alpha = clamp(density * edgeFade * uIntensity, 0.0, 0.92);
+          gl_FragColor = vec4(clamp(col, 0.0, 1.85), alpha);
         }
       `,
     });
 
-    const auroraRibbon1 = this.createAuroraRibbon(240, 46, 48);
-    auroraRibbon1.position.set(-8, 44, -118);
+    const auroraRibbon1 = this.createAuroraRibbon(260, 54, 52);
+    auroraRibbon1.position.set(-10, 46, -118);
     auroraRibbon1.rotation.y = 0.16;
     auroraRibbon1.userData.skipGTAO = true;
     this.group.add(auroraRibbon1);
 
-    const auroraRibbon2 = this.createAuroraRibbon(200, 40, 40);
-    auroraRibbon2.position.set(32, 50, -102);
+    const auroraRibbon2 = this.createAuroraRibbon(220, 46, 44);
+    auroraRibbon2.position.set(30, 52, -104);
     auroraRibbon2.rotation.y = -0.34;
     auroraRibbon2.userData.skipGTAO = true;
     this.group.add(auroraRibbon2);
 
+    this.buildShootingStar();
     this.buildSkyBlessingBanner();
     this.buildSnowParticles();
 
@@ -317,6 +349,150 @@ export class AtmosphereSystem {
 
     scene.add(this.group);
     this.setWeather('light_snow');
+  }
+
+  private buildShootingStar(): void {
+    const geo = new THREE.PlaneGeometry(1, 1, 1, 1);
+    this.shootingStarMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+      uniforms: {
+        uHeadPos: { value: this.shootingStarHead },
+        uTailPos: { value: this.shootingStarTail },
+        uWidth: { value: 0.58 },
+        uAlpha: { value: 0.0 },
+        uTint: { value: new THREE.Color('#ebf6ff') },
+      },
+      vertexShader: /* glsl */ `
+        uniform vec3 uHeadPos;
+        uniform vec3 uTailPos;
+        uniform float uWidth;
+        varying vec2 vUv;
+
+        void main() {
+          vUv = uv;
+          vec3 spinePos = mix(uTailPos, uHeadPos, uv.x);
+          vec3 travel = uHeadPos - uTailPos;
+          float travelLen = length(travel);
+          vec3 dir = travelLen > 1e-4 ? (travel / travelLen) : vec3(1.0, 0.0, 0.0);
+          vec3 toCam = cameraPosition - spinePos;
+          vec3 viewDir = length(toCam) > 1e-4 ? normalize(toCam) : vec3(0.0, 0.0, 1.0);
+          vec3 side = cross(dir, viewDir);
+          float sideLen = length(side);
+          side = sideLen > 1e-4 ? (side / sideLen) : vec3(0.0, 1.0, 0.0);
+
+          float taper = mix(0.20, 1.0, smoothstep(0.0, 0.85, uv.x));
+          vec3 worldPos = spinePos + side * ((uv.y - 0.5) * 2.0 * uWidth * taper);
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uAlpha;
+        uniform vec3 uTint;
+        varying vec2 vUv;
+
+        void main() {
+          vec2 uv = clamp(vUv, 0.0, 1.0);
+          float crossDist = abs(uv.y * 2.0 - 1.0);
+          float coreCross = exp(-crossDist * crossDist * 9.5);
+          float softCross = pow(max(1e-4, 1.0 - crossDist), 2.2) * 0.42;
+
+          float tailGrad = pow(max(1e-4, uv.x), 2.5) * smoothstep(0.0, 0.14, uv.x);
+          float tipFade = smoothstep(1.0, 0.96, uv.x);
+          float headDx = (uv.x - 0.95) * 14.0;
+          float headDy = (uv.y - 0.5) * 3.2;
+          float headGlow = exp(-(headDx * headDx + headDy * headDy)) * 1.15;
+
+          float body = (coreCross * 0.95 + softCross) * tailGrad * tipFade;
+          float alpha = clamp((body + headGlow * 0.65) * uAlpha, 0.0, 1.0);
+          if (alpha < 0.004) discard;
+
+          vec3 tailCol = uTint * vec3(0.76, 0.89, 1.08);
+          vec3 headCol = vec3(1.18, 1.16, 1.08);
+          float headMix = clamp(pow(max(1e-4, uv.x), 3.0) + headGlow * 0.5, 0.0, 1.0);
+          vec3 col = mix(tailCol, headCol, headMix);
+          gl_FragColor = vec4(clamp(col, 0.0, 2.0), alpha);
+        }
+      `,
+    });
+
+    this.shootingStarMesh = new THREE.Mesh(geo, this.shootingStarMat);
+    this.shootingStarMesh.frustumCulled = false;
+    this.shootingStarMesh.renderOrder = 2;
+    this.shootingStarMesh.userData.skipGTAO = true;
+    this.shootingStarMesh.visible = false;
+    this.group.add(this.shootingStarMesh);
+  }
+
+  private spawnShootingStar(playerPos: THREE.Vector3): void {
+    // 偏向北侧冰湖/极光/雪山高空（玩家无论在广场、栈桥、山顶或环湖驾车都极易偶遇）
+    const anchorX = playerPos.x * 0.25 + (Math.random() - 0.5) * 190;
+    const anchorZ = -105 - Math.random() * 88;
+    const startY = 88 + Math.random() * 44;
+
+    const dirSign = Math.random() < 0.5 ? 1 : -1;
+    const spanX = dirSign * (54 + Math.random() * 34);
+    const dropY = 24 + Math.random() * 18;
+    const spanZ = (Math.random() - 0.5) * 34;
+
+    this.shootingStarStart.set(anchorX - spanX * 0.35, startY, anchorZ - spanZ * 0.35);
+    this.shootingStarEnd.set(anchorX + spanX * 0.65, startY - dropY, anchorZ + spanZ * 0.65);
+    this.shootingStarHead.copy(this.shootingStarStart);
+    this.shootingStarTail.copy(this.shootingStarStart);
+
+    this.shootingStarActive = true;
+    this.shootingStarProgress = 0;
+    this.shootingStarDuration = 0.95 + Math.random() * 0.55;
+    this.shootingStarTrailFrac = 0.30 + Math.random() * 0.14;
+    this.shootingStarMat.uniforms.uWidth.value = 0.48 + Math.random() * 0.24;
+    const tintRoll = Math.random();
+    const tint = this.shootingStarMat.uniforms.uTint.value as THREE.Color;
+    if (tintRoll < 0.55) {
+      tint.set('#e8f5ff');
+    } else if (tintRoll < 0.82) {
+      tint.set('#fff3db');
+    } else {
+      tint.set('#d8f8f0');
+    }
+    this.shootingStarMat.uniforms.uAlpha.value = 0;
+    this.shootingStarMesh.visible = true;
+  }
+
+  private updateShootingStar(dt: number, playerPos: THREE.Vector3): void {
+    if (!this.shootingStarActive) {
+      this.shootingStarCooldown -= dt;
+      if (this.shootingStarCooldown <= 0) {
+        this.spawnShootingStar(playerPos);
+        this.shootingStarCooldown = 7 + Math.random() * 7;
+      }
+      return;
+    }
+
+    this.shootingStarProgress += dt / this.shootingStarDuration;
+    if (this.shootingStarProgress >= 1) {
+      this.shootingStarActive = false;
+      this.shootingStarMat.uniforms.uAlpha.value = 0;
+      this.shootingStarMesh.visible = false;
+      return;
+    }
+
+    const p = this.shootingStarProgress;
+    const headT = Math.min(1, p / 0.85);
+    const trailScale = this.shootingStarTrailFrac * 0.85;
+    const tailRaw = (p - trailScale) / Math.max(0.05, 1 - trailScale);
+    const tailT = Math.max(0, Math.min(headT - 0.015, tailRaw));
+
+    this.shootingStarHead.lerpVectors(this.shootingStarStart, this.shootingStarEnd, headT);
+    this.shootingStarTail.lerpVectors(this.shootingStarStart, this.shootingStarEnd, Math.max(0, tailT));
+
+    const envIn = THREE.MathUtils.smoothstep(p, 0.0, 0.16);
+    const envOut = 1 - THREE.MathUtils.smoothstep(p, 0.62, 1.0);
+    const weatherMul = this.weather === 'heavy_snow' ? 0.52 : this.weather === 'aurora_clear' ? 1.0 : 0.88;
+    this.shootingStarMat.uniforms.uAlpha.value = envIn * envOut * weatherMul;
   }
 
   private createAuroraRibbon(width: number, height: number, segs: number): THREE.Mesh {
@@ -819,15 +995,15 @@ export class AtmosphereSystem {
     this.weather = mode;
     if (mode === 'light_snow') {
       this.targetFogDensity = 0.0065;
-      this.targetAuroraAlpha = 0.34;
+      this.targetAuroraAlpha = 0.46;
       this.snowIntensity = 0.62;
     } else if (mode === 'heavy_snow') {
       this.targetFogDensity = 0.0108;
-      this.targetAuroraAlpha = 0.12;
+      this.targetAuroraAlpha = 0.16;
       this.snowIntensity = 1.0;
     } else {
       this.targetFogDensity = 0.004;
-      this.targetAuroraAlpha = 0.78;
+      this.targetAuroraAlpha = 0.86;
       this.snowIntensity = 0.22;
     }
   }
@@ -943,12 +1119,14 @@ export class AtmosphereSystem {
     if (this.finaleBoost > 0) {
       this.finaleBoost = Math.max(0, this.finaleBoost - dt);
     }
-    const desiredAurora = Math.min(0.82, this.targetAuroraAlpha + (this.finaleBoost > 0 ? 0.35 : 0));
+    const desiredAurora = Math.min(0.90, this.targetAuroraAlpha + (this.finaleBoost > 0 ? 0.35 : 0));
     this.auroraMat.uniforms.uIntensity.value = THREE.MathUtils.lerp(
       this.auroraMat.uniforms.uIntensity.value,
       desiredAurora,
       dt * 1.4,
     );
+
+    this.updateShootingStar(dt, playerPos);
 
     let currentFogDensity = this.targetFogDensity;
     if (scene.fog instanceof THREE.FogExp2) {

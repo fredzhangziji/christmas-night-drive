@@ -468,6 +468,44 @@ function buildSculptedCanopySnowGeometry(width: number, thickness: number, depth
 }
 
 /**
+ * 轻量化 3D 十字交错五角树顶小星几何体（40 三角面，360° 任意水平视角皆呈精致五角星轮廓）
+ */
+function buildMiniatureStarGeometry(outerR = 0.36, innerR = 0.145, depth = 0.085): THREE.BufferGeometry {
+  const buildSingleStar = (): THREE.BufferGeometry => {
+    const positions: number[] = [];
+    const ringX: number[] = [];
+    const ringY: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      const ang = (i * Math.PI) / 5 + Math.PI / 2;
+      const r = i % 2 === 0 ? outerR : innerR;
+      ringX.push(Math.cos(ang) * r);
+      ringY.push(Math.sin(ang) * r);
+    }
+    for (let i = 0; i < 10; i++) {
+      const next = (i + 1) % 10;
+      // Front face
+      positions.push(0, 0, depth, ringX[i], ringY[i], 0, ringX[next], ringY[next], 0);
+      // Back face
+      positions.push(0, 0, -depth, ringX[next], ringY[next], 0, ringX[i], ringY[i], 0);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.computeVertexNormals();
+    return geo;
+  };
+
+  const starA = buildSingleStar();
+  const starB = buildSingleStar();
+  starB.rotateY(Math.PI / 2);
+  const merged = mergeGeometries([starA, starB], false);
+  starA.dispose();
+  starB.dispose();
+  if (!merged) throw new Error('Failed to build miniature treetop star geometry');
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+/**
  * 写实有机云杉/冷杉树冠生成器（Fix #1 — 彻底根治“纸片宝塔层叠”）：
  * - 连续黄金角螺旋 + 强垂向交错 + 多尺度不规则俯仰/偏航/横滚 + 内插体量填充卡片
  * - 烘焙真实内部自遮挡顶点色（树干核心 0.34 深影平滑过渡至外缘覆雪枝梢 1.0），立体感倍增且零 NaN！
@@ -655,6 +693,7 @@ export class TownWorld {
   private treeBulbGlowUniform = { value: 0.35 };
   private treeBulbSpeedUniform = { value: 1.6 };
   private villageFairyGlowUniform = { value: 1.95 };
+  private spruceLightsBoostUniform = { value: 1.0 };
   private treeWarmLight?: ManagedPointLight;
   private treeStarGlow?: THREE.Sprite;
   private squareLampLights: ManagedPointLight[] = [];
@@ -953,6 +992,7 @@ export class TownWorld {
     this.treeBulbGlowUniform.value = bulbGlow;
     this.treeBulbSpeedUniform.value = this.celebrationBoost > 0 || wave > 0.15 ? 3.8 : this.treeLit ? 2.1 : 1.3;
     this.villageFairyGlowUniform.value = 1.95 + this.treeLitBlend * 0.4 + wave * 0.85;
+    this.spruceLightsBoostUniform.value = 1.0 + wave * 0.32 + (this.celebrationBoost > 0 ? 0.18 : 0);
 
     if (this.treeWarmLight) {
       this.treeWarmLight.intensity = THREE.MathUtils.lerp(14, 48, this.treeLitBlend) + wave * 14;
@@ -4044,6 +4084,502 @@ export class TownWorld {
       true,
       false,
     );
+
+    // 精选 17 棵村缘/拱门/湖岸/篝火林间冷杉点缀闪烁圣诞彩灯 + 7 颗微光树顶小星（总计仅 2 次 Draw Call，0 额外 PointLight！）
+    this.buildDecoratedSpruceFairyLights(finalTallList, finalBroadList, net);
+  }
+
+  /**
+   * 为精选 ~17 棵具代表性的近中景冷杉缠绕螺旋圣诞彩灯，并为其中 7 棵最醒目冷杉配迷你暖金树顶星：
+   * - 全量彩灯合批为单一相机朝向广告牌 InstancedMesh（1 Draw Call，随风与枝冠同步微曳）
+   * - 全量树顶星合批为单一 InstancedMesh（1 Draw Call）
+   * - 0 额外 PointLight，移动端/桌面端零 FPS 回归！
+   */
+  private buildDecoratedSpruceFairyLights(
+    tallList: { x: number; y: number; z: number; scale: number; rot: number }[],
+    broadList: { x: number; y: number; z: number; scale: number; rot: number }[],
+    net: ReturnType<typeof getRoadNetwork>,
+  ): void {
+    interface HeroTreeCandidate {
+      x: number;
+      y: number;
+      z: number;
+      scale: number;
+      rot: number;
+      baseY: number;
+      topY: number;
+      maxRadius: number;
+      droop: number;
+      sinkDepth: number;
+      isTall: boolean;
+      dSquare: number;
+      dLake: number;
+      lakeNorm: number;
+      dArch: number;
+      dCamp: number;
+      dPier: number;
+      dRoad: number;
+      bucket: 'entrance' | 'village' | 'lake' | 'campfire' | 'roadside';
+    }
+
+    const candidates: HeroTreeCandidate[] = [];
+    const collect = (
+      list: { x: number; y: number; z: number; scale: number; rot: number }[],
+      isTall: boolean,
+    ) => {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        if (t.scale < 0.85) continue;
+        const dSquare = Math.hypot(t.x - SQUARE_POS.x, t.z - SQUARE_POS.z);
+        const dLake = Math.hypot(t.x - LAKE_CENTER.x, t.z - LAKE_CENTER.z);
+        const lakeNorm = lakeNormalizedDist(t.x, t.z);
+        const dCamp = Math.hypot(t.x - CAMPFIRE_POS.x, t.z - CAMPFIRE_POS.z);
+        const minCoreDist = Math.min(dSquare, dLake);
+        if (minCoreDist < 12 || (minCoreDist > 68 && dCamp > 26)) continue;
+
+        const dRoad = net.distanceToRoad(t.x, t.z);
+        if (dRoad > 24 && dSquare > 46 && lakeNorm > 1.72 && dCamp > 25) continue;
+
+        candidates.push({
+          x: t.x,
+          y: t.y,
+          z: t.z,
+          scale: t.scale,
+          rot: t.rot,
+          baseY: isTall ? 0.72 : 0.58,
+          topY: isTall ? 10.3 : 8.1,
+          maxRadius: isTall ? 2.8 : 3.4,
+          droop: isTall ? 0.24 : 0.28,
+          sinkDepth: 0.35,
+          isTall,
+          dSquare,
+          dLake,
+          lakeNorm,
+          dArch: Math.hypot(t.x - 14.5, t.z - 37.5),
+          dCamp,
+          dPier: Math.hypot(t.x - -28, t.z - PIER_BOUNDS.centerZ),
+          dRoad,
+          bucket: 'roadside',
+        });
+      }
+    };
+
+    collect(tallList, true);
+    collect(broadList, false);
+    if (candidates.length === 0) return;
+
+    const selected: HeroTreeCandidate[] = [];
+    const used = new Set<HeroTreeCandidate>();
+
+    const isFarEnough = (cand: HeroTreeCandidate, minSpacing: number): boolean => {
+      const minSq = minSpacing * minSpacing;
+      for (let i = 0; i < selected.length; i++) {
+        const s = selected[i];
+        const dx = cand.x - s.x;
+        const dz = cand.z - s.z;
+        if (dx * dx + dz * dz < minSq) return false;
+      }
+      return true;
+    };
+
+    const pickQuota = (
+      quota: number,
+      minSpacing: number,
+      bucket: HeroTreeCandidate['bucket'],
+      predicate: (c: HeroTreeCandidate) => boolean,
+      scoreFn: (c: HeroTreeCandidate) => number,
+    ) => {
+      let picked = 0;
+      while (picked < quota) {
+        let best: HeroTreeCandidate | null = null;
+        let bestScore = -Infinity;
+        for (let i = 0; i < candidates.length; i++) {
+          const c = candidates[i];
+          if (used.has(c) || !predicate(c) || !isFarEnough(c, minSpacing)) continue;
+          const sc = scoreFn(c);
+          if (sc > bestScore) {
+            bestScore = sc;
+            best = c;
+          }
+        }
+        if (!best) break;
+        best.bucket = bucket;
+        used.add(best);
+        selected.push(best);
+        picked++;
+      }
+    };
+
+    // 1) 东侧入口拱门与广场迎宾视廊（3 棵：落地与进村即可自然映入眼帘）
+    pickQuota(
+      3,
+      10.5,
+      'entrance',
+      (c) => c.x >= 7 && c.z >= 14 && c.z <= 58 && c.dSquare <= 44,
+      (c) => -c.dArch * 0.95 - c.dRoad * 1.15 + c.scale * 4.5 + (c.isTall ? 2.5 : 0),
+    );
+
+    // 2) 村庄与圣诞广场四周外环（4 棵：点缀西/南/西北木屋群背衬）
+    pickQuota(
+      4,
+      12.0,
+      'village',
+      (c) => c.dSquare >= 22 && c.dSquare <= 48 && c.z >= 10,
+      (c) =>
+        -Math.abs(c.dSquare - 31) * 1.1 -
+        c.dRoad * 0.75 +
+        c.scale * 4.0 +
+        (c.x < 4 ? 4.5 : 0) +
+        (c.isTall ? 1.8 : 0),
+    );
+
+    // 3) 冰湖岸线与栈桥视野（5 棵：沿西/北/东湖岸错落分布，与冰面倒影呼应）
+    pickQuota(
+      5,
+      13.5,
+      'lake',
+      (c) => c.lakeNorm >= 1.1 && c.lakeNorm <= 1.72 && c.z <= 18,
+      (c) => {
+        // 鼓励绕湖各方位均匀点缀
+        let minAngSep = Math.PI;
+        const cAng = Math.atan2(c.z - LAKE_CENTER.z, c.x - LAKE_CENTER.x);
+        for (let i = 0; i < selected.length; i++) {
+          if (selected[i].bucket !== 'lake') continue;
+          const sAng = Math.atan2(selected[i].z - LAKE_CENTER.z, selected[i].x - LAKE_CENTER.x);
+          const diff = Math.abs(Math.atan2(Math.sin(cAng - sAng), Math.cos(cAng - sAng)));
+          if (diff < minAngSep) minAngSep = diff;
+        }
+        const pierBonus = c.dPier < 26 ? 5.5 : 0;
+        return minAngSep * 10.0 - Math.abs(c.lakeNorm - 1.26) * 20.0 - c.dRoad * 0.4 + c.scale * 3.5 + pierBonus;
+      },
+    );
+
+    // 4) 东岸篝火林间营地（3 棵：柔和环绕暖炉林间）
+    pickQuota(
+      3,
+      10.5,
+      'campfire',
+      (c) => c.dCamp >= 11 && c.dCamp <= 26,
+      (c) => -Math.abs(c.dCamp - 16.5) * 1.25 - c.dRoad * 0.35 + c.scale * 4.0 + (c.isTall ? 1.5 : 0),
+    );
+
+    // 5) 环湖主干道沿线点缀补齐至 17 棵（总计约 16–18 棵，占森林比例 ~4%–6%）
+    const targetHeroCount = 17;
+    if (selected.length < targetHeroCount) {
+      pickQuota(
+        targetHeroCount - selected.length,
+        13.5,
+        'roadside',
+        (c) => c.dRoad <= 15 && Math.min(c.dSquare, c.dLake) >= 12 && Math.min(c.dSquare, c.dLake) <= 68,
+        (c) => -c.dRoad * 1.4 + c.scale * 4.0 + (c.isTall ? 2.0 : 0),
+      );
+    }
+    if (selected.length < 16) {
+      pickQuota(
+        16 - selected.length,
+        9.5,
+        'roadside',
+        (c) => Math.min(c.dSquare, c.dLake) >= 12 && Math.min(c.dSquare, c.dLake) <= 68,
+        (c) => -c.dRoad * 0.9 + c.scale * 3.5,
+      );
+    }
+
+    if (selected.length === 0) return;
+
+    // 精选 7 棵最醒目的村口/村缘/路旁冷杉佩戴迷你暖金树顶星
+    const starTrees: HeroTreeCandidate[] = [];
+    const starRanked = [...selected].sort((a, b) => {
+      const rankScore = (t: HeroTreeCandidate) => {
+        const bucketBonus =
+          t.bucket === 'entrance' ? 24 : t.bucket === 'village' ? 18 : t.bucket === 'campfire' ? 10 : 6;
+        return bucketBonus - t.dRoad * 0.65 + t.scale * 4.0 + (t.isTall ? 4.0 : 0);
+      };
+      return rankScore(b) - rankScore(a);
+    });
+    for (let i = 0; i < starRanked.length && starTrees.length < 7; i++) {
+      const cand = starRanked[i];
+      let closeToStar = false;
+      for (let j = 0; j < starTrees.length; j++) {
+        if (Math.hypot(cand.x - starTrees[j].x, cand.z - starTrees[j].z) < 12) {
+          closeToStar = true;
+          break;
+        }
+      }
+      if (!closeToStar) starTrees.push(cand);
+    }
+
+    // 圣诞节庆暖色调灯珠色板：暖琥珀金 45% / 柔暖白 20% / 温暖莓红 15% / 冰蓝 10% / 松翠绿 10%
+    const cAmber = new THREE.Color('#ffcf70');
+    const cWarmWhite = new THREE.Color('#fff1d2');
+    const cCrimson = new THREE.Color('#ff4f5e');
+    const cIceBlue = new THREE.Color('#78d5ff');
+    const cEmerald = new THREE.Color('#62e69c');
+    const cStarHalo = new THREE.Color('#ffe8a6');
+    const paletteCycle: THREE.Color[] = [
+      cAmber,
+      cWarmWhite,
+      cAmber,
+      cCrimson,
+      cAmber,
+      cEmerald,
+      cWarmWhite,
+      cAmber,
+      cIceBlue,
+      cAmber,
+      cCrimson,
+      cWarmWhite,
+      cAmber,
+      cAmber,
+      cEmerald,
+      cAmber,
+      cWarmWhite,
+      cIceBlue,
+      cAmber,
+      cCrimson,
+    ];
+
+    interface SpruceBulbData {
+      x: number;
+      y: number;
+      z: number;
+      color: THREE.Color;
+      size: number;
+      phase: number;
+      speed: number;
+      haloBoost: number;
+      treeX: number;
+      treeZ: number;
+      swayAmp: number;
+      treeRot: number;
+    }
+
+    const bulbs: SpruceBulbData[] = [];
+    for (let ti = 0; ti < selected.length; ti++) {
+      const tree = selected[ti];
+      const count = Math.round(36 + THREE.MathUtils.clamp((tree.scale - 0.85) / 0.65, 0, 1) * 12);
+      const turns = 5.2 + (ti % 3) * 0.45;
+      const startAngle = tree.rot + ti * 1.17;
+      const heightSpan = tree.topY - tree.baseY;
+      const paletteOffset = (ti * 7) % paletteCycle.length;
+
+      for (let b = 0; b < count; b++) {
+        const t = b / Math.max(1, count - 1);
+        // 指数 0.84 让宽大下层树冠多分布灯珠、纤细顶梢收紧，视觉间距更均匀自然
+        const f = THREE.MathUtils.clamp(
+          0.08 + Math.pow(Math.max(1e-4, t), 0.84) * 0.82 + Math.sin(b * 2.3 + ti) * 0.007,
+          0.06,
+          0.92,
+        );
+        const theta = startAngle + t * Math.PI * 2 * turns;
+        const skirtBoost = f < 0.22 ? 0.92 + (f / 0.22) * 0.14 : 1.06;
+        const taper = Math.pow(Math.max(1e-4, 1 - f * 0.9), 0.78);
+        const baseTilt = THREE.MathUtils.lerp(1.38, 0.52, f);
+
+        // 略微贴合于外层枝梢轮廓外侧（绝不埋入树干内部），呈现真实缠绕松枝的暖光彩灯
+        const boughReach = tree.maxRadius * skirtBoost * taper * 0.89;
+        const rLocal = Math.max(
+          0.24,
+          0.12 * (1 - f * 0.85) + boughReach * Math.sin(baseTilt) * 1.03 + Math.sin(b * 3.7 + ti) * 0.055,
+        );
+        const yLocal =
+          tree.baseY +
+          f * heightSpan +
+          boughReach * (Math.cos(baseTilt) * 0.36 - tree.droop * Math.sin(baseTilt) * 0.38);
+
+        const hNorm = THREE.MathUtils.clamp(Math.max(0, yLocal) / 9.5, 0, 1.25);
+        const swayAmp = hNorm * hNorm * tree.scale;
+
+        const wx = tree.x + Math.sin(theta) * rLocal * tree.scale;
+        const wy = tree.y - tree.sinkDepth + yLocal * tree.scale;
+        const wz = tree.z + Math.cos(theta) * rLocal * tree.scale;
+
+        const col = paletteCycle[(b + paletteOffset) % paletteCycle.length];
+        bulbs.push({
+          x: wx,
+          y: wy,
+          z: wz,
+          color: col,
+          size: (0.31 + ((b * 13 + ti * 5) % 5) * 0.025) * Math.min(1.18, 0.88 + tree.scale * 0.2),
+          phase: b * 0.73 + ti * 2.41,
+          speed: 1.35 + ((b * 17 + ti * 11) % 7) * 0.18,
+          haloBoost: 1.0,
+          treeX: tree.x,
+          treeZ: tree.z,
+          swayAmp,
+          treeRot: tree.rot,
+        });
+      }
+    }
+
+    // 为 7 颗迷你树顶星各附带 1 个柔和暖金光晕（复用同一 InstancedMesh，0 额外 Draw Call！）
+    for (let si = 0; si < starTrees.length; si++) {
+      const tree = starTrees[si];
+      const topLocalY = tree.topY + 0.48;
+      const hNorm = THREE.MathUtils.clamp(topLocalY / 9.5, 0, 1.25);
+      bulbs.push({
+        x: tree.x,
+        y: tree.y - tree.sinkDepth + topLocalY * tree.scale,
+        z: tree.z,
+        color: cStarHalo,
+        size: 0.72 * Math.min(1.15, 0.85 + tree.scale * 0.22),
+        phase: si * 1.93,
+        speed: 1.05,
+        haloBoost: 0.86,
+        treeX: tree.x,
+        treeZ: tree.z,
+        swayAmp: hNorm * hNorm * tree.scale,
+        treeRot: tree.rot,
+      });
+    }
+
+    // ==================== Draw Call #1: 全场景云杉圣诞彩灯单一 InstancedMesh ====================
+    const quadGeo = new THREE.PlaneGeometry(1, 1);
+    const bulbCount = bulbs.length;
+    const bulbColors = new Float32Array(bulbCount * 3);
+    const bulbParams = new Float32Array(bulbCount * 4);
+    const bulbSway = new Float32Array(bulbCount * 4);
+
+    const bulbMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uTime: this.timeUniform,
+        uBoost: this.spruceLightsBoostUniform,
+      },
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      fog: false,
+      vertexShader: /* glsl */ `
+        attribute vec3 aBulbColor;
+        attribute vec4 aBulbParams; // x=size, y=phase, z=speed, w=haloBoost
+        attribute vec4 aTreeSway;   // x=treeX, y=treeZ, z=swayAmp, w=treeRot
+
+        uniform float uTime;
+
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vTwinkle;
+        varying float vFade;
+
+        void main() {
+          vUv = uv;
+          vColor = aBulbColor;
+
+          // 与 enhanceWindFoliageMaterial 保持一致的柔和枝梢微风摆动
+          float gustPhase = uTime * 1.12 + aTreeSway.x * 0.085 + aTreeSway.y * 0.068;
+          float localDx = sin(gustPhase) * 0.105 * aTreeSway.z;
+          float localDz = cos(gustPhase * 0.86 + 1.15) * 0.082 * aTreeSway.z;
+          float cR = cos(aTreeSway.w);
+          float sR = sin(aTreeSway.w);
+          vec3 worldCenter = (modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+          worldCenter.x += localDx * cR + localDz * sR;
+          worldCenter.z += -localDx * sR + localDz * cR;
+
+          vec4 mvCenter = viewMatrix * vec4(worldCenter, 1.0);
+          float viewDist = -mvCenter.z;
+
+          if (viewDist < 0.8 || viewDist > 170.0) {
+            vTwinkle = 0.0;
+            vFade = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
+
+          float twA = 0.64 + 0.36 * sin(uTime * aBulbParams.z + aBulbParams.y);
+          float twB = 0.84 + 0.16 * cos(uTime * (aBulbParams.z * 0.53) + aBulbParams.y * 1.73);
+          vTwinkle = twA * twB * aBulbParams.w;
+
+          // 远距柔和最小角尺寸兜底，确保跨越冰湖与广场望去依旧晶莹可辨而不糊成大团
+          float worldDiam = max(aBulbParams.x, viewDist * 0.0102) * (0.90 + 0.16 * twA);
+          mvCenter.xy += position.xy * worldDiam;
+          gl_Position = projectionMatrix * mvCenter;
+
+          float nearFade = smoothstep(0.9, 2.2, viewDist);
+          float farFade = 1.0 - smoothstep(95.0, 165.0, viewDist);
+          vFade = nearFade * farFade;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uBoost;
+
+        varying vec2 vUv;
+        varying vec3 vColor;
+        varying float vTwinkle;
+        varying float vFade;
+
+        void main() {
+          vec2 uv = clamp(vUv, 0.0, 1.0);
+          vec2 d = uv * 2.0 - 1.0;
+          float r2 = dot(d, d);
+          if (r2 >= 1.0) discard;
+
+          float r = sqrt(max(1e-4, r2));
+          float core = exp(-r2 * 16.0);
+          float body = exp(-r2 * 4.4) * 0.58;
+          float halo = pow(max(1e-4, 1.0 - r), 2.3) * 0.30;
+
+          float intensity = (core + body + halo) * vTwinkle * vFade * uBoost;
+          if (intensity < 0.005) discard;
+
+          vec3 hotCore = mix(vColor, vec3(1.0, 0.97, 0.90), 0.72);
+          vec3 col = mix(vColor, hotCore, clamp(core, 0.0, 1.0));
+          gl_FragColor = vec4(clamp(col * (0.95 + core * 0.75), 0.0, 2.2), clamp(intensity, 0.0, 1.0));
+        }
+      `,
+    });
+
+    const bulbsInst = new THREE.InstancedMesh(quadGeo, bulbMat, bulbCount);
+    const m = new THREE.Matrix4();
+    for (let i = 0; i < bulbCount; i++) {
+      const b = bulbs[i];
+      m.makeTranslation(b.x, b.y, b.z);
+      bulbsInst.setMatrixAt(i, m);
+      bulbColors[i * 3] = b.color.r;
+      bulbColors[i * 3 + 1] = b.color.g;
+      bulbColors[i * 3 + 2] = b.color.b;
+      bulbParams[i * 4] = b.size;
+      bulbParams[i * 4 + 1] = b.phase;
+      bulbParams[i * 4 + 2] = b.speed;
+      bulbParams[i * 4 + 3] = b.haloBoost;
+      bulbSway[i * 4] = b.treeX;
+      bulbSway[i * 4 + 1] = b.treeZ;
+      bulbSway[i * 4 + 2] = b.swayAmp;
+      bulbSway[i * 4 + 3] = b.treeRot;
+    }
+    quadGeo.setAttribute('aBulbColor', new THREE.InstancedBufferAttribute(bulbColors, 3));
+    quadGeo.setAttribute('aBulbParams', new THREE.InstancedBufferAttribute(bulbParams, 4));
+    quadGeo.setAttribute('aTreeSway', new THREE.InstancedBufferAttribute(bulbSway, 4));
+    bulbsInst.instanceMatrix.needsUpdate = true;
+    bulbsInst.frustumCulled = false;
+    bulbsInst.castShadow = false;
+    bulbsInst.receiveShadow = false;
+    bulbsInst.userData.skipGTAO = true;
+    this.group.add(bulbsInst);
+
+    // ==================== Draw Call #2: 7 颗精选冷杉迷你暖金树顶星单一 InstancedMesh ====================
+    if (starTrees.length > 0) {
+      const starGeo = buildMiniatureStarGeometry(0.36, 0.145, 0.085);
+      const starMat = new THREE.MeshBasicMaterial({
+        color: new THREE.Color(1.26, 1.04, 0.58),
+      });
+      const starsInst = new THREE.InstancedMesh(starGeo, starMat, starTrees.length);
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < starTrees.length; i++) {
+        const tree = starTrees[i];
+        dummy.position.set(tree.x, tree.y - tree.sinkDepth + (tree.topY + 0.48) * tree.scale, tree.z);
+        dummy.rotation.set(0, tree.rot + i * 0.7, 0);
+        dummy.scale.setScalar(tree.scale * 0.88);
+        dummy.updateMatrix();
+        starsInst.setMatrixAt(i, dummy.matrix);
+      }
+      starsInst.instanceMatrix.needsUpdate = true;
+      starsInst.computeBoundingSphere();
+      starsInst.castShadow = false;
+      starsInst.receiveShadow = false;
+      starsInst.userData.skipGTAO = true;
+      this.group.add(starsInst);
+    }
   }
 
   markLandmarkDiscovered(_id: string): void {

@@ -22,6 +22,8 @@ import type { DynamicLightPool, VirtualPointLight } from '../world/lightPool';
 const TRACK_MAX = 180;
 const SPRAY_MAX = 72;
 const EXHAUST_MAX = 28;
+// 出生车头微偏右指向圣诞巨树与神秘红金礼盒黄金中轴（直通 7.6m 广场木拱门，且在手机竖屏 390×844 与桌面横屏皆可完整同框！）
+const INITIAL_SPAWN_HEADING = CAR_SPAWN.heading + 0.16;
 
 interface DynamicParticle {
   x: number;
@@ -48,7 +50,7 @@ export class SnowCar {
   hoodEyeAnchor = new THREE.Object3D();
 
   position = new THREE.Vector3(CAR_SPAWN.x, getTerrainHeight(CAR_SPAWN.x, CAR_SPAWN.z), CAR_SPAWN.z);
-  heading = CAR_SPAWN.heading;
+  heading = INITIAL_SPAWN_HEADING;
   vx = 0;
   vz = 0;
   forwardSpeed = 0;
@@ -90,9 +92,8 @@ export class SnowCar {
   private dashboardGingerbread: ReturnType<typeof createJellycatGingerbreadMan> | null = null;
   private dashboardGingerbreadUnlocked = false;
 
-  // 午夜座舱层次补光（由 DynamicLightPool 统一托管，零额外常驻 PointLight）与低位暖琥珀氛围灯带
+  // 午夜座舱层次补光（由 DynamicLightPool 统一托管，零直接 PointLight）与低位暖琥珀氛围灯带
   private cabinVirtualLight: VirtualPointLight | null = null;
-  private fallbackCabinLight: THREE.PointLight | null = null;
   private readonly cabinLightLocalPos = new THREE.Vector3(-0.08, 0.94, -0.06);
   private readonly cabinLightWorldPos = new THREE.Vector3();
   private readonly isMobile: boolean;
@@ -618,12 +619,6 @@ export class SnowCar {
         priority: 12,
         enabled: true,
       });
-    } else {
-      // 无 lightPool 时的单点光源兜底（保证零额外多光源膨胀）
-      this.fallbackCabinLight = new THREE.PointLight(0xffdca8, 0.34, 2.5, 1.5);
-      this.fallbackCabinLight.castShadow = false;
-      this.fallbackCabinLight.position.copy(this.cabinLightLocalPos);
-      this.root.add(this.fallbackCabinLight);
     }
 
     // 超纤细 OEM 级嵌入式暖琥珀氛围光导缝线（半径 1.0mm，深嵌下仪表台折缝 -9mm，柔和内敛绝非浮空橘管）
@@ -655,8 +650,8 @@ export class SnowCar {
   }
 
   private buildHeadlights(): void {
-    // 真实汽车 IES 双光束投影大灯（SpotLight.map 呈现 Forza 级左右双核心 + 柔和 penumbra，避免车头近处雪地爆白）
-    this.mainSpotLight = new THREE.SpotLight(0xffe6be, 165, 128, Math.PI / 3.4, 0.48, 1.35);
+    // 真实汽车 IES 双光束投影大灯（SpotLight.map 呈现 Forza 级左右双核心 + 物理近距衰减 1.72，远看 10–50m 亮丽深邃，近距 3–4m 绝不把姜饼人或木屋冲白！）
+    this.mainSpotLight = new THREE.SpotLight(0xffe6be, 134, 78, Math.PI / 3.3, 0.48, 1.72);
     this.mainSpotLight.map = createHeadlightIESTexture();
     this.mainSpotLight.position.set(0, 0.78, -2.05);
     // 始终保持 castShadow = true 固定不变，杜绝运行期着色器重编译；移动端使用 512x512 降低 4 倍阴影填充开销
@@ -664,7 +659,7 @@ export class SnowCar {
     const headlightShadowSize = this.isMobile ? 512 : 1024;
     this.mainSpotLight.shadow.mapSize.set(headlightShadowSize, headlightShadowSize);
     this.mainSpotLight.shadow.camera.near = 1.4;
-    this.mainSpotLight.shadow.camera.far = 100;
+    this.mainSpotLight.shadow.camera.far = 82;
     this.mainSpotLight.shadow.bias = -0.0004;
     this.mainSpotLight.shadow.normalBias = 0.035;
 
@@ -1063,25 +1058,26 @@ export class SnowCar {
 
   private applyHeadlightState(): void {
     this.mainSpotLight.penumbra = 0.48;
+    this.mainSpotLight.decay = 1.72;
     if (this.headlightMode === 'high') {
-      this.mainSpotLight.intensity = 165;
-      this.mainSpotLight.distance = 132;
+      this.mainSpotLight.intensity = 134;
+      this.mainSpotLight.distance = 78;
       this.mainSpotLight.angle = Math.PI / 3.3;
-      for (const m of this.headlightBulbMats) m.emissiveIntensity = 3.0;
+      for (const m of this.headlightBulbMats) m.emissiveIntensity = 2.8;
       for (const h of this.headlightHalos) h.visible = true;
-      this.headlightBeamMat.uniforms.uOpacity.value = 0.065;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0.062;
       for (const b of this.headlightBeams) {
         b.visible = true;
         b.scale.set(1.0, 1.0, 1.0);
       }
       this.glassUniforms.uHeadlightPower.value = 1.0;
     } else if (this.headlightMode === 'low') {
-      this.mainSpotLight.intensity = 92;
-      this.mainSpotLight.distance = 72;
+      this.mainSpotLight.intensity = 76;
+      this.mainSpotLight.distance = 56;
       this.mainSpotLight.angle = Math.PI / 4.2;
-      for (const m of this.headlightBulbMats) m.emissiveIntensity = 1.6;
+      for (const m of this.headlightBulbMats) m.emissiveIntensity = 1.5;
       for (const h of this.headlightHalos) h.visible = true;
-      this.headlightBeamMat.uniforms.uOpacity.value = 0.032;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0.03;
       for (const b of this.headlightBeams) {
         b.visible = true;
         b.scale.set(0.86, 0.86, 0.72);
@@ -1127,10 +1123,6 @@ export class SnowCar {
       this.cabinVirtualLight.enabled = insideCockpit;
       this.cabinVirtualLight.intensity = insideCockpit ? 0.34 : 0.0;
     }
-    if (this.fallbackCabinLight) {
-      this.fallbackCabinLight.visible = true;
-      this.fallbackCabinLight.intensity = insideCockpit ? 0.34 : 0.0;
-    }
     if (this.ambientStripMat) {
       this.ambientStripMat.emissiveIntensity = insideCockpit ? 0.22 : 0.08;
     }
@@ -1145,7 +1137,7 @@ export class SnowCar {
 
   resetToSquare(): void {
     this.position.set(CAR_SPAWN.x, getTerrainHeight(CAR_SPAWN.x, CAR_SPAWN.z), CAR_SPAWN.z);
-    this.heading = CAR_SPAWN.heading;
+    this.heading = INITIAL_SPAWN_HEADING;
     this.vx = 0;
     this.vz = 0;
     this.forwardSpeed = 0;

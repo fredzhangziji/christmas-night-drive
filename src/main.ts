@@ -1,5 +1,11 @@
 import './style.css';
-import type { HudSnapshot, PhotoFilter, QualityMode, ShareBlessing } from './types';
+import type {
+  HudSnapshot,
+  PhotoFilter,
+  QualityMode,
+  ShareBlessing,
+  WorldButtonProjection,
+} from './types';
 import { ChristmasNightEngine } from './game/engine';
 import { RADIO_LABELS } from './audio/soundEngine';
 import { generateChristmasPostcard } from './ui/postcard';
@@ -35,6 +41,8 @@ const nicknameInput = $<HTMLInputElement>('nickname-input');
 const startBtn = $<HTMLButtonElement>('start-btn');
 
 const hudEl = $<HTMLDivElement>('hud');
+const worldGiftBtn = $<HTMLButtonElement>('world-gift-btn');
+const hudTopEl = hudEl.querySelector('.hud-top') as HTMLElement | null;
 const landmarkProgressEl = $<HTMLSpanElement>('landmark-progress');
 const clockPillEl = $<HTMLDivElement>('clock-pill');
 const clockIconEl = $<HTMLSpanElement>('clock-icon');
@@ -181,13 +189,233 @@ function showToast(msg: string): void {
   window.clearTimeout(toastHideTimer);
   toastBarEl.textContent = msg;
   toastBarEl.classList.remove('hidden', 'fading');
+  updateGiftSafeBounds();
   toastFadeTimer = window.setTimeout(() => {
     toastBarEl.classList.add('fading');
   }, 2650);
   toastHideTimer = window.setTimeout(() => {
     toastBarEl.classList.add('hidden');
     toastBarEl.classList.remove('fading');
+    updateGiftSafeBounds();
   }, 3000);
+}
+
+// 区域横幅平滑淡出控制（配合引擎 3.8s 自动淡出）
+let locationBannerHideTimer = 0;
+let lastZoneBannerKey = '';
+
+// 3D 锚定神秘礼盒浮动按钮状态（60fps GPU 合成定位，零每帧布局读写）
+let latestGiftOverlay: WorldButtonProjection | null = null;
+let worldGiftBtnVisible = false;
+let worldGiftBtnInRange = false;
+let lastGiftReady: boolean | null = null;
+let lastGiftLabel = '';
+let lastGiftX = Number.NaN;
+let lastGiftY = Number.NaN;
+let cachedGiftBtnW = 0;
+let cachedGiftBtnH = 0;
+
+const giftSafeBounds = {
+  topBarBottom: 56,
+  hasCenterStack: false,
+  centerLeft: 0,
+  centerRight: 0,
+  centerBottom: 56,
+  controlsTop: 600,
+  hasDebugHud: false,
+  debugLeft: 0,
+  debugRight: 0,
+  debugTop: 0,
+  debugBottom: 0,
+};
+
+function updateGiftSafeBounds(): void {
+  if (hudEl.classList.contains('hidden')) return;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const isMobile = vw <= 720;
+
+  if (hudTopEl) {
+    const r = hudTopEl.getBoundingClientRect();
+    giftSafeBounds.topBarBottom = r.height > 0 ? r.bottom : isMobile ? 74 : 50;
+  } else {
+    giftSafeBounds.topBarBottom = isMobile ? 74 : 50;
+  }
+
+  let hasStack = false;
+  let minLeft = vw;
+  let maxRight = 0;
+  let maxBottom = giftSafeBounds.topBarBottom;
+  const stackItems = [missionGuidePillEl, locationBannerEl, interactWrapEl, toastBarEl];
+  for (let i = 0; i < stackItems.length; i++) {
+    const el = stackItems[i];
+    if (el.classList.contains('hidden')) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    hasStack = true;
+    if (r.left < minLeft) minLeft = r.left;
+    if (r.right > maxRight) maxRight = r.right;
+    if (r.bottom > maxBottom) maxBottom = r.bottom;
+  }
+  giftSafeBounds.hasCenterStack = hasStack;
+  giftSafeBounds.centerLeft = minLeft;
+  giftSafeBounds.centerRight = maxRight;
+  giftSafeBounds.centerBottom = maxBottom;
+
+  const activeControls = !driveControlsEl.classList.contains('hidden')
+    ? driveControlsEl
+    : !walkControlsEl.classList.contains('hidden')
+      ? walkControlsEl
+      : null;
+  if (activeControls) {
+    const r = activeControls.getBoundingClientRect();
+    giftSafeBounds.controlsTop = r.height > 0 ? r.top : vh - (isMobile ? 190 : 136);
+  } else {
+    giftSafeBounds.controlsTop = vh - (isMobile ? 190 : 136);
+  }
+
+  if (!debugPerfHudEl.classList.contains('hidden')) {
+    const r = debugPerfHudEl.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      giftSafeBounds.hasDebugHud = true;
+      giftSafeBounds.debugLeft = r.left;
+      giftSafeBounds.debugRight = r.right;
+      giftSafeBounds.debugTop = r.top;
+      giftSafeBounds.debugBottom = r.bottom;
+    } else {
+      giftSafeBounds.hasDebugHud = false;
+    }
+  } else {
+    giftSafeBounds.hasDebugHud = false;
+  }
+}
+
+function syncInteractPrompt(hud: HudSnapshot | null): void {
+  if (!hud || !hud.activePrompt || hud.photoMode) {
+    interactWrapEl.classList.add('hidden');
+    return;
+  }
+  const suppressDuplicateGift =
+    hud.activePrompt.id === 'open_surprise_gift' &&
+    ((worldGiftBtnVisible && worldGiftBtnInRange) || isAnyModalOpen());
+  if (suppressDuplicateGift) {
+    interactWrapEl.classList.add('hidden');
+    return;
+  }
+  interactWrapEl.classList.remove('hidden');
+  const promptLabel = hud.activePrompt.label.startsWith(hud.activePrompt.icon)
+    ? hud.activePrompt.label
+    : `${hud.activePrompt.icon} ${hud.activePrompt.label}`;
+  interactTextEl.textContent = promptLabel;
+}
+
+function updateWorldGiftButton(proj: WorldButtonProjection | null): void {
+  latestGiftOverlay = proj;
+  const shouldShow =
+    Boolean(proj && proj.visible) &&
+    engine.started &&
+    !isAnyModalOpen() &&
+    !latestHud?.photoMode;
+
+  if (!shouldShow || !proj) {
+    if (worldGiftBtnVisible || !worldGiftBtn.classList.contains('hidden')) {
+      worldGiftBtn.classList.add('hidden');
+      const wasActiveGift = worldGiftBtnVisible && worldGiftBtnInRange;
+      worldGiftBtnVisible = false;
+      worldGiftBtnInRange = false;
+      lastGiftX = Number.NaN;
+      lastGiftY = Number.NaN;
+      if (wasActiveGift) {
+        syncInteractPrompt(latestHud);
+      }
+    }
+    return;
+  }
+
+  const ready = proj.inRange;
+  const label =
+    proj.label ||
+    (ready ? '✨ 打开神秘礼物' : `🎁 神秘礼盒 · ${Math.max(1, Math.round(proj.distanceM))}m`);
+
+  const stateChanged = !worldGiftBtnVisible || ready !== lastGiftReady || label !== lastGiftLabel;
+
+  if (ready !== lastGiftReady) {
+    worldGiftBtn.classList.toggle('is-ready', ready);
+    lastGiftReady = ready;
+  }
+  if (label !== lastGiftLabel) {
+    worldGiftBtn.textContent = label;
+    worldGiftBtn.setAttribute('aria-label', label);
+    lastGiftLabel = label;
+  }
+  if (!worldGiftBtnVisible) {
+    worldGiftBtn.classList.remove('hidden');
+  }
+
+  const prevVis = worldGiftBtnVisible;
+  const prevReady = worldGiftBtnInRange;
+  worldGiftBtnVisible = true;
+  worldGiftBtnInRange = ready;
+
+  if (prevVis !== worldGiftBtnVisible || prevReady !== worldGiftBtnInRange) {
+    syncInteractPrompt(latestHud);
+    updateGiftSafeBounds();
+  }
+
+  if (stateChanged) {
+    cachedGiftBtnW = worldGiftBtn.offsetWidth || (ready ? 162 : 146);
+    cachedGiftBtnH = worldGiftBtn.offsetHeight || (ready ? 40 : 30);
+  }
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const isMobile = vw <= 720;
+  const halfW = Math.max(54, (cachedGiftBtnW || (ready ? 162 : 146)) * 0.5);
+  const btnH = Math.max(28, cachedGiftBtnH || (ready ? 40 : 30));
+  const topPad = btnH + (ready ? 15 : 10); // 预留浮动画与顶部安全间距
+  const botPad = ready ? 18 : 16; // 预留底部小三角指针与安全间距
+
+  const safeX = Math.max(halfW + 10, Math.min(vw - halfW - 10, proj.x));
+
+  let minY = Math.max(isMobile ? 104 : 64, giftSafeBounds.topBarBottom + topPad);
+  if (
+    giftSafeBounds.hasCenterStack &&
+    safeX - halfW < giftSafeBounds.centerRight + 8 &&
+    safeX + halfW > giftSafeBounds.centerLeft - 8
+  ) {
+    minY = Math.max(minY, giftSafeBounds.centerBottom + topPad);
+  }
+  if (
+    giftSafeBounds.hasDebugHud &&
+    !isMobile &&
+    safeX - halfW < giftSafeBounds.debugRight + 10 &&
+    safeX + halfW > giftSafeBounds.debugLeft - 10
+  ) {
+    minY = Math.max(minY, giftSafeBounds.debugBottom + topPad);
+  }
+
+  let maxY = Math.min(vh - (isMobile ? 190 : 136), giftSafeBounds.controlsTop - botPad);
+  if (
+    giftSafeBounds.hasDebugHud &&
+    isMobile &&
+    safeX - halfW < giftSafeBounds.debugRight + 10 &&
+    safeX + halfW > giftSafeBounds.debugLeft - 10
+  ) {
+    maxY = Math.min(maxY, giftSafeBounds.debugTop - botPad);
+  }
+
+  const safeY =
+    minY <= maxY
+      ? Math.max(minY, Math.min(maxY, proj.y))
+      : Math.max(topPad + 4, Math.min(vh - botPad, proj.y));
+
+  const rx = Math.round(safeX);
+  const ry = Math.round(safeY);
+  if (rx !== lastGiftX || ry !== lastGiftY) {
+    lastGiftX = rx;
+    lastGiftY = ry;
+    worldGiftBtn.style.transform = `translate3d(${rx}px, ${ry}px, 0) translate(-50%, -100%)`;
+  }
 }
 
 // 键盘与触控混合输入源状态
@@ -214,6 +442,7 @@ let missionGuideCollapsed = false;
 
 const engine = new ChristmasNightEngine(sceneCanvas, windshieldOverlay, {
   onHudUpdate: (hud) => renderHud(hud),
+  onGiftOverlayFrame: (proj) => updateWorldGiftButton(proj),
   onLandmarkDiscovered: (lm, isAllDone) => {
     showToast(`✨ 已点亮「${lm.icon} ${lm.name}」！${lm.blessing}`);
     if (isAllDone) {
@@ -392,27 +621,39 @@ function renderHud(hud: HudSnapshot): void {
   wiperBtn.classList.toggle('active', hud.wiperOn);
   viewToggleBtn.textContent = hud.cockpitView ? '🪟 舱内' : '🎥 纯净';
 
-  // 区域提示横幅（位于 #top-center-stack 第一项）
+  // 区域提示横幅（位于 #top-center-stack，3.8s 后由引擎清空并平滑淡出）
   if (hud.activeZoneTitle) {
-    locationBannerEl.classList.remove('hidden');
-    locationTitleEl.textContent = hud.activeZoneTitle;
-    locationSubEl.textContent = hud.activeZoneSub || '';
-  } else {
-    locationBannerEl.classList.add('hidden');
+    const zoneKey = `${hud.activeZoneTitle}|${hud.activeZoneSub || ''}`;
+    window.clearTimeout(locationBannerHideTimer);
+    if (zoneKey !== lastZoneBannerKey || locationBannerEl.classList.contains('hidden')) {
+      lastZoneBannerKey = zoneKey;
+      locationTitleEl.textContent = hud.activeZoneTitle;
+      locationSubEl.textContent = hud.activeZoneSub || '';
+    }
+    locationBannerEl.classList.remove('hidden', 'fading');
+  } else if (
+    !locationBannerEl.classList.contains('hidden') &&
+    !locationBannerEl.classList.contains('fading')
+  ) {
+    lastZoneBannerKey = '';
+    locationBannerEl.classList.add('fading');
+    locationBannerHideTimer = window.setTimeout(() => {
+      locationBannerEl.classList.add('hidden');
+      locationBannerEl.classList.remove('fading');
+      updateGiftSafeBounds();
+    }, 380);
   }
 
-  // 统一场景互动提示按钮（地标 / 礼物领取 / 门前送礼 / 点亮巨树 / 篝火坐下）
-  if (hud.activePrompt && !hud.photoMode) {
-    interactWrapEl.classList.remove('hidden');
-    const promptLabel = hud.activePrompt.label.startsWith(hud.activePrompt.icon)
-      ? hud.activePrompt.label
-      : `${hud.activePrompt.icon} ${hud.activePrompt.label}`;
-    interactTextEl.textContent = promptLabel;
-  } else {
-    interactWrapEl.classList.add('hidden');
-  }
+  // 统一场景互动提示按钮（若礼盒 3D 高亮按钮已在屏幕内且可拆开，则隐藏顶部重复按钮）
+  syncInteractPrompt(hud);
 
   updateCompass(hud);
+  updateGiftSafeBounds();
+  if (hud.photoMode || isAnyModalOpen()) {
+    updateWorldGiftButton(null);
+  } else if (latestGiftOverlay === null && hud.giftOverlay) {
+    updateWorldGiftButton(hud.giftOverlay);
+  }
 }
 
 function renderMissionGuidePill(hud: HudSnapshot): void {
@@ -1005,6 +1246,19 @@ interactBtn.addEventListener('click', () => {
   interactBtn.blur();
 });
 
+worldGiftBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const opened = engine.triggerOpenSurpriseGift();
+  worldGiftBtn.blur();
+  if (opened) {
+    updateWorldGiftButton(null);
+  }
+});
+
+window.addEventListener('resize', () => {
+  updateGiftSafeBounds();
+});
+
 // 拍照模式控件
 photoFilterChips.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-filter]');
@@ -1036,6 +1290,7 @@ missionCollapseBtn.addEventListener('click', (e) => {
   } else {
     missionGuidePillEl.classList.toggle('is-collapsed', missionGuideCollapsed);
   }
+  updateGiftSafeBounds();
 });
 
 guideModalTabsEl.addEventListener('click', (e) => {
@@ -1206,10 +1461,10 @@ window.addEventListener('keydown', (e) => {
   } else if (code === 'KeyP') {
     enterPhotoModeFromUi();
   } else if (code === 'Space' || code === 'Enter') {
-    if (
-      !interactWrapEl.classList.contains('hidden') &&
-      document.activeElement?.tagName !== 'BUTTON'
-    ) {
+    const canTriggerPrompt =
+      !interactWrapEl.classList.contains('hidden') ||
+      (worldGiftBtnVisible && worldGiftBtnInRange);
+    if (canTriggerPrompt && document.activeElement?.tagName !== 'BUTTON') {
       e.preventDefault();
       engine.performActiveInteraction();
     }

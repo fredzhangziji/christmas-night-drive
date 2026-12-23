@@ -17,9 +17,9 @@ export function setShaderMobileMode(mobile: boolean): void {
  */
 const GLSL_NOISE_CORE = /* glsl */ `
 float p_hash21(vec2 p) {
-  p = fract(p * vec2(123.34, 456.21));
-  p += dot(p, p + 45.32);
-  return fract(p.x * p.y);
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z);
 }
 
 vec2 p_hash22(vec2 p) {
@@ -37,7 +37,7 @@ float p_hash31(vec3 p) {
 float p_vnoise2(vec2 p) {
   vec2 i = floor(p);
   vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   float a = p_hash21(i);
   float b = p_hash21(i + vec2(1.0, 0.0));
   float c = p_hash21(i + vec2(0.0, 1.0));
@@ -48,7 +48,7 @@ float p_vnoise2(vec2 p) {
 float p_vnoise3(vec3 p) {
   vec3 i = floor(p);
   vec3 f = fract(p);
-  vec3 u = f * f * (3.0 - 2.0 * f);
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
   float n000 = p_hash31(i + vec3(0.0, 0.0, 0.0));
   float n100 = p_hash31(i + vec3(1.0, 0.0, 0.0));
   float n010 = p_hash31(i + vec3(0.0, 1.0, 0.0));
@@ -67,7 +67,7 @@ float p_vnoise3(vec3 p) {
 float p_fbm2(vec2 p) {
   float sum = 0.0;
   float amp = 0.52;
-  mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
+  mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
   for (int i = 0; i < 3; i++) {
     sum += amp * p_vnoise2(p);
     p = rot * p * 2.04 + vec2(17.1, 31.7);
@@ -126,32 +126,84 @@ export function createProceduralSnowMaterial(
         varying vec3 vSnowWorldNormal;
         ${GLSL_NOISE_CORE}
 
-        // 风蚀雪丘（Sastrugi）与细粉雪高度场（世界空间 XZ + 域扭曲，彻底消除平铺与平行条纹）
-        float p_snowHeight(vec2 xz, float detailFade) {
-          vec2 windFrame = vec2(xz.x * 0.82 + xz.y * 0.57, -xz.x * 0.57 + xz.y * 0.82);
-          vec2 warp = vec2(
-            p_vnoise2(xz * 0.072 + vec2(4.1, -2.7)) - 0.5,
-            p_vnoise2(xz * 0.072 + vec2(-6.3, 8.4)) - 0.5
-          );
-          vec2 wf = windFrame + warp * vec2(2.6, 1.9);
-          float drift = p_vnoise2(wf * vec2(0.052, 0.078)) * 0.58;
-          float rippleRaw = p_vnoise2(wf * vec2(0.22, 0.56) + vec2(drift * 1.55, warp.x * 0.85));
-          float sastrugi = 1.0 - abs(rippleRaw * 2.0 - 1.0);
-          sastrugi = sastrugi * sastrugi * 0.24;
-          float hiOctaves = 0.07;
-          if (detailFade > 0.005) {
-            float fineWave = p_vnoise2(wf * vec2(0.74, 1.52)) * 0.10;
-            float powder = p_vnoise2(xz * 5.2) * 0.04;
-            hiOctaves = mix(0.07, fineWave + powder, detailFade);
-          }
-          return drift + sastrugi + hiOctaves;
+        // C2 连续无方格 2D Simplex 噪声 + 解析梯度（vec3(value, d/dx, d/dy)，彻底消除方格晶格接缝与有限差分截断块感）
+        vec2 p_simplexGrad2(vec2 id) {
+          float ang = p_hash21(id) * 6.2831853;
+          return vec2(cos(ang), sin(ang));
         }
 
-        // 近距细腻粉雪结晶微表面高度场（高频低幅，赋予精致粉雪质感，避免颗粒粗糙结块）
-        float p_snowMicroGrain(vec2 xz) {
-          float g1 = p_vnoise2(xz * 26.0 + vec2(3.7, -8.2));
-          float g2 = p_vnoise2(xz * 54.0 + vec2(-11.4, 5.9));
-          return g1 * 0.56 + g2 * 0.44;
+        vec3 p_snoise2d(vec2 p) {
+          const float K1 = 0.366025404; // (sqrt(3) - 1) / 2
+          const float K2 = 0.211324865; // (3 - sqrt(3)) / 6
+          vec2 i = floor(p + (p.x + p.y) * K1);
+          vec2 a = p - i + (i.x + i.y) * K2;
+          float m = step(a.y, a.x);
+          vec2 o = vec2(m, 1.0 - m);
+          vec2 b = a - o + K2;
+          vec2 c = a - 1.0 + 2.0 * K2;
+
+          vec3 h = max(0.5 - vec3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
+          vec3 h2 = h * h;
+          vec3 h3 = h2 * h;
+          vec3 h4 = h2 * h2;
+
+          vec2 ga = p_simplexGrad2(i);
+          vec2 gb = p_simplexGrad2(i + o);
+          vec2 gc = p_simplexGrad2(i + 1.0);
+
+          float va = dot(ga, a);
+          float vb = dot(gb, b);
+          float vc = dot(gc, c);
+
+          float val = dot(h4, vec3(va, vb, vc));
+          vec2 grad =
+            (h4.x * ga - 8.0 * h3.x * va * a) +
+            (h4.y * gb - 8.0 * h3.y * vb * b) +
+            (h4.z * gc - 8.0 * h3.z * vc * c);
+          return vec3(val, grad) * 70.0;
+        }
+
+        // 风蚀雪丘（Sastrugi）与柔粉雪解析高度/梯度场（返回 vec3(height, dHdx, dHdz)，全三角 Simplex 无方格、无硬截断）
+        vec3 p_snowField(vec2 xz, float detailFade) {
+          mat2 rotA = mat2(0.8, -0.6, 0.6, 0.8);
+          mat2 rotB = mat2(0.5403, -0.8415, 0.8415, 0.5403);
+          vec2 p0 = rotA * xz;
+
+          vec2 dScale = vec2(0.052, 0.074);
+          vec3 dN = p_snoise2d(p0 * dScale + vec2(3.7, -5.2));
+          float drift = clamp(0.5 + dN.x * 0.65, 0.0, 1.0) * 0.56;
+          vec2 grad = ((dN.yz * dScale) * rotA) * 0.36;
+
+          vec2 rScale = vec2(0.18, 0.34);
+          vec2 rIn = rotB * (p0 * rScale + vec2(dN.x * 0.72, -dN.x * 0.38)) + vec2(11.4, -7.8);
+          vec3 rN = p_snoise2d(rIn);
+          float rNorm = clamp(rN.x * 1.15, -1.0, 1.0);
+          float rRoot = sqrt(rNorm * rNorm + 0.09);
+          float k = 1.0 - rRoot;
+          float sastrugi = k * k * 0.34;
+          float dk = (-2.0 * k * rNorm / rRoot) * 0.39;
+          vec2 rGrad = (((rN.yz * rotB) * rScale) * rotA) * dk;
+          grad += rGrad;
+
+          float fineVal = 0.075;
+          if (detailFade > 0.005) {
+            vec2 p1 = rotB * xz;
+            vec3 fN = p_snoise2d(p1 * 0.68 + vec2(-13.7, 9.2));
+            fineVal = mix(0.075, clamp(0.5 + fN.x * 0.65, 0.0, 1.0) * 0.14, detailFade);
+            grad += ((fN.yz * rotB) * 0.68) * (0.048 * detailFade);
+          }
+
+          return vec3(drift + sastrugi + fineVal, grad);
+        }
+
+        // 近距细腻粉雪微晶解析梯度（双层无理角旋转 2D Simplex + 平滑有理压缩，彻底根除火光下斜方格块感）
+        vec2 p_snowMicroGrad(vec2 xz) {
+          mat2 rotA = mat2(0.8, -0.6, 0.6, 0.8);
+          mat2 rotB = mat2(0.5403, -0.8415, 0.8415, 0.5403);
+          vec2 g1 = p_snoise2d(rotA * xz * 6.2 + vec2(3.7, -8.2)).yz * rotA;
+          vec2 g2 = p_snoise2d(rotB * xz * 13.8 + vec2(-11.4, 5.9)).yz * rotB;
+          vec2 g = (g1 * 0.58 + g2 * 0.42) * 0.36;
+          return g / (1.0 + length(g) * 0.75);
         }`,
       )
       .replace(
@@ -170,7 +222,8 @@ export function createProceduralSnowMaterial(
         // 陡立/垂直屋檐雪唇门控（pSnowW.y < 0.35 时完全平滑，彻底杜绝 2D XZ 噪声在立面拉出竖条纹！）
         float pSnowUpGate = smoothstep(0.35, 0.80, pSnowW.y);
         float pSnowMacro = p_fbm2(pSnowXZ * 0.042);
-        float pSnowH0 = p_snowHeight(pSnowXZ, pSnowDetailFade);
+        vec3 pSnowField = p_snowField(pSnowXZ, pSnowDetailFade);
+        float pSnowH0 = pSnowField.x;
         float pSnow3DSoft = 0.5;
         if (pSnowUpGate < 0.99 && pSnowCamDist < pSnowDetailMax) {
           pSnow3DSoft = mix(0.5, p_vnoise3(vSnowWorldPos * 2.4), pSnowDetailFade);
@@ -195,36 +248,30 @@ export function createProceduralSnowMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 世界空间有限差分计算风蚀雪波法线扰动（移动端 14m / 桌面端 24m 平滑归零并提前退出）
+        // 解析 2D Simplex 风蚀雪波法线扰动（移动端 14m / 桌面端 24m 平滑归零，零有限差分且平滑有理压缩无硬截断！）
         float pSnowNormalMax = mix(24.0, 14.0, uMobileMode);
         if (pSnowCamDist < pSnowNormalMax && pSnowUpGate > 0.01) {
           float pSnowBumpFade = (1.0 - smoothstep(pSnowNormalMax * 0.45, pSnowNormalMax, pSnowCamDist)) * pSnowUpGate;
           if (pSnowBumpFade > 0.005) {
-            float pEps = 0.09;
-            float pHx = p_snowHeight(pSnowXZ + vec2(pEps, 0.0), pSnowDetailFade);
-            float pHz = p_snowHeight(pSnowXZ + vec2(0.0, pEps), pSnowDetailFade);
-            vec3 pWorldGrad = vec3((pHx - pSnowH0) / pEps, 0.0, (pHz - pSnowH0) / pEps);
+            vec3 pWorldGrad = vec3(pSnowField.y, 0.0, pSnowField.z);
             pWorldGrad -= pSnowW * dot(pWorldGrad, pSnowW);
             float pGradLen = length(pWorldGrad);
-            if (pGradLen > 0.75) pWorldGrad *= 0.75 / pGradLen;
+            pWorldGrad /= (1.0 + pGradLen * 1.25);
             vec3 pViewBump = (viewMatrix * vec4(pWorldGrad, 0.0)).xyz;
-            normal = normalize(normal - pViewBump * (0.19 * pSnowBumpFade));
+            float pMacroBumpAmp = mix(0.22, 0.16, uMobileMode);
+            normal = normalize(normal - pViewBump * (pMacroBumpAmp * pSnowBumpFade));
           }
-          // 近距细腻高频粉雪晶粒微法线（移动端 12m / 桌面端 20m 平滑衰减且提前退出）
+          // 近距丝绒感高频粉雪晶粒微法线（2D Simplex 解析梯度 + 平滑有理压缩，移动端 12m / 桌面端 20m 提前退出）
           float pMicroMax = mix(20.0, 12.0, uMobileMode);
           if (pSnowCamDist < pMicroMax) {
             float pMicroFade = (1.0 - smoothstep(pMicroMax * 0.32, pMicroMax, pSnowCamDist)) * pSnowUpGate;
             if (pMicroFade > 0.005) {
-              float pMEps = 0.009;
-              float pM0 = p_snowMicroGrain(pSnowXZ);
-              float pMx = p_snowMicroGrain(pSnowXZ + vec2(pMEps, 0.0));
-              float pMz = p_snowMicroGrain(pSnowXZ + vec2(0.0, pMEps));
-              vec3 pMGrad = vec3((pMx - pM0) / pMEps, 0.0, (pMz - pM0) / pMEps);
+              vec2 pMG2 = p_snowMicroGrad(pSnowXZ);
+              vec3 pMGrad = vec3(pMG2.x, 0.0, pMG2.y);
               pMGrad -= pSnowW * dot(pMGrad, pSnowW);
-              float pMLen = length(pMGrad);
-              if (pMLen > 0.85) pMGrad *= 0.85 / pMLen;
               vec3 pMViewBump = (viewMatrix * vec4(pMGrad, 0.0)).xyz;
-              normal = normalize(normal - pMViewBump * (0.042 * pMicroFade));
+              float pMicroStrength = mix(0.030, 0.018, uMobileMode);
+              normal = normalize(normal - pMViewBump * (pMicroStrength * pMicroFade));
             }
           }
         }`,
@@ -237,7 +284,8 @@ export function createProceduralSnowMaterial(
           float pGlintRange = smoothstep(1.0, 3.6, pSnowCamDist) * (1.0 - smoothstep(pSnowDetailMax * 0.55, pSnowDetailMax, pSnowCamDist));
           float pGlintUp = smoothstep(0.52, 0.92, pSnowW.y);
           if (pGlintRange * pGlintUp > 0.005) {
-            vec3 pCellCoord = vSnowWorldPos * 28.0 + pSnowViewDir * 0.35;
+            vec2 pRotXZ = mat2(0.8, -0.6, 0.6, 0.8) * vSnowWorldPos.xz;
+            vec3 pCellCoord = vec3(pRotXZ.x, vSnowWorldPos.y, pRotXZ.y) * 28.0 + pSnowViewDir * 0.35;
             vec3 pCellId = floor(pCellCoord);
             vec3 pCellLocal = fract(pCellCoord) - 0.5;
             float pSeed = p_hash31(pCellId);
@@ -273,7 +321,7 @@ export function createProceduralSnowMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-snow-v4';
+  mat.customProgramCacheKey = () => 'procedural-snow-v6';
   return mat;
 }
 

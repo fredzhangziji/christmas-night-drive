@@ -34,6 +34,16 @@ export interface ActivityPrompt {
   targetId?: string;
 }
 
+export interface WorldButtonProjection {
+  visible: boolean;
+  x: number;
+  y: number;
+  inRange: boolean;
+  distanceM: number;
+  label: string;
+  actionId: 'open_surprise_gift';
+}
+
 export interface DebugPerfStats {
   fps: number;
   minFps?: number;
@@ -133,6 +143,7 @@ export interface HudSnapshot {
   snowmenCount: number;
   gingerbreadUnboxed: boolean;
   activePrompt: ActivityPrompt | null;
+  giftOverlay: WorldButtonProjection | null;
   activeGuide: ActiveQuestGuide | null;
   quests: QuestChecklistItem[];
   pinnedTargetId: string | null;
