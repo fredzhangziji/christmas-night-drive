@@ -130,7 +130,19 @@ const finalePostcardBtn = $<HTMLButtonElement>('finale-postcard-btn');
 const finaleShareBtn = $<HTMLButtonElement>('finale-share-btn');
 const closeFinaleBtn = $<HTMLButtonElement>('close-finale');
 
-const ALL_MODALS = [landmarksModal, settingsModal, shareModal, postcardModal, finaleModal];
+const gingerbreadModal = $<HTMLDivElement>('gingerbread-modal');
+const closeGingerbreadBtn = $<HTMLButtonElement>('close-gingerbread');
+const gingerbreadPhotoBtn = $<HTMLButtonElement>('gingerbread-photo-btn');
+const gingerbreadContinueBtn = $<HTMLButtonElement>('gingerbread-continue-btn');
+
+const ALL_MODALS = [
+  landmarksModal,
+  settingsModal,
+  shareModal,
+  postcardModal,
+  finaleModal,
+  gingerbreadModal,
+];
 
 // 读取本地保存的昵称
 const savedNick = localStorage.getItem('xmas_drive_nickname') || '';
@@ -188,6 +200,7 @@ const joyState = {
 };
 let touchSprintOn = false;
 let latestHud: HudSnapshot | null = null;
+let gingerbreadModalShown = false;
 
 const engine = new ChristmasNightEngine(sceneCanvas, windshieldOverlay, {
   onHudUpdate: (hud) => renderHud(hud),
@@ -200,6 +213,15 @@ const engine = new ChristmasNightEngine(sceneCanvas, windshieldOverlay, {
     }
   },
   onToast: (msg) => showToast(msg),
+  onGingerbreadUnboxed: () => {
+    if (gingerbreadModalShown) return;
+    gingerbreadModalShown = true;
+    window.setTimeout(() => {
+      if (!latestHud?.photoMode) {
+        gingerbreadModal.classList.remove('hidden');
+      }
+    }, 1000);
+  },
 });
 
 if (initialShareBlessing) {
@@ -584,6 +606,8 @@ async function captureLivePostcard(
   }
 
   try {
+    // preserveDrawingBuffer: false 下必须在同步绘制 sceneCanvas 前立即渲染一帧，避免 WebGL 缓冲区被清空
+    engine.renderSyncForCapture();
     latestPostcardUrl = await generateChristmasPostcard({
       sceneCanvas,
       locationTitle: zone.title,
@@ -873,6 +897,14 @@ finalePostcardBtn.addEventListener('click', () => {
 finaleShareBtn.addEventListener('click', () => {
   finaleModal.classList.add('hidden');
   openShareModal();
+});
+
+closeGingerbreadBtn.addEventListener('click', () => gingerbreadModal.classList.add('hidden'));
+gingerbreadContinueBtn.addEventListener('click', () => gingerbreadModal.classList.add('hidden'));
+gingerbreadPhotoBtn.addEventListener('click', () => {
+  gingerbreadModal.classList.add('hidden');
+  resetTouchControls();
+  engine.enterPhotoModeAtGingerbread();
 });
 
 // 点击遮罩空白关闭弹窗

@@ -26,7 +26,9 @@ export interface ActivityPrompt {
     | 'sit_campfire'
     | 'light_tree'
     | 'build_snowman'
-    | 'snow_angel';
+    | 'snow_angel'
+    | 'open_surprise_gift'
+    | 'greet_gingerbread';
   label: string;
   icon: string;
   targetId?: string;
@@ -103,6 +105,7 @@ export interface HudSnapshot {
   photoMode: boolean;
   photoFilter: PhotoFilter;
   snowmenCount: number;
+  gingerbreadUnboxed: boolean;
   activePrompt: ActivityPrompt | null;
   debugStats: DebugPerfStats | null;
 }

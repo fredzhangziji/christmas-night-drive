@@ -2,7 +2,13 @@ import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { ActivityPrompt, PlayMode } from '../types';
 import {
+  CABIN_POS,
+  CAMPFIRE_POS,
   CollisionWorld,
+  GIFT_PICKUP_POS,
+  SQUARE_POS,
+  SURPRISE_GIFT_POS,
+  TREE_SWITCH_POS,
   getTerrainHeight,
   isInsideCabin,
   isOnFrozenLake,
@@ -10,6 +16,7 @@ import {
 } from '../world/terrain';
 import { HOUSE_DOORS } from '../world/town';
 import { createGlowTexture, createSoftMistTexture } from '../world/textures';
+import { createJellycatGingerbreadMan, type GingerbreadPlushRig } from '../world/gingerbread';
 
 export interface ActivityCallbacks {
   onToast: (msg: string) => void;
@@ -21,6 +28,8 @@ export interface ActivityCallbacks {
   onSnowBuild: (kind: 'snowman' | 'angel', count: number) => void;
   onSnowballThrow: () => void;
   onSnowballHit: () => void;
+  onGingerbreadUnboxed?: () => void;
+  onGingerbreadGreet?: () => void;
 }
 
 export interface ActivitiesState {
@@ -34,17 +43,17 @@ export interface ActivitiesState {
   sittingCampfire: boolean;
   snowmenCount: number;
   midnightWaveProgress: number;
+  gingerbreadUnboxed: boolean;
 }
 
 const COUNTDOWN_TOTAL_REAL_SEC = 720; // 12 分钟真实时间 = 游戏内 23:40 -> 00:00 (20 分钟)
-const GIFT_PICKUP_POS = { x: 5.2, z: 56.8 } as const;
-const TREE_SWITCH_POS = { x: 4.4, z: 62.6 } as const;
-const CAMPFIRE_POS = { x: 92, z: 10 } as const;
 const MAX_SNOWMEN = 8;
 const MAX_SNOW_ANGELS = 10;
 const SNOWBALL_POOL_SIZE = 12;
 const SNOWBALL_GRAVITY = -14;
 const POWDER_PARTICLE_COUNT = 64;
+const CONFETTI_PARTICLE_COUNT = 48;
+const UNBOX_ANIM_DURATION = 1.4;
 
 function toColoredGeo(
   raw: THREE.BufferGeometry,
@@ -98,14 +107,12 @@ function createSnowAngelTexture(): THREE.CanvasTexture {
     ctx.clearRect(0, 0, size, size);
 
     const drawHollow = (drawPath: () => void) => {
-      // 外圈被扫起的浅亮微雪脊
       ctx.save();
       ctx.filter = 'blur(5px)';
       ctx.strokeStyle = 'rgba(232, 244, 255, 0.34)';
       ctx.lineWidth = 10;
       drawPath();
       ctx.stroke();
-      // 内凹柔和月影浅蓝压痕
       ctx.filter = 'blur(3px)';
       ctx.fillStyle = 'rgba(26, 46, 76, 0.56)';
       drawPath();
@@ -113,7 +120,6 @@ function createSnowAngelTexture(): THREE.CanvasTexture {
       ctx.restore();
     };
 
-    // 1) 双翼扫雪弧扇（左右对称扇形羽弧）
     for (const s of [-1, 1]) {
       drawHollow(() => {
         ctx.beginPath();
@@ -124,7 +130,6 @@ function createSnowAngelTexture(): THREE.CanvasTexture {
       });
     }
 
-    // 2) 下半身双腿摆动形成的三角形天使雪裙
     drawHollow(() => {
       ctx.beginPath();
       ctx.moveTo(116, 126);
@@ -134,13 +139,11 @@ function createSnowAngelTexture(): THREE.CanvasTexture {
       ctx.closePath();
     });
 
-    // 3) 躯干中心凹痕
     drawHollow(() => {
       ctx.beginPath();
       ctx.ellipse(128, 108, 18, 30, 0, 0, Math.PI * 2);
     });
 
-    // 4) 头部圆印
     drawHollow(() => {
       ctx.beginPath();
       ctx.arc(128, 56, 21, 0, Math.PI * 2);
@@ -164,17 +167,14 @@ function buildGiftBoxGeometry(
 ): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
 
-  // 礼盒主体
   const box = new THREE.BoxGeometry(w, h, d);
   box.translate(0, h * 0.5, 0);
   parts.push(toColoredGeo(box, wrapHex));
 
-  // 微微凸起的礼盒顶盖
   const lid = new THREE.BoxGeometry(w + 0.03, Math.min(0.11, h * 0.24), d + 0.03);
   lid.translate(0, h - Math.min(0.11, h * 0.24) * 0.42, 0);
   parts.push(toColoredGeo(lid, wrapHex));
 
-  // 十字缎带
   const rw = Math.max(0.06, Math.min(w, d) * 0.16);
   const ribX = new THREE.BoxGeometry(w + 0.045, h + 0.025, rw);
   ribX.translate(0, h * 0.5 + 0.008, 0);
@@ -184,7 +184,6 @@ function buildGiftBoxGeometry(
   ribZ.translate(0, h * 0.5 + 0.008, 0);
   parts.push(toColoredGeo(ribZ, ribbonHex));
 
-  // 顶部立体蝴蝶结双环 + 中心结
   for (const s of [-1, 1]) {
     const loop = new THREE.TorusGeometry(rw * 0.85, rw * 0.24, 6, 10);
     loop.rotateY(s * 0.35);
@@ -200,6 +199,156 @@ function buildGiftBoxGeometry(
 }
 
 /**
+ * 构建中空豪华大号红丝绒圣诞神秘礼盒主体（0.94 × 0.74 × 0.94）+ 可分离铰链礼盒盖（带饱满金色蝴蝶结）
+ */
+function buildHeroSurpriseBoxParts(): {
+  baseGeo: THREE.BufferGeometry;
+  cushionGeo: THREE.BufferGeometry;
+  lidGeo: THREE.BufferGeometry;
+} {
+  const w = 0.94;
+  const h = 0.74;
+  const d = 0.94;
+  const wall = 0.062;
+  const velvetHex = 0xb81828;
+  const velvetInnerHex = 0xe8d5b0;
+  const goldHex = 0xf0c65a;
+  const goldDeepHex = 0xd9a43c;
+
+  // 1) 中空礼盒底座与四面丝绒厚壁 + 暖金内衬 + 外部十字丝绸金缎带
+  const baseParts: THREE.BufferGeometry[] = [];
+
+  const floor = new THREE.BoxGeometry(w, 0.07, d);
+  floor.translate(0, 0.035, 0);
+  baseParts.push(toColoredGeo(floor, velvetHex));
+
+  // 四面外墙
+  const frontWall = new THREE.BoxGeometry(w, h, wall);
+  frontWall.translate(0, h * 0.5, d * 0.5 - wall * 0.5);
+  baseParts.push(toColoredGeo(frontWall, velvetHex));
+
+  const backWall = new THREE.BoxGeometry(w, h, wall);
+  backWall.translate(0, h * 0.5, -d * 0.5 + wall * 0.5);
+  baseParts.push(toColoredGeo(backWall, velvetHex));
+
+  const leftWall = new THREE.BoxGeometry(wall, h, d - wall * 2);
+  leftWall.translate(-w * 0.5 + wall * 0.5, h * 0.5, 0);
+  baseParts.push(toColoredGeo(leftWall, velvetHex));
+
+  const rightWall = new THREE.BoxGeometry(wall, h, d - wall * 2);
+  rightWall.translate(w * 0.5 - wall * 0.5, h * 0.5, 0);
+  baseParts.push(toColoredGeo(rightWall, velvetHex));
+
+  // 内壁暖香槟金丝绸内衬薄板（开盒后层次丰富精致）
+  const innerSize = w - wall * 2 - 0.008;
+  const innerFloor = new THREE.BoxGeometry(innerSize, 0.02, innerSize);
+  innerFloor.translate(0, 0.08, 0);
+  baseParts.push(toColoredGeo(innerFloor, velvetInnerHex));
+
+  for (const s of [-1, 1]) {
+    const linZ = new THREE.BoxGeometry(innerSize, h - 0.1, 0.014);
+    linZ.translate(0, h * 0.5 + 0.02, s * (innerSize * 0.5 - 0.006));
+    baseParts.push(toColoredGeo(linZ, velvetInnerHex));
+
+    const linX = new THREE.BoxGeometry(0.014, h - 0.1, innerSize);
+    linX.translate(s * (innerSize * 0.5 - 0.006), h * 0.5 + 0.02, 0);
+    baseParts.push(toColoredGeo(linX, velvetInnerHex));
+  }
+
+  // 外壁四面十字缎带 + 盒口金色滚边
+  const ribW = 0.155;
+  const ribThick = 0.022;
+  for (const s of [-1, 1]) {
+    const rFB = new THREE.BoxGeometry(ribW, h + 0.006, ribThick);
+    rFB.translate(0, h * 0.5, s * (d * 0.5 + ribThick * 0.35));
+    baseParts.push(toColoredGeo(rFB, goldHex));
+
+    const rLR = new THREE.BoxGeometry(ribThick, h + 0.006, ribW);
+    rLR.translate(s * (w * 0.5 + ribThick * 0.35), h * 0.5, 0);
+    baseParts.push(toColoredGeo(rLR, goldHex));
+  }
+  // 盒口精致金镶边
+  for (const s of [-1, 1]) {
+    const trimZ = new THREE.BoxGeometry(w + 0.014, 0.024, 0.024);
+    trimZ.translate(0, h - 0.01, s * (d * 0.5 - 0.012));
+    baseParts.push(toColoredGeo(trimZ, goldDeepHex));
+
+    const trimX = new THREE.BoxGeometry(0.024, 0.024, d + 0.014);
+    trimX.translate(s * (w * 0.5 - 0.012), h - 0.01, 0);
+    baseParts.push(toColoredGeo(trimX, goldDeepHex));
+  }
+
+  // 2) 盒内蓬松香槟奶油雪梨纸托垫（严格收于内壁 0.40m 以内，随拆盒轻柔承托姜饼人玩偶脚底，零穿模零悬空）
+  const cushionParts: THREE.BufferGeometry[] = [];
+  const mainPad = new THREE.CylinderGeometry(0.34, 0.36, 0.24, 16);
+  mainPad.translate(0, -0.12, 0);
+  cushionParts.push(toColoredGeo(mainPad, 0xf2e4c8));
+
+  for (let i = 0; i < 8; i++) {
+    const ang = (i / 8) * Math.PI * 2;
+    const puff = new THREE.SphereGeometry(0.115, 9, 7);
+    puff.scale(1.12, 0.62, 0.88);
+    puff.translate(Math.cos(ang) * 0.24, -0.035 + (i % 2) * 0.022, Math.sin(ang) * 0.24);
+    cushionParts.push(toColoredGeo(puff, i % 2 === 0 ? 0xf8eed9 : 0xebd8b4));
+  }
+
+  // 3) 可分离铰链礼盒盖（枢轴在后沿 z = 0，盖体向前延伸至 z = +0.98，带饱满立体金蝴蝶结）
+  const lidParts: THREE.BufferGeometry[] = [];
+  const lidW = w + 0.06;
+  const lidH = 0.145;
+  const lidD = d + 0.06;
+  const lidCenterZ = lidD * 0.5 - 0.01;
+
+  const lidCap = new THREE.BoxGeometry(lidW, lidH, lidD);
+  lidCap.translate(0, lidH * 0.5 - 0.03, lidCenterZ);
+  lidParts.push(toColoredGeo(lidCap, 0xc41c2c));
+
+  // 盒盖十字金缎带
+  const lidRibX = new THREE.BoxGeometry(lidW + 0.022, lidH + 0.016, ribW);
+  lidRibX.translate(0, lidH * 0.5 - 0.026, lidCenterZ);
+  lidParts.push(toColoredGeo(lidRibX, goldHex));
+
+  const lidRibZ = new THREE.BoxGeometry(ribW, lidH + 0.016, lidD + 0.022);
+  lidRibZ.translate(0, lidH * 0.5 - 0.026, lidCenterZ);
+  lidParts.push(toColoredGeo(lidRibZ, goldHex));
+
+  // 盒顶四瓣饱满绸缎金色大蝴蝶结 + 飘逸丝带尾 + 中央圆结
+  const bowBaseY = lidH - 0.02;
+  const loopAngles = [0.22, Math.PI - 0.22, -0.58, Math.PI + 0.58];
+  for (let i = 0; i < loopAngles.length; i++) {
+    const ang = loopAngles[i];
+    const loop = new THREE.TorusGeometry(0.145, 0.042, 8, 16);
+    loop.scale(1.18, 0.78, 0.72);
+    loop.rotateZ(0.42);
+    loop.rotateY(ang);
+    loop.translate(
+      Math.cos(ang) * 0.14,
+      bowBaseY + 0.095 + (i >= 2 ? 0.015 : 0),
+      lidCenterZ - Math.sin(ang) * 0.14,
+    );
+    lidParts.push(toColoredGeo(loop, i % 2 === 0 ? goldHex : 0xf6d374));
+  }
+  // 两条俏皮弯翘丝带尾
+  for (const s of [-1, 1]) {
+    const tail = new THREE.BoxGeometry(0.11, 0.022, 0.28);
+    tail.rotateY(s * 0.45);
+    tail.rotateX(0.18);
+    tail.translate(s * 0.14, bowBaseY + 0.032, lidCenterZ + 0.18);
+    lidParts.push(toColoredGeo(tail, goldDeepHex));
+  }
+  const knot = new THREE.SphereGeometry(0.068, 10, 8);
+  knot.scale(1.08, 0.92, 1.08);
+  knot.translate(0, bowBaseY + 0.062, lidCenterZ);
+  lidParts.push(toColoredGeo(knot, 0xf7d87c));
+
+  return {
+    baseGeo: mergeStrict(baseParts),
+    cushionGeo: mergeStrict(cushionParts),
+    lidGeo: mergeStrict(lidParts),
+  };
+}
+
+/**
  * 构建 3 层可爱圣诞雪人（雪球、煤块眼纽扣、胡萝卜鼻、深红围巾、树枝双臂、红色绒球冬帽，底面 y=0）
  */
 function buildSnowmanGeometry(): THREE.BufferGeometry {
@@ -210,7 +359,6 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
     col.lerp(new THREE.Color(0xbdcde0), shadowT * 0.32);
   };
 
-  // 下、中、头三层雪球
   const bot = new THREE.SphereGeometry(0.48, 14, 10);
   bot.scale(1.04, 0.92, 1.04);
   bot.translate(0, 0.39, 0);
@@ -225,7 +373,6 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
   head.translate(0, 1.44, 0);
   parts.push(toColoredGeo(head, snowHex, shadeSnow));
 
-  // 煤块眼睛与微笑小石子 + 胸口三颗煤块纽扣
   const coalHex = 0x191c22;
   for (const sx of [-0.082, 0.082]) {
     const eye = new THREE.SphereGeometry(0.028, 7, 6);
@@ -244,13 +391,11 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
     parts.push(toColoredGeo(btn, coalHex));
   }
 
-  // 鲜亮橙色胡萝卜鼻子（朝 +Z）
   const carrot = new THREE.ConeGeometry(0.038, 0.24, 8);
   carrot.rotateX(Math.PI / 2);
   carrot.translate(0, 1.43, 0.31);
   parts.push(toColoredGeo(carrot, 0xeb6b1c));
 
-  // 温暖深红冬围巾 + 胸前飘带
   const scarfHex = 0xb8222a;
   const scarfRing = new THREE.TorusGeometry(0.215, 0.056, 8, 16);
   scarfRing.rotateX(Math.PI / 2);
@@ -263,7 +408,6 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
   scarfTail.translate(0.16, 1.07, 0.26);
   parts.push(toColoredGeo(scarfTail, scarfHex));
 
-  // 树枝双臂 + 分叉小枝
   const twigHex = 0x4c3422;
   for (const s of [-1, 1]) {
     const arm = new THREE.CylinderGeometry(0.016, 0.024, 0.62, 6);
@@ -277,7 +421,6 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
     parts.push(toColoredGeo(fork, twigHex));
   }
 
-  // 圣诞红针织绒球帽
   const hatBrim = new THREE.TorusGeometry(0.205, 0.042, 7, 14);
   hatBrim.rotateX(Math.PI / 2);
   hatBrim.translate(0, 1.61, 0);
@@ -332,13 +475,22 @@ interface PowderParticle {
   life: number;
 }
 
+interface ConfettiParticle {
+  active: boolean;
+  pos: THREE.Vector3;
+  vel: THREE.Vector3;
+  age: number;
+  life: number;
+}
+
 /**
  * 圣诞雪夜全交互玩法系统：
  * A) 23:40 -> 00:00 零点倒计时主线与时间节点引导
- * B) 圣诞广场 4 份礼物领取与木屋门口派送任务（基于 HOUSE_DOORS）
- * C) 圣诞巨树木制拉闸开关
- * D) 林间篝火坐下烤火听吉他模式
- * E) 雪地互动（堆雪人、印雪天使、真实重力丢雪球 + 飞雪粉尘爆散）
+ * B) 圣诞广场神秘红金大礼盒拆箱 + 3D Jellycat 姜饼人毛绒玩偶互动
+ * C) 圣诞广场 4 份礼物领取与木屋门口派送任务（基于 HOUSE_DOORS）
+ * D) 圣诞巨树木制拉闸开关
+ * E) 林间篝火坐下烤火听吉他模式
+ * F) 雪地互动（堆雪人、印雪天使、真实重力丢雪球 + 飞雪粉尘爆散）
  */
 export class ActivitiesSystem {
   readonly group = new THREE.Group();
@@ -355,7 +507,23 @@ export class ActivitiesSystem {
   private toast2350Fired = false;
   private toast2357Fired = false;
 
-  // B) 礼物任务状态与模型
+  // B) 神秘圣诞礼盒 & 3D Jellycat 姜饼人玩偶
+  private gingerbreadUnboxed = false;
+  private unboxProgress = 0;
+  private gingerbreadExcitedTimer = 0;
+  private surpriseGiftGroup = new THREE.Group();
+  private surpriseLidPivot = new THREE.Group();
+  private surpriseCushionMesh!: THREE.Mesh;
+  private surpriseBeaconRing!: THREE.Mesh;
+  private surpriseBeaconSprite!: THREE.Sprite;
+  private surpriseAccentLight!: THREE.PointLight;
+  private gingerbreadRig!: GingerbreadPlushRig;
+  private confettiParticles: ConfettiParticle[] = [];
+  private confettiPositions!: Float32Array;
+  private confettiPoints!: THREE.Points;
+  private confettiNextCursor = 0;
+
+  // C) 礼物任务状态与模型
   private readonly giftsTotal: number;
   private giftsPickedUp = false;
   private giftsCarried = 0;
@@ -366,17 +534,17 @@ export class ActivitiesSystem {
   private giftBeaconRing!: THREE.Mesh;
   private doorstepMarkers: DoorstepMarker[] = [];
 
-  // C) 圣诞巨树灯开关状态与模型
+  // D) 圣诞巨树灯开关状态与模型
   private treeLit = false;
   private switchLeverPivot = new THREE.Group();
   private switchLampMat!: THREE.MeshStandardMaterial;
   private switchGlowSprite!: THREE.Sprite;
   private leverAnim = 0;
 
-  // D) 篝火烤火坐姿状态
+  // E) 篝火烤火坐姿状态
   private sittingCampfire = false;
 
-  // E) 雪地互动：堆雪人 + 雪天使 + 抛物线雪球池
+  // F) 雪地互动：堆雪人 + 雪天使 + 抛物线雪球池
   private snowmenCount = 0;
   private snowmen: SnowmanSlot[] = [];
   private snowmanInstanced!: THREE.InstancedMesh;
@@ -412,6 +580,7 @@ export class ActivitiesSystem {
     this.callbacks = callbacks;
     this.giftsTotal = HOUSE_DOORS.length;
 
+    this.buildSurpriseGiftBox();
     this.buildGiftPickupStack();
     this.buildDoorstepMarkers();
     this.buildTreeSwitchPost();
@@ -422,12 +591,172 @@ export class ActivitiesSystem {
 
   // ==================== 场景道具构建 ====================
 
+  private buildSurpriseGiftBox(): void {
+    const baseY = getTerrainHeight(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z) + 0.14;
+    this.surpriseGiftGroup.position.set(SURPRISE_GIFT_POS.x, baseY, SURPRISE_GIFT_POS.z);
+    // 面向圣诞广场南偏东合影视角（与 Photo Mode 默认机位 photoOrbitYaw = 0.25 精准正面相对！）
+    this.surpriseGiftGroup.rotation.y = 0.25;
+
+    const { baseGeo, cushionGeo, lidGeo } = buildHeroSurpriseBoxParts();
+    const heroBoxMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.38,
+      metalness: 0.16,
+      envMapIntensity: 0.82,
+    });
+
+    const baseMesh = new THREE.Mesh(baseGeo, heroBoxMat);
+    baseMesh.castShadow = true;
+    baseMesh.receiveShadow = true;
+    this.surpriseGiftGroup.add(baseMesh);
+
+    // 盒内香槟金雪梨纸软垫（拆盒时托起姜饼人至盒口高度）
+    const cushionMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.88,
+      metalness: 0.02,
+      envMapIntensity: 0.35,
+    });
+    this.surpriseCushionMesh = new THREE.Mesh(cushionGeo, cushionMat);
+    this.surpriseCushionMesh.position.set(0, 0.34, 0);
+    this.surpriseCushionMesh.receiveShadow = true;
+    this.surpriseGiftGroup.add(this.surpriseCushionMesh);
+
+    // 可翻开的后沿铰链礼盒盖
+    this.surpriseLidPivot.position.set(0, 0.74, -0.49);
+    const lidMesh = new THREE.Mesh(lidGeo, heroBoxMat);
+    lidMesh.castShadow = true;
+    lidMesh.receiveShadow = true;
+    this.surpriseLidPivot.add(lidMesh);
+    this.surpriseGiftGroup.add(this.surpriseLidPivot);
+
+    // 预构建 3D Jellycat 姜饼人毛绒玩偶（合盖时藏于盒内，拆盒时轻盈升起挥手！）
+    this.gingerbreadRig = createJellycatGingerbreadMan(0.72);
+    this.gingerbreadRig.group.position.set(0, 0.10, 0.02);
+    this.gingerbreadRig.group.scale.setScalar(0.46);
+    this.gingerbreadRig.group.visible = false;
+    this.surpriseGiftGroup.add(this.gingerbreadRig.group);
+
+    // 地面暖金光环提示（skipGTAO）
+    const ringGeo = new THREE.RingGeometry(0.84, 1.18, 32);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xffd87c,
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.surpriseBeaconRing = new THREE.Mesh(ringGeo, ringMat);
+    this.surpriseBeaconRing.position.y = 0.03;
+    this.surpriseBeaconRing.userData.skipGTAO = true;
+    this.surpriseGiftGroup.add(this.surpriseBeaconRing);
+
+    // 漂浮金色星光信标（skipGTAO）
+    this.surpriseBeaconSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.warmGlowTex,
+        transparent: true,
+        opacity: 0.76,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.surpriseBeaconSprite.position.set(0, 1.56, 0);
+    this.surpriseBeaconSprite.scale.set(1.55, 1.55, 1);
+    this.surpriseBeaconSprite.userData.skipGTAO = true;
+    this.surpriseGiftGroup.add(this.surpriseBeaconSprite);
+
+    // 柔和无阴影暖金展示补光（启动预编译一次性就位，绝不切 castShadow，夜色下清晰照亮绒毛细节！）
+    this.surpriseAccentLight = new THREE.PointLight(0xffdea8, 1.6, 5.4, 1.8);
+    this.surpriseAccentLight.castShadow = false;
+    this.surpriseAccentLight.position.set(0.35, 1.52, 1.05);
+    this.surpriseGiftGroup.add(this.surpriseAccentLight);
+
+    // 拆盒与打招呼金色星屑彩带粒子池（1 Draw Call，skipGTAO）
+    this.confettiPositions = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
+    const confettiColors = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
+    const sparklePalette = [
+      new THREE.Color(0xffe27a),
+      new THREE.Color(0xffb84d),
+      new THREE.Color(0xfff4d6),
+      new THREE.Color(0xff6b72),
+    ];
+    for (let i = 0; i < CONFETTI_PARTICLE_COUNT; i++) {
+      this.confettiParticles.push({
+        active: false,
+        pos: new THREE.Vector3(0, -999, 0),
+        vel: new THREE.Vector3(),
+        age: 0,
+        life: 1.4,
+      });
+      this.confettiPositions[i * 3 + 1] = -999;
+      const col = sparklePalette[i % sparklePalette.length];
+      confettiColors[i * 3] = col.r;
+      confettiColors[i * 3 + 1] = col.g;
+      confettiColors[i * 3 + 2] = col.b;
+    }
+    const confettiGeo = new THREE.BufferGeometry();
+    confettiGeo.setAttribute('position', new THREE.BufferAttribute(this.confettiPositions, 3));
+    confettiGeo.setAttribute('color', new THREE.BufferAttribute(confettiColors, 3));
+    const confettiMat = new THREE.PointsMaterial({
+      size: 0.24,
+      map: this.warmGlowTex,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.confettiPoints = new THREE.Points(confettiGeo, confettiMat);
+    this.confettiPoints.frustumCulled = false;
+    this.confettiPoints.visible = false;
+    this.confettiPoints.userData.skipGTAO = true;
+    this.surpriseGiftGroup.add(this.confettiPoints);
+
+    this.group.add(this.surpriseGiftGroup);
+    this.collisions.addCircle(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z, 0.75);
+  }
+
+  private spawnConfettiBurst(count: number, originY: number, boost = 1.0): void {
+    for (let i = 0; i < count; i++) {
+      const p = this.confettiParticles[this.confettiNextCursor];
+      this.confettiNextCursor = (this.confettiNextCursor + 1) % CONFETTI_PARTICLE_COUNT;
+      const ang = (i / Math.max(1, count)) * Math.PI * 2 + Math.random() * 0.55;
+      const radialSpd = (0.65 + Math.random() * 1.45) * boost;
+      p.active = true;
+      p.age = 0;
+      p.life = 0.95 + Math.random() * 0.75;
+      p.pos.set(
+        (Math.random() - 0.5) * 0.34,
+        originY + Math.random() * 0.16,
+        (Math.random() - 0.5) * 0.34,
+      );
+      p.vel.set(
+        Math.cos(ang) * radialSpd,
+        (2.1 + Math.random() * 2.1) * boost,
+        Math.sin(ang) * radialSpd,
+      );
+    }
+    this.confettiPoints.visible = true;
+  }
+
   private buildGiftPickupStack(): void {
     const baseY = getTerrainHeight(GIFT_PICKUP_POS.x, GIFT_PICKUP_POS.z) + 0.14;
     this.giftStackGroup.position.set(GIFT_PICKUP_POS.x, baseY, GIFT_PICKUP_POS.z);
 
-    // 4 盒错落堆叠的圣诞礼盒（合并为 1 个 Draw Call！）
-    const specs: { w: number; h: number; d: number; x: number; y: number; z: number; rotY: number; wrap: number; rib: number }[] = [
+    const specs: {
+      w: number;
+      h: number;
+      d: number;
+      x: number;
+      y: number;
+      z: number;
+      rotY: number;
+      wrap: number;
+      rib: number;
+    }[] = [
       { w: 0.62, h: 0.52, d: 0.56, x: -0.34, y: 0, z: 0.12, rotY: 0.22, wrap: 0xb8222a, rib: 0xe6be5c },
       { w: 0.56, h: 0.46, d: 0.54, x: 0.34, y: 0, z: 0.08, rotY: -0.34, wrap: 0x1d5f3c, rib: 0xe8c468 },
       { w: 0.52, h: 0.42, d: 0.48, x: 0.02, y: 0, z: -0.44, rotY: 0.48, wrap: 0xc98f2e, rib: 0xb32028 },
@@ -447,7 +776,6 @@ export class ActivitiesSystem {
     stackMesh.receiveShadow = true;
     this.giftStackGroup.add(stackMesh);
 
-    // 地面柔和金色光环（提示可领取礼物）
     const ringGeo = new THREE.RingGeometry(0.88, 1.16, 28);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
@@ -463,7 +791,6 @@ export class ActivitiesSystem {
     this.giftBeaconRing.userData.skipGTAO = true;
     this.giftStackGroup.add(this.giftBeaconRing);
 
-    // 漂浮的柔和星光微标
     this.giftBeaconSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.warmGlowTex,
@@ -491,7 +818,7 @@ export class ActivitiesSystem {
 
       const markerGroup = new THREE.Group();
       markerGroup.position.set(door.x, y, door.z);
-      markerGroup.visible = false; // 领取礼物后显现
+      markerGroup.visible = false;
 
       const ringMat = new THREE.MeshBasicMaterial({
         color: 0xffd478,
@@ -541,11 +868,13 @@ export class ActivitiesSystem {
     const baseY = getTerrainHeight(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z) + 0.14;
     const postGroup = new THREE.Group();
     postGroup.position.set(TREE_SWITCH_POS.x, baseY, TREE_SWITCH_POS.z);
-    // 朝向广场外侧方便操作
-    postGroup.rotation.y = Math.atan2(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z - 62);
+    // 朝向圣诞树广场外侧方便拉闸操作
+    postGroup.rotation.y = Math.atan2(
+      TREE_SWITCH_POS.x - SQUARE_POS.x,
+      TREE_SWITCH_POS.z - SQUARE_POS.z,
+    );
 
     const postParts: THREE.BufferGeometry[] = [];
-    // 深色木底座与立柱
     const plinth = new THREE.CylinderGeometry(0.16, 0.2, 0.18, 8);
     plinth.translate(0, 0.09, 0);
     postParts.push(toColoredGeo(plinth, 0x3b2a1e));
@@ -554,12 +883,10 @@ export class ActivitiesSystem {
     pole.translate(0, 0.68, 0);
     postParts.push(toColoredGeo(pole, 0x4b3525));
 
-    // 黄铜复古电闸盒
     const box = new THREE.BoxGeometry(0.24, 0.3, 0.18);
     box.translate(0, 0.96, 0.08);
     postParts.push(toColoredGeo(box, 0x876a38));
 
-    // 柱顶小雪帽
     const cap = new THREE.CylinderGeometry(0.11, 0.12, 0.06, 8);
     cap.translate(0, 1.32, 0);
     postParts.push(toColoredGeo(cap, 0x2c1e15));
@@ -574,7 +901,6 @@ export class ActivitiesSystem {
     postMesh.receiveShadow = true;
     postGroup.add(postMesh);
 
-    // 可拨动的木柄黄铜拉闸开关（点亮圣诞巨树后上翻！）
     this.switchLeverPivot.position.set(0, 0.96, 0.17);
     const leverGeos: THREE.BufferGeometry[] = [];
     const rod = new THREE.CylinderGeometry(0.016, 0.016, 0.22, 6);
@@ -585,10 +911,9 @@ export class ActivitiesSystem {
     leverGeos.push(toColoredGeo(knob, 0xc42828));
     const leverMesh = new THREE.Mesh(mergeStrict(leverGeos), postMat);
     this.switchLeverPivot.add(leverMesh);
-    this.switchLeverPivot.rotation.x = 1.15; // 初始朝下（待拉起）
+    this.switchLeverPivot.rotation.x = 1.15;
     postGroup.add(this.switchLeverPivot);
 
-    // 柱顶暖灯指示球
     this.switchLampMat = new THREE.MeshStandardMaterial({
       color: 0xffe4aa,
       emissive: new THREE.Color('#ffaa3d'),
@@ -614,12 +939,10 @@ export class ActivitiesSystem {
     postGroup.add(this.switchGlowSprite);
 
     this.group.add(postGroup);
-    // 仅阻挡车辆避免撞倒开关柱，步行可紧贴轻松互动
     this.collisions.addCircle(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z, 0.24, true, false);
   }
 
   private buildSnowPlayPools(): void {
-    // 1) 雪人 InstancedMesh（最多 8 个，始终只占 0 或 1 个 Draw Call！）
     const snowmanGeo = buildSnowmanGeometry();
     const snowmanMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
@@ -634,7 +957,6 @@ export class ActivitiesSystem {
     this.snowmanInstanced.frustumCulled = false;
     this.group.add(this.snowmanInstanced);
 
-    // 2) 雪天使凹印贴花 InstancedMesh（最多 10 个，0 或 1 个 Draw Call！）
     const angelGeo = new THREE.PlaneGeometry(2.05, 2.25);
     angelGeo.rotateX(-Math.PI / 2);
     const angelMat = new THREE.MeshBasicMaterial({
@@ -651,7 +973,6 @@ export class ActivitiesSystem {
     this.snowAngelInstanced.userData.skipGTAO = true;
     this.group.add(this.snowAngelInstanced);
 
-    // 3) 雪球对象池（12 枚，1 个 Draw Call）
     const ballGeo = new THREE.SphereGeometry(0.088, 10, 8);
     const ballMat = new THREE.MeshStandardMaterial({
       color: 0xeef5fc,
@@ -673,7 +994,6 @@ export class ActivitiesSystem {
     this.snowballInstanced.instanceMatrix.needsUpdate = true;
     this.group.add(this.snowballInstanced);
 
-    // 4) 雪球撞击飞雪粉尘粒子池（64 粒子，1 个 Draw Call）
     this.powderPositions = new Float32Array(POWDER_PARTICLE_COUNT * 3);
     for (let i = 0; i < POWDER_PARTICLE_COUNT; i++) {
       this.powderParticles.push({
@@ -726,6 +1046,20 @@ export class ActivitiesSystem {
     }
   }
 
+  /**
+   * 打开神秘圣诞礼盒并唤出 3D Jellycat 姜饼人玩偶（供交互触发及 QA 测试直接调用）
+   */
+  openSurpriseGiftNow(): boolean {
+    if (this.gingerbreadUnboxed) return false;
+    this.gingerbreadUnboxed = true;
+    this.unboxProgress = 0.001;
+    this.gingerbreadExcitedTimer = 4.5;
+    this.gingerbreadRig.group.visible = true;
+    this.spawnConfettiBurst(CONFETTI_PARTICLE_COUNT, 0.72, 1.15);
+    this.callbacks.onGingerbreadUnboxed?.();
+    return true;
+  }
+
   exitCampfireSit(): void {
     if (!this.sittingCampfire) return;
     this.sittingCampfire = false;
@@ -741,7 +1075,6 @@ export class ActivitiesSystem {
       return false;
     }
 
-    // 尝试在玩家视线前方 1.85m 落位，避免生成在脚下卡住
     const fwdX = -Math.sin(yaw);
     const fwdZ = -Math.cos(yaw);
     let sx = pos.x + fwdX * 1.85;
@@ -751,13 +1084,13 @@ export class ActivitiesSystem {
     sx = resolved.x;
     sz = resolved.z;
 
-    if (isInsideCabin(sx, sz) || isOnPier(sx, sz) || isOnFrozenLake(sx, sz)) {
+    const nearCabinEntry = Math.hypot(sx - CABIN_POS.x, sz - (CABIN_POS.z + CABIN_POS.depth * 0.5 + 1.2)) < 2.4;
+    if (isInsideCabin(sx, sz) || nearCabinEntry || isOnPier(sx, sz) || isOnFrozenLake(sx, sz)) {
       this.callbacks.onToast('❄️ 走到户外的松软雪地上再堆雪人吧');
       return false;
     }
 
     const sy = getTerrainHeight(sx, sz) - 0.03;
-    // 让雪人胡萝卜鼻温柔面向堆雪人的玩家
     const facePlayerYaw = Math.atan2(pos.x - sx, pos.z - sz);
     const slot: SnowmanSlot = { x: sx, y: sy, z: sz, yaw: facePlayerYaw, anim: 0.01 };
     this.snowmen.push(slot);
@@ -815,7 +1148,6 @@ export class ActivitiesSystem {
    * 投掷一颗受真实重力 (-14 m/s²) 影响的雪球，落地或撞物激起粉雪白雾
    */
   throwSnowball(origin: THREE.Vector3, direction: THREE.Vector3): void {
-    // 找空闲槽位（若满则复用最老的一颗）
     let slot = this.snowballs.find((s) => !s.active);
     if (!slot) {
       slot = this.snowballs.reduce((oldest, cur) => (cur.age > oldest.age ? cur : oldest), this.snowballs[0]);
@@ -859,14 +1191,29 @@ export class ActivitiesSystem {
   }
 
   /**
-   * 统一交互提示仲裁（严格优先级：未点亮地标 > 领取礼物 > 门口送礼 > 点亮巨树 > 坐下烤火）
+   * 统一交互提示仲裁：
+   * 打开神秘圣诞礼物 (4.6m) > 未点亮地标 > 领取礼物 > 门口送礼 > 点亮巨树 > 坐下烤火 > 和姜饼人玩偶打招呼 (3.8m)
    */
   getActivePrompt(
     mode: PlayMode,
     playerPos: THREE.Vector3,
     nearbyUndiscoveredLandmark: { name: string; icon: string } | null,
   ): ActivityPrompt | null {
-    // 1) 未点亮地标最高优先级
+    const distSurprise = Math.hypot(
+      playerPos.x - SURPRISE_GIFT_POS.x,
+      playerPos.z - SURPRISE_GIFT_POS.z,
+    );
+
+    // 1) 靠近神秘大礼盒 (4.6m 内) 优先弹出开箱惊喜提示！
+    if (!this.gingerbreadUnboxed && distSurprise <= 4.6) {
+      return {
+        id: 'open_surprise_gift',
+        icon: '🎁',
+        label: '打开神秘圣诞礼物',
+      };
+    }
+
+    // 2) 未点亮地标
     if (nearbyUndiscoveredLandmark) {
       return {
         id: 'landmark',
@@ -875,7 +1222,7 @@ export class ActivitiesSystem {
       };
     }
 
-    // 2) 广场圣诞礼物领取（步行或驾车靠近 5.5m 均可）
+    // 3) 广场圣诞礼物领取（步行或驾车靠近 5.5m 均可）
     if (!this.giftsPickedUp) {
       const distGift = Math.hypot(playerPos.x - GIFT_PICKUP_POS.x, playerPos.z - GIFT_PICKUP_POS.z);
       if (distGift <= 5.5) {
@@ -887,7 +1234,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 3) 4 座木屋门口派送礼物（4.6m 内）
+    // 4) 4 座木屋门口派送礼物（4.6m 内）
     if (this.giftsPickedUp && this.giftsCarried > 0) {
       let closest: DoorstepMarker | null = null;
       let bestDist = 4.6;
@@ -910,7 +1257,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 4) 亲手点亮圣诞巨树（5.5m 内）
+    // 5) 亲手点亮圣诞巨树（5.5m 内）
     if (!this.treeLit) {
       const distSwitch = Math.hypot(playerPos.x - TREE_SWITCH_POS.x, playerPos.z - TREE_SWITCH_POS.z);
       if (distSwitch <= 5.5) {
@@ -922,7 +1269,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 5) 林间篝火坐下烤火听吉他（步行模式下 4.8m 内）
+    // 6) 林间篝火坐下烤火听吉他（步行模式下 4.8m 内）
     if (mode === 'walk' && !this.sittingCampfire) {
       const distCamp = Math.hypot(playerPos.x - CAMPFIRE_POS.x, playerPos.z - CAMPFIRE_POS.z);
       if (distCamp <= 4.8) {
@@ -934,10 +1281,31 @@ export class ActivitiesSystem {
       }
     }
 
+    // 7) 拆盒后走近姜饼人玩偶打招呼（3.8m 内）
+    if (this.gingerbreadUnboxed && this.unboxProgress >= 0.85 && distSurprise <= 3.8) {
+      return {
+        id: 'greet_gingerbread',
+        icon: '🧸',
+        label: '和姜饼人玩偶打招呼',
+      };
+    }
+
     return null;
   }
 
   executePrompt(prompt: ActivityPrompt): boolean {
+    if (prompt.id === 'open_surprise_gift') {
+      return this.openSurpriseGiftNow();
+    }
+
+    if (prompt.id === 'greet_gingerbread') {
+      if (!this.gingerbreadUnboxed) return false;
+      this.gingerbreadExcitedTimer = 3.2;
+      this.spawnConfettiBurst(24, 1.05, 0.88);
+      this.callbacks.onGingerbreadGreet?.();
+      return true;
+    }
+
     if (prompt.id === 'pickup_gifts') {
       if (this.giftsPickedUp) return false;
       this.giftsPickedUp = true;
@@ -962,7 +1330,6 @@ export class ActivitiesSystem {
       this.deliveredHouseIds.add(target.doorId);
       target.markerGroup.visible = false;
 
-      // 在木屋台阶门口生成精美的 3D 蝴蝶结圣诞礼盒！
       const palette: [number, number][] = [
         [0xb8222a, 0xe8c464],
         [0x1f623e, 0xe8c464],
@@ -1017,13 +1384,13 @@ export class ActivitiesSystem {
       sittingCampfire: this.sittingCampfire,
       snowmenCount: this.snowmenCount,
       midnightWaveProgress: this.midnightWaveProgress,
+      gingerbreadUnboxed: this.gingerbreadUnboxed,
     };
   }
 
   // ==================== 帧更新 ====================
 
   private syncSnowmanMatrix(index: number, slot: SnowmanSlot): void {
-    // 弹性 Q 弹弹出动画
     const s = slot.anim >= 1 ? 1 : Math.sin(slot.anim * Math.PI * 0.5) * (1 + Math.sin(slot.anim * Math.PI) * 0.14);
     this.tmpObj.position.set(slot.x, slot.y, slot.z);
     this.tmpObj.rotation.set(0, slot.yaw, 0);
@@ -1063,7 +1430,100 @@ export class ActivitiesSystem {
       this.midnightWaveProgress = Math.min(1, this.midnightWaveProgress + dt * 0.14);
     }
 
-    // 2) 广场礼物堆光环与星光呼吸动画
+    // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人玩偶互动
+    if (!this.gingerbreadUnboxed) {
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.0);
+      this.surpriseBeaconSprite.position.y = 1.52 + Math.sin(elapsed * 2.4) * 0.14;
+      (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.55 + pulse * 0.34;
+      const rScale = 0.96 + pulse * 0.12;
+      this.surpriseBeaconRing.scale.set(rScale, rScale, 1);
+      (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.34 + pulse * 0.28;
+      this.surpriseAccentLight.intensity = 1.45 + pulse * 0.55;
+    } else {
+      if (this.unboxProgress < 1) {
+        this.unboxProgress = Math.min(1, this.unboxProgress + dt / UNBOX_ANIM_DURATION);
+
+        // 0.0 -> 0.44：盒盖流畅向后翻开至 -1.95 rad（带轻盈弹簧过冲回弹）
+        const lidRaw = THREE.MathUtils.clamp(this.unboxProgress / 0.44, 0, 1);
+        const lidEase = 1 - Math.pow(1 - lidRaw, 3);
+        const lidBounce = Math.sin(lidRaw * Math.PI) * 0.12 * (1 - lidRaw * 0.5);
+        this.surpriseLidPivot.rotation.x = -1.95 * (lidEase + lidBounce);
+
+        // 0.14 -> 0.88：香槟软垫托起，Jellycat 姜饼人顺滑跃升至盒口软垫上热情挥手
+        const riseRaw = THREE.MathUtils.clamp((this.unboxProgress - 0.14) / 0.74, 0, 1);
+        const riseSmooth = 1 - Math.pow(1 - riseRaw, 3);
+        const popArc = Math.sin(riseRaw * Math.PI) * 0.24;
+
+        this.surpriseCushionMesh.position.y = THREE.MathUtils.lerp(0.34, 0.71, riseSmooth);
+        this.gingerbreadRig.group.position.set(
+          0,
+          THREE.MathUtils.lerp(0.12, 0.71, riseSmooth) + popArc,
+          THREE.MathUtils.lerp(0.0, 0.08, riseSmooth),
+        );
+        const scalePop =
+          THREE.MathUtils.lerp(0.46, 0.72, riseSmooth) + Math.sin(riseRaw * Math.PI) * 0.045;
+        this.gingerbreadRig.group.scale.setScalar(scalePop);
+
+        // 淡出拆箱前的漂浮星标，柔和减弱地面光环，点亮温馨展示补光
+        (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = Math.max(
+          0,
+          0.72 * (1 - lidRaw * 1.4),
+        );
+        if (lidRaw >= 0.75) {
+          this.surpriseBeaconSprite.visible = false;
+        }
+        (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = THREE.MathUtils.lerp(
+          0.46,
+          0.18,
+          riseSmooth,
+        );
+        this.surpriseAccentLight.intensity = THREE.MathUtils.lerp(1.8, 4.6, riseSmooth);
+      } else {
+        this.surpriseLidPivot.rotation.x = -1.95;
+        this.surpriseCushionMesh.position.y = 0.71;
+        this.gingerbreadRig.group.position.set(0, 0.71, 0.08);
+        this.gingerbreadRig.group.scale.setScalar(0.72);
+        this.surpriseBeaconSprite.visible = false;
+        this.surpriseAccentLight.intensity = 4.5 + Math.sin(elapsed * 2.2) * 0.25;
+      }
+
+      if (this.gingerbreadExcitedTimer > 0) {
+        this.gingerbreadExcitedTimer = Math.max(0, this.gingerbreadExcitedTimer - dt);
+      }
+      this.gingerbreadRig.animate(elapsed, this.gingerbreadExcitedTimer > 0);
+    }
+
+    // 金色拆盒星屑粒子更新
+    if (this.confettiPoints.visible) {
+      let anyConfetti = false;
+      for (let i = 0; i < this.confettiParticles.length; i++) {
+        const p = this.confettiParticles[i];
+        const idx = i * 3;
+        if (!p.active) {
+          this.confettiPositions[idx + 1] = -999;
+          continue;
+        }
+        p.age += dt;
+        if (p.age >= p.life) {
+          p.active = false;
+          this.confettiPositions[idx + 1] = -999;
+          continue;
+        }
+        anyConfetti = true;
+        p.vel.y -= 3.2 * dt;
+        p.vel.multiplyScalar(1 - Math.min(0.85, dt * 1.25));
+        p.pos.addScaledVector(p.vel, dt);
+        this.confettiPositions[idx] = p.pos.x + Math.sin(elapsed * 5.2 + i) * 0.012;
+        this.confettiPositions[idx + 1] = Math.max(0.05, p.pos.y);
+        this.confettiPositions[idx + 2] = p.pos.z + Math.cos(elapsed * 4.7 + i) * 0.012;
+      }
+      this.confettiPoints.geometry.attributes.position.needsUpdate = true;
+      if (!anyConfetti) {
+        this.confettiPoints.visible = false;
+      }
+    }
+
+    // 3) 广场礼物堆光环与星光呼吸动画
     if (this.giftStackGroup.visible) {
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.8);
       this.giftBeaconSprite.position.y = 1.32 + Math.sin(elapsed * 2.2) * 0.12;
@@ -1073,7 +1533,7 @@ export class ActivitiesSystem {
       (this.giftBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.28 + pulse * 0.24;
     }
 
-    // 3) 木屋门口派送指示环 + 已送达礼盒弹性弹出动画
+    // 4) 木屋门口派送指示环 + 已送达礼盒弹性弹出动画
     for (let i = 0; i < this.doorstepMarkers.length; i++) {
       const m = this.doorstepMarkers[i];
       if (m.markerGroup.visible) {
@@ -1094,7 +1554,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 4) 圣诞树开关拉闸与指示灯动画
+    // 5) 圣诞树开关拉闸与指示灯动画
     const targetLever = this.treeLit ? 1 : 0;
     if (Math.abs(this.leverAnim - targetLever) > 0.001) {
       this.leverAnim = THREE.MathUtils.lerp(this.leverAnim, targetLever, Math.min(1, dt * 8));
@@ -1109,7 +1569,7 @@ export class ActivitiesSystem {
       (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity = 0.26 + blink * 0.28;
     }
 
-    // 5) 新建雪人弹性弹出动画
+    // 6) 新建雪人弹性弹出动画
     let snowmenDirty = false;
     for (let i = 0; i < this.snowmen.length; i++) {
       const sm = this.snowmen[i];
@@ -1123,7 +1583,7 @@ export class ActivitiesSystem {
       this.snowmanInstanced.instanceMatrix.needsUpdate = true;
     }
 
-    // 6) 雪球真实抛物线飞行与碰撞检测
+    // 7) 雪球真实抛物线飞行与碰撞检测
     let anyBallActive = false;
     for (let i = 0; i < this.snowballs.length; i++) {
       const b = this.snowballs[i];
@@ -1165,7 +1625,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 7) 雪球撞击飞雪粉尘爆散动画
+    // 8) 雪球撞击飞雪粉尘爆散动画
     if (this.powderPoints.visible) {
       let anyPowder = false;
       for (let i = 0; i < this.powderParticles.length; i++) {

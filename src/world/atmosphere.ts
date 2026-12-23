@@ -69,8 +69,8 @@ export class AtmosphereSystem {
   private santaTrailPositions: Float32Array;
   private santaTrailGeo: THREE.BufferGeometry;
   private santaTrailIndex = 0;
-  private santaPathStart = new THREE.Vector3(-175, 42, -95);
-  private santaPathEnd = new THREE.Vector3(175, 46, -28);
+  private santaPathStart = new THREE.Vector3(-125, 34, -32);
+  private santaPathEnd = new THREE.Vector3(125, 38, 18);
   private onSantaPass?: () => void;
 
   // 午夜星空祝福丝带（00:00 零点或预览时在北面高空优雅淡入）
@@ -276,14 +276,14 @@ export class AtmosphereSystem {
       `,
     });
 
-    const auroraRibbon1 = this.createAuroraRibbon(320, 58, 48);
-    auroraRibbon1.position.set(-10, 54, -172);
+    const auroraRibbon1 = this.createAuroraRibbon(240, 46, 48);
+    auroraRibbon1.position.set(-8, 44, -118);
     auroraRibbon1.rotation.y = 0.16;
     auroraRibbon1.userData.skipGTAO = true;
     this.group.add(auroraRibbon1);
 
-    const auroraRibbon2 = this.createAuroraRibbon(260, 48, 40);
-    auroraRibbon2.position.set(44, 62, -148);
+    const auroraRibbon2 = this.createAuroraRibbon(200, 40, 40);
+    auroraRibbon2.position.set(32, 50, -102);
     auroraRibbon2.rotation.y = -0.34;
     auroraRibbon2.userData.skipGTAO = true;
     this.group.add(auroraRibbon2);
@@ -325,7 +325,7 @@ export class AtmosphereSystem {
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i);
       const t = x / (width * 0.5);
-      pos.setZ(i, Math.sin(t * Math.PI * 0.85) * 26 + t * t * 18);
+      pos.setZ(i, Math.sin(t * Math.PI * 0.85) * 20 + t * t * 14);
     }
     geo.computeVertexNormals();
     return new THREE.Mesh(geo, this.auroraMat);
@@ -344,8 +344,8 @@ export class AtmosphereSystem {
     this.skyBlessingTex.colorSpace = THREE.SRGBColorSpace;
     this.skyBlessingTex.anisotropy = 4;
 
-    const width = 128;
-    const height = 32;
+    const width = 96;
+    const height = 24;
     const geo = new THREE.PlaneGeometry(width, height, 40, 6);
     const pos = geo.attributes.position;
     for (let i = 0; i < pos.count; i++) {
@@ -353,8 +353,8 @@ export class AtmosphereSystem {
       const y = pos.getY(i);
       const t = x / (width * 0.5);
       // 柔和向村庄方向（+Z）弧形环抱并略微拱起
-      pos.setZ(i, t * t * 14.0);
-      pos.setY(i, y - t * t * 2.2);
+      pos.setZ(i, t * t * 10.5);
+      pos.setY(i, y - t * t * 1.7);
     }
     geo.computeVertexNormals();
 
@@ -404,7 +404,7 @@ export class AtmosphereSystem {
     });
 
     this.skyBlessingMesh = new THREE.Mesh(geo, this.skyBlessingMat);
-    this.skyBlessingMesh.position.set(0, 56, -132);
+    this.skyBlessingMesh.position.set(0, 42, -92);
     this.skyBlessingMesh.renderOrder = 3;
     this.skyBlessingMesh.frustumCulled = false;
     this.skyBlessingMesh.userData.skipGTAO = true;
@@ -850,16 +850,18 @@ export class AtmosphereSystem {
     this.santaCooldown = 60 + Math.random() * 25;
     this.santaGroup.visible = true;
     const leftToRight = Math.random() > 0.3;
-    const zLine = -45 + Math.random() * 65;
-    this.santaPathStart.set(leftToRight ? -185 : 185, 42 + Math.random() * 10, zLine - 25);
-    this.santaPathEnd.set(leftToRight ? 185 : -185, 46 + Math.random() * 10, zLine + 25);
+    const zLine = -32 + Math.random() * 68;
+    const yStart = 34 + Math.random() * 4;
+    const yEnd = 34 + Math.random() * 4;
+    this.santaPathStart.set(leftToRight ? -125 : 125, yStart, zLine - 16);
+    this.santaPathEnd.set(leftToRight ? 125 : -125, yEnd, zLine + 16);
     this.santaTrailPositions.fill(0);
     this.santaTrailGeo.attributes.position.needsUpdate = true;
     this.onSantaPass?.();
   }
 
   launchFirework(originX: number, originZ: number, headingRad: number): void {
-    const dist = 36 + Math.random() * 38;
+    const dist = 28 + Math.random() * 30;
     const spread = (Math.random() - 0.5) * 0.6;
     const dirX = Math.sin(headingRad + spread);
     const dirZ = -Math.cos(headingRad + spread);
@@ -1110,7 +1112,7 @@ export class AtmosphereSystem {
           this.santaPathEnd,
           this.santaProgress,
         );
-        p.y += Math.sin(this.santaProgress * Math.PI) * 14 + Math.sin(elapsed * 2.2) * 1.1;
+        p.y += Math.sin(this.santaProgress * Math.PI) * 10 + Math.sin(elapsed * 2.2) * 0.9;
         this.santaGroup.position.copy(p);
 
         const dir = this.tmpSantaDir.subVectors(this.santaPathEnd, this.santaPathStart);

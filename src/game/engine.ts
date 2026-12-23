@@ -22,8 +22,12 @@ import type {
 } from '../types';
 import {
   CABIN_POS,
+  CAMPFIRE_POS,
   LANDMARK_DEFS,
   PIER_BOUNDS,
+  SQUARE_POS,
+  SUMMIT_POS,
+  SURPRISE_GIFT_POS,
   getSurfaceType,
   getTerrainHeight,
   getWalkGroundHeight,
@@ -32,7 +36,7 @@ import {
 import { AtmosphereSystem, type SnowMotionContext } from '../world/atmosphere';
 import { TownWorld } from '../world/town';
 import { LivingWorld } from '../world/livingWorld';
-import { loadAllRealisticAssets } from '../world/assets';
+import { loadCoreRealisticAssets, loadDeferredPropModels } from '../world/assets';
 import { CinematicGradeShader } from '../world/shaders';
 import { SnowCar } from '../vehicle/car';
 import { RADIO_FULL_NAMES, SoundEngine } from '../audio/soundEngine';
@@ -49,6 +53,7 @@ export interface EngineCallbacks {
   onHudUpdate: (hud: HudSnapshot) => void;
   onLandmarkDiscovered: (landmark: LandmarkState, isAllDone: boolean) => void;
   onToast: (message: string) => void;
+  onGingerbreadUnboxed?: () => void;
 }
 
 export type InitProgressCallback = (percent: number, stageText: string) => void;
@@ -146,7 +151,7 @@ export class ChristmasNightEngine {
   private gradePass: ShaderPass | null = null;
   private composerMsaaSamples = 0;
   private composerIsMobileProfile = false;
-  private lastHeadlightShadowEnabled: boolean | null = null;
+  private deferredAssetsLoaded = false;
 
   private readonly fpsWindow = new Float32Array(60);
   private fpsWindowIndex = 0;
@@ -256,7 +261,7 @@ export class ChristmasNightEngine {
       canvas: sceneCanvas,
       antialias: true,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.02;
@@ -278,16 +283,16 @@ export class ChristmasNightEngine {
   async initAsync(onProgress?: InitProgressCallback): Promise<number> {
     const t0 = performance.now();
 
-    onProgress?.(6, '正在初始化物理光照管线与离线 Draco 解码器…');
+    onProgress?.(6, '正在极速初始化核心圣诞广场与离线 Draco 解码器…');
     await nextPaintFrame();
 
-    // 加载全部真实 HDRI、照片扫描 PBR 纹理与 9 个写实 3D 模型
-    const assets = await loadAllRealisticAssets(this.renderer, (pct, stage) => {
+    // Stage 1：仅加载核心圣诞广场 PBR 纹理与 3 个高频写实模型，其余场景道具后台静默载入
+    const coreAssets = await loadCoreRealisticAssets(this.renderer, (pct, stage) => {
       onProgress?.(pct, stage);
     });
 
     // 程序化午夜星空 PMREM 驱动全场景物理环境光反射；背景用超锐度午夜星空穹顶
-    this.scene.environment = assets.nightEnvMap;
+    this.scene.environment = coreAssets.nightEnvMap;
     this.scene.environmentIntensity = 0.95;
     this.scene.background = new THREE.Color(0x040812);
 
@@ -310,9 +315,9 @@ export class ChristmasNightEngine {
     this.moonLight.shadow.normalBias = 0.035;
     this.scene.add(this.moonLight, this.moonLight.target);
 
-    onProgress?.(95, '正在布置 340+ 棵多形态写实冷杉林、北欧立体木屋与冰湖岩岸…');
+    onProgress?.(95, '正在布置紧凑北欧圣诞广场、市集摊位与冷杉雪林…');
     await nextPaintFrame();
-    this.town = new TownWorld(this.scene, assets);
+    this.town = new TownWorld(this.scene, coreAssets);
     this.livingWorld = new LivingWorld(this.scene);
     this.activities = new ActivitiesSystem(this.scene, this.town.collisions, {
       onToast: (msg) => this.callbacks.onToast(msg),
@@ -360,7 +365,10 @@ export class ChristmasNightEngine {
         if (sitting) {
           this.savedWalkYawBeforeCampfire = this.walkerYaw;
           this.savedWalkPitchBeforeCampfire = this.walkerPitch;
-          this.campfireOrbitAngle = Math.atan2(this.walkerPos.x - 92, this.walkerPos.z - 10);
+          this.campfireOrbitAngle = Math.atan2(
+            this.walkerPos.x - CAMPFIRE_POS.x,
+            this.walkerPos.z - CAMPFIRE_POS.z,
+          );
           this.callbacks.onToast('🔥 已坐下烤火，听一曲林间木吉他与柴火噼啪声');
         } else {
           this.walkerYaw = this.savedWalkYawBeforeCampfire;
@@ -385,6 +393,24 @@ export class ChristmasNightEngine {
       onSnowballHit: () => {
         this.sound.playSnowballHit();
       },
+      onGingerbreadUnboxed: () => {
+        this.sound.playGiftUnboxFanfare();
+        this.car.unlockDashboardGingerbread();
+        this.atmosphere.launchFirework(
+          SURPRISE_GIFT_POS.x,
+          SURPRISE_GIFT_POS.z,
+          this.getCurrentHeadingRad(),
+        );
+        this.callbacks.onToast(
+          '🧸 拆开啦！软萌的 Jellycat 姜饼人玩偶跳了出来，还在中控台放了一只迷你同款！',
+        );
+        this.callbacks.onGingerbreadUnboxed?.();
+        this.emitHud();
+      },
+      onGingerbreadGreet: () => {
+        this.sound.playGingerbreadGiggle();
+        this.callbacks.onToast('🧸 姜饼人玩偶开心地向你挥挥手！');
+      },
     });
 
     this.atmosphere = new AtmosphereSystem(this.scene, this.quality, {
@@ -399,12 +425,12 @@ export class ChristmasNightEngine {
 
     onProgress?.(97, '正在装配 3A 写实汽车驾驶舱与双光束车灯阴影…');
     await nextPaintFrame();
-    this.car = new SnowCar(this.scene, assets.models.car, {
+    this.car = new SnowCar(this.scene, coreAssets.models.car, {
       onWiperSweep: () => this.sound.playWiperSweep(),
     });
     this.car.setCockpitVisible(this.cockpitView, true);
 
-    onProgress?.(99, '正在编译物理着色器与后处理管线…');
+    onProgress?.(99, '正在全量预编译物理着色器与后处理管线…');
     await nextPaintFrame();
     this.setupPostProcessing();
 
@@ -422,14 +448,34 @@ export class ChristmasNightEngine {
     this.applyQuality(this.quality);
     window.addEventListener('resize', this.handleResize);
 
-    // 预渲染首帧触发完整着色器编译
-    this.camera.position.set(22, 11.5, 92);
-    this.camera.lookAt(0, 7.2, 54);
+    // 定位开屏镜头并全量预编译所有着色器，杜绝首次靠近冰湖/篝火/木屋时的懒编译卡顿
+    const initR = 24;
+    const initCx = SQUARE_POS.x + Math.sin(this.introAngle) * initR;
+    const initCz = SQUARE_POS.z + Math.cos(this.introAngle) * initR;
+    this.camera.position.set(initCx, getTerrainHeight(initCx, initCz) + 8.0, initCz);
+    this.camera.lookAt(SQUARE_POS.x, 6.2, SQUARE_POS.z - 4);
+
+    this.town.setAllVisibleForCompile(true);
+    this.renderer.compile(this.scene, this.camera);
+    this.town.setAllVisibleForCompile(false);
     this.renderCurrentFrame();
 
     this.initDurationMs = Math.round(performance.now() - t0);
     this.ready = true;
-    onProgress?.(100, `3A 写实雪夜场景就绪（耗时 ${(this.initDurationMs / 1000).toFixed(2)}s）`);
+    onProgress?.(100, `核心圣诞广场就绪（耗时 ${(this.initDurationMs / 1000).toFixed(2)}s）`);
+
+    // Stage 2：延迟 300ms 在后台静默异步加载其余场景装饰模型，确保不与 Stage 1 开屏首帧绘制竞争带宽与 Draco 线程
+    this.deferredAssetsLoaded = false;
+    window.setTimeout(() => {
+      void loadDeferredPropModels(this.renderer)
+        .then((deferred) => {
+          this.town.attachDeferredModels(deferred);
+          this.deferredAssetsLoaded = true;
+        })
+        .catch((err) => {
+          console.warn('[xmas-drive] Stage 2 deferred prop load skipped:', err);
+        });
+    }, 300);
 
     (window as unknown as Record<string, unknown>).__xmasDrive = {
       getState: () => this.getHudSnapshot(),
@@ -455,6 +501,7 @@ export class ChristmasNightEngine {
       getPerfStats: () => this.getPerfStats(),
       triggerMidnight: () => this.triggerMidnightNow(),
       enterPhotoMode: () => this.enterPhotoMode(),
+      enterPhotoModeAtGingerbread: () => this.enterPhotoModeAtGingerbread(),
       exitPhotoMode: () => this.exitPhotoMode(),
       setPhotoFilter: (f: PhotoFilter) => this.setPhotoFilter(f),
       performInteract: () => this.performActiveInteraction(),
@@ -462,6 +509,9 @@ export class ChristmasNightEngine {
       makeSnowAngel: () => this.makeSnowAngelNow(),
       throwSnowball: () => this.throwSnowballNow(),
       exitCampfireSit: () => this.exitCampfireSit(),
+      openSurpriseGift: () => this.activities.openSurpriseGiftNow(),
+      isDeferredLoaded: () => this.deferredAssetsLoaded,
+      renderSyncForCapture: () => this.renderSyncForCapture(),
     };
 
     return this.initDurationMs;
@@ -470,7 +520,7 @@ export class ChristmasNightEngine {
   private computeMaxDpr(q: QualityMode, width: number): number {
     const isMobile = width < 900;
     if (isMobile) {
-      return q === 'cinematic' ? 1.3 : 1.15;
+      return q === 'cinematic' ? 1.25 : 1.0;
     }
     return q === 'cinematic' ? 1.65 : 1.15;
   }
@@ -693,18 +743,6 @@ export class ChristmasNightEngine {
     }
   }
 
-  private syncHeadlightShadows(distToCar: number): void {
-    if (!this.car) return;
-    const shouldCast =
-      this.quality === 'cinematic' &&
-      this.car.headlightMode !== 'off' &&
-      (this.mode === 'drive' || distToCar <= 28);
-    if (shouldCast !== this.lastHeadlightShadowEnabled) {
-      this.lastHeadlightShadowEnabled = shouldCast;
-      this.car.setShadowsEnabled(shouldCast);
-    }
-  }
-
   private updateCameraProjectionFov(): void {
     if (!this.camera) return;
     const w = window.innerWidth;
@@ -712,8 +750,8 @@ export class ChristmasNightEngine {
     const portrait = h > w;
     const baseFov = portrait ? 76 : 62;
     if (this.photoMode) {
-      const t = THREE.MathUtils.clamp((this.photoOrbitDist - 2.2) / (16.0 - 2.2), 0, 1);
-      this.camera.fov = THREE.MathUtils.lerp(baseFov - 14, baseFov - 2, t);
+      const t = THREE.MathUtils.clamp((this.photoOrbitDist - 1.4) / (16.0 - 1.4), 0, 1);
+      this.camera.fov = THREE.MathUtils.lerp(baseFov - 16, baseFov - 2, t);
     } else {
       this.camera.fov = baseFov;
     }
@@ -729,10 +767,9 @@ export class ChristmasNightEngine {
 
     this.renderer.shadowMap.enabled = isCinematic;
     if (this.moonLight) this.moonLight.castShadow = isCinematic;
-    this.lastHeadlightShadowEnabled = null;
     if (this.car) {
-      const distToCar = this.getCurrentPlayerPos().distanceTo(this.car.position);
-      this.syncHeadlightShadows(distToCar);
+      // 仅在切换画质档位时调整车灯阴影，杜绝游戏过程中变更 NUM_SPOT_LIGHT_SHADOWS 导致着色器重编卡顿
+      this.car.setShadowsEnabled(isCinematic);
     }
     if (this.town) {
       this.town.setShadowsEnabled(isCinematic);
@@ -814,8 +851,8 @@ export class ChristmasNightEngine {
       this.photoOrbitPitch = 0.22;
       this.photoOrbitDist = 5.5;
     } else if (this.activities?.getState().sittingCampfire) {
-      const cy = getTerrainHeight(92, 10);
-      this.photoPivot.set(92, cy + 1.0, 10);
+      const cy = getTerrainHeight(CAMPFIRE_POS.x, CAMPFIRE_POS.z);
+      this.photoPivot.set(CAMPFIRE_POS.x, cy + 1.0, CAMPFIRE_POS.z);
       this.photoOrbitYaw = this.campfireOrbitAngle;
       this.photoOrbitPitch = 0.22;
       this.photoOrbitDist = 5.5;
@@ -825,6 +862,34 @@ export class ChristmasNightEngine {
       this.photoOrbitPitch = 0.2;
       this.photoOrbitDist = 5.5;
     }
+
+    this.applyPhotoFilterUniform();
+    this.updateCameraProjectionFov();
+    this.updatePhotoCamera();
+    this.sound.playClick();
+    this.emitHud();
+  }
+
+  /**
+   * 聚焦圣诞广场礼盒处的 Jellycat 姜饼人玩偶进入实景合影模式
+   */
+  enterPhotoModeAtGingerbread(): void {
+    if (!this.ready || !this.started) return;
+    this.photoMode = true;
+    this.lookTouchActive = false;
+
+    if (this.mode === 'drive') {
+      this.car.setCockpitVisible(false, false);
+      this.clearWindshieldCanvas();
+    }
+
+    const gy = getTerrainHeight(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z);
+    // 礼盒底座高 gy+0.14，开盒后姜饼人站立于局部 y=0.71（身高 0.72m -> 脚 gy+0.85，头顶 gy+1.57），居中对准红蝴蝶结与笑脸
+    this.photoPivot.set(SURPRISE_GIFT_POS.x, gy + 1.15, SURPRISE_GIFT_POS.z);
+    // 礼盒朝向 rotY=0.25，正面微俯视角将姜饼人与敞开的丝绒礼盒完整收入画面
+    this.photoOrbitYaw = 0.25;
+    this.photoOrbitPitch = 0.1;
+    this.photoOrbitDist = 1.68;
 
     this.applyPhotoFilterUniform();
     this.updateCameraProjectionFov();
@@ -872,7 +937,7 @@ export class ChristmasNightEngine {
     if (!this.photoMode) return;
     const step =
       Math.abs(delta) > 10 ? Math.sign(delta) * Math.min(2.2, Math.abs(delta) * 0.012) : delta;
-    this.photoOrbitDist = THREE.MathUtils.clamp(this.photoOrbitDist + step, 2.2, 16.0);
+    this.photoOrbitDist = THREE.MathUtils.clamp(this.photoOrbitDist + step, 1.4, 16.0);
     this.updateCameraProjectionFov();
   }
 
@@ -924,7 +989,6 @@ export class ChristmasNightEngine {
     this.walkerPitch = -0.02;
     this.car.setCockpitVisible(false, false);
     this.clearWindshieldCanvas();
-    this.syncHeadlightShadows(this.walkerPos.distanceTo(this.car.position));
     this.emitHud();
     this.callbacks.onToast('🚶 已下车散步，回头看看亮着双灯的车吧');
   }
@@ -942,7 +1006,6 @@ export class ChristmasNightEngine {
     this.wasInCabin = false;
     this.snowAngelLookTimer = 0;
     this.car.setCockpitVisible(this.cockpitView, true);
-    this.syncHeadlightShadows(0);
     this.emitHud();
     this.callbacks.onToast('🚗 已回到驾驶座，继续雪夜驰行');
   }
@@ -959,7 +1022,6 @@ export class ChristmasNightEngine {
 
   cycleHeadlight(): HeadlightMode {
     const m = this.car.cycleHeadlight();
-    this.syncHeadlightShadows(this.getCurrentPlayerPos().distanceTo(this.car.position));
     this.sound.playClick();
     this.emitHud();
     return m;
@@ -1046,24 +1108,24 @@ export class ChristmasNightEngine {
     let heading = 0;
 
     if (id === 'square') {
-      tx = 19;
-      tz = 65;
-      heading = Math.atan2(lm.x - tx, -(lm.z - tz));
+      tx = SQUARE_POS.x + 18;
+      tz = SQUARE_POS.z - 1;
+      heading = Math.atan2(SQUARE_POS.x - tx, -(SQUARE_POS.z - tz));
     } else if (id === 'campfire') {
-      tx = 81;
-      tz = 15;
-      heading = Math.atan2(lm.x - tx, -(lm.z - tz));
+      tx = CAMPFIRE_POS.x - 8;
+      tz = CAMPFIRE_POS.z + 2;
+      heading = Math.atan2(CAMPFIRE_POS.x - tx, -(CAMPFIRE_POS.z - tz));
     } else if (id === 'pier') {
-      tx = -64;
-      tz = -12;
+      tx = PIER_BOUNDS.minX - 7;
+      tz = PIER_BOUNDS.centerZ;
       heading = Math.PI * 0.5;
     } else if (id === 'summit') {
-      tx = 12;
-      tz = -126;
+      tx = SUMMIT_POS.x;
+      tz = SUMMIT_POS.z - 0.5;
       heading = Math.PI;
     } else if (id === 'cabin') {
-      tx = CABIN_POS.x;
-      tz = CABIN_POS.z + CABIN_POS.depth * 0.5 + 8.5;
+      tx = CABIN_POS.x + 1;
+      tz = CABIN_POS.z + CABIN_POS.depth * 0.5 + 5.8;
       heading = 0;
     }
 
@@ -1261,6 +1323,7 @@ export class ChristmasNightEngine {
       treeLit: false,
       sittingCampfire: false,
       snowmenCount: 0,
+      gingerbreadUnboxed: false,
       midnightWaveProgress: 0,
     };
     const activePrompt = this.photoMode ? null : this.getCurrentActivePrompt();
@@ -1309,6 +1372,7 @@ export class ChristmasNightEngine {
       photoMode: this.photoMode,
       photoFilter: this.photoFilter,
       snowmenCount: actState.snowmenCount,
+      gingerbreadUnboxed: actState.gingerbreadUnboxed,
       activePrompt,
       debugStats: this.debugMode ? this.getPerfStats() : null,
     };
@@ -1316,6 +1380,15 @@ export class ChristmasNightEngine {
 
   private emitHud(): void {
     this.callbacks.onHudUpdate(this.getHudSnapshot());
+  }
+
+  /**
+   * 关闭 preserveDrawingBuffer 后，在截屏/冲印明信片前同步渲染 1 帧，
+   * 保证紧随其后的同步 ctx.drawImage(sceneCanvas, ...) 捕获到完整实景画面
+   */
+  renderSyncForCapture(): void {
+    if (!this.ready) return;
+    this.renderCurrentFrame();
   }
 
   private renderCurrentFrame(): void {
@@ -1365,12 +1438,12 @@ export class ChristmasNightEngine {
 
     if (!this.started) {
       this.introAngle += dt * 0.11;
-      const r = 34;
-      const cx = Math.sin(this.introAngle) * r;
-      const cz = 62 + Math.cos(this.introAngle) * r;
-      const cy = getTerrainHeight(cx, cz) + 9.5;
+      const r = 24;
+      const cx = SQUARE_POS.x + Math.sin(this.introAngle) * r;
+      const cz = SQUARE_POS.z + Math.cos(this.introAngle) * r;
+      const cy = getTerrainHeight(cx, cz) + 8.0;
       this.camera.position.set(cx, cy, cz);
-      this.camera.lookAt(0, 7.2, 54);
+      this.camera.lookAt(SQUARE_POS.x, 6.2, SQUARE_POS.z - 4);
     } else if (this.photoMode) {
       this.updatePhotoCamera();
     } else if (this.mode === 'drive') {
@@ -1383,7 +1456,6 @@ export class ChristmasNightEngine {
 
     const playerPos = this.getCurrentPlayerPos();
     const distToCar = playerPos.distanceTo(this.car.position);
-    this.syncHeadlightShadows(distToCar);
 
     // 让月光实时阴影相机平滑锁定玩家周边 110m 区域，走到山谷哪一处都有清晰树影与建筑影
     if (this.quality === 'cinematic' && this.moonLight) {
@@ -1431,7 +1503,7 @@ export class ChristmasNightEngine {
     }
     this.wasInCabin = inCabin;
 
-    const distCampfire = Math.hypot(playerPos.x - 92, playerPos.z - 10);
+    const distCampfire = Math.hypot(playerPos.x - CAMPFIRE_POS.x, playerPos.z - CAMPFIRE_POS.z);
     const distCabinFire = Math.hypot(playerPos.x - CABIN_POS.x, playerPos.z - (CABIN_POS.z - 2.8));
     const fireProx = Math.max(
       Math.max(0, 1 - distCampfire / 22),
@@ -1474,8 +1546,8 @@ export class ChristmasNightEngine {
 
   private updateCampfireCamera(dt: number): void {
     this.campfireOrbitAngle += dt * 0.14;
-    const fireX = 92;
-    const fireZ = 10;
+    const fireX = CAMPFIRE_POS.x;
+    const fireZ = CAMPFIRE_POS.z;
     const fireY = getTerrainHeight(fireX, fireZ);
     const radius = 4.35;
     const targetX = fireX + Math.sin(this.campfireOrbitAngle) * radius;

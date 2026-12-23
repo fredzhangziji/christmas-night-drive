@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
+  CAMPFIRE_POS,
+  CAR_SPAWN,
+  GIFT_PICKUP_POS,
+  SQUARE_POS,
+  SURPRISE_GIFT_POS,
   getRoadNetwork,
   getTerrainHeight,
   isOnFrozenLake,
@@ -143,7 +148,7 @@ export class LivingWorld {
   // 2) 木屋窗内人物剪影（1 Draw Call）
   private silhouettes: WindowSilhouetteSlot[] = [];
   private silhouetteMesh!: THREE.InstancedMesh;
-  private readonly squareCenter = new THREE.Vector2(0, 66);
+  private readonly squareCenter = new THREE.Vector2(SQUARE_POS.x, SQUARE_POS.z);
 
   // 3) 广场圣诞合唱团（3 Draw Calls: bodies + books/candles + shared glow sprite）
   private carolers: CarolerSlot[] = [];
@@ -151,7 +156,7 @@ export class LivingWorld {
   private carolerBodyMesh!: THREE.InstancedMesh;
   private carolerCandleMesh!: THREE.InstancedMesh;
   private carolerFillLight!: THREE.PointLight;
-  private readonly carolersCenter = new THREE.Vector2(-6.5, 57.5);
+  private readonly carolersCenter = new THREE.Vector2(SQUARE_POS.x - 5.2, SQUARE_POS.z - 2.6);
 
   // 4) 环湖巡航冬夜轿车（5 Draw Calls: body + headlights + taillights + halo sprite + road pool）
   private passingCarGroup = new THREE.Group();
@@ -429,24 +434,28 @@ export class LivingWorld {
   private buildReindeerHerd(): void {
     const net = getRoadNetwork();
 
-    // 东岸篝火营地旁松林林缘 3 只 + 西南冰湖林间雪坡空地 2 只（全部避开道路与冰湖！）
+    // 东岸篝火营地旁松林林缘 3 只 + 西南冰湖林间雪坡空地 2 只（紧凑 280m 坐标，全部避开道路与冰湖！）
     const rawSpots: { x: number; z: number; yaw: number; scale: number; antlerScale: number; phase: number; cycleLen: number }[] = [
-      // 篝火营地东侧松林边缘（从篝火处望向松林即可清晰看见三只食草驯鹿！）
-      { x: 101.6, z: 4.8, yaw: -2.15, scale: 1.06, antlerScale: 1.12, phase: 0.4, cycleLen: 12.5 },
-      { x: 103.8, z: 9.4, yaw: -1.45, scale: 0.94, antlerScale: 0.86, phase: 3.1, cycleLen: 14.2 },
-      { x: 99.6, z: -1.4, yaw: -2.55, scale: 0.8, antlerScale: 0.64, phase: 5.7, cycleLen: 11.4 },
-      // 西南林缘雪地空地（沿西南弯道或栈桥附近可见）
-      { x: -53.8, z: 24.5, yaw: 0.85, scale: 1.04, antlerScale: 1.08, phase: 1.9, cycleLen: 13.6 },
-      { x: -49.2, z: 27.6, yaw: 1.65, scale: 0.92, antlerScale: 0.82, phase: 4.6, cycleLen: 15.0 },
+      // 篝火营地东侧松林边缘（从篝火处望向松林即可清晰看见三只食草驯鹿）
+      { x: CAMPFIRE_POS.x + 7.5, z: CAMPFIRE_POS.z - 4.0, yaw: -2.15, scale: 1.06, antlerScale: 1.12, phase: 0.4, cycleLen: 12.5 },
+      { x: CAMPFIRE_POS.x + 9.8, z: CAMPFIRE_POS.z + 1.5, yaw: -1.45, scale: 0.94, antlerScale: 0.86, phase: 3.1, cycleLen: 14.2 },
+      { x: CAMPFIRE_POS.x + 5.8, z: CAMPFIRE_POS.z - 8.5, yaw: -2.55, scale: 0.8, antlerScale: 0.64, phase: 5.7, cycleLen: 11.4 },
+      // 西南林缘雪地空地（沿西南弯道或栈桥附近可见，同时避开 (-28.5, 16.5) 林畔木屋与道路/冰湖）
+      { x: -35.5, z: 10.8, yaw: 0.85, scale: 1.04, antlerScale: 1.08, phase: 1.9, cycleLen: 13.6 },
+      { x: -31.8, z: 7.4, yaw: 1.55, scale: 0.92, antlerScale: 0.82, phase: 4.6, cycleLen: 15.0 },
     ];
 
     for (const sp of rawSpots) {
       let rx = sp.x;
       let rz = sp.z;
       // 安全防线：确保远离道路与冰湖
-      if (net.distanceToRoad(rx, rz) < 8.5 || isOnFrozenLake(rx, rz) || lakeNormalizedDist(rx, rz) < 1.15) {
-        rx += Math.sign(rx) * 4.5;
-        rz += Math.sign(rz) * 2.5;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (net.distanceToRoad(rx, rz) < 7.2 || isOnFrozenLake(rx, rz) || lakeNormalizedDist(rx, rz) < 1.15) {
+          rx += (Math.sign(rx) || 1) * 3.0;
+          rz += (Math.sign(rz) || 1) * 1.8;
+        } else {
+          break;
+        }
       }
       const ry = getTerrainHeight(rx, rz);
       this.reindeer.push({
@@ -591,13 +600,13 @@ export class LivingWorld {
   }
 
   private buildCabinWindowSilhouettes(): void {
-    // 广场周围 5 座北欧木屋的中心与缩放基准（与 town.ts 一致），优先与 HOUSE_DOORS 对齐
+    // 紧凑 280m 广场周边 5 座北欧木屋精确基准（与 town.ts SQUARE_HOUSES 一致），并按 HOUSE_DOORS 自动对齐
     const knownSquareHouses = [
-      { x: -24, z: 54, rot: 0.55, scale: 1.05 },
-      { x: -22, z: 75, rot: -0.65, scale: 0.95 },
-      { x: 24, z: 46, rot: -2.4, scale: 1.0 },
-      { x: 18, z: 86, rot: -2.75, scale: 1.1 },
-      { x: -4, z: 96, rot: 3.1, scale: 0.92 },
+      { x: -17.5, z: 25.5, rot: 0.92, scale: 0.92 },
+      { x: -20.5, z: 37.5, rot: 1.54, scale: 0.9 },
+      { x: 13.5, z: 22.5, rot: -0.68, scale: 0.92 },
+      { x: 8.5, z: 62.8, rot: -2.96, scale: 0.94 },
+      { x: -7.5, z: 62.5, rot: 2.86, scale: 0.9 },
     ];
 
     const matchedCenters = new Set<number>();
@@ -605,7 +614,7 @@ export class LivingWorld {
 
     for (const door of HOUSE_DOORS) {
       let bestIdx = -1;
-      let bestD2 = 64; // 8m 内直接匹配对应木屋精确中心与缩放
+      let bestD2 = 49; // 7m 内精确匹配对应木屋中心与缩放
       for (let i = 0; i < knownSquareHouses.length; i++) {
         const kh = knownSquareHouses[i];
         const dx = door.x - kh.x;
@@ -621,17 +630,17 @@ export class LivingWorld {
         const kh = knownSquareHouses[bestIdx];
         houseBases.push({ hx: kh.x, hz: kh.z, rotY: kh.rot, scale: kh.scale });
       } else {
-        // 若外部修改了门坐标，沿门朝向反向回推 4.4m 得到木屋中心
+        const fallbackScale = 0.92;
+        const doorstepLocalZ = 4.65 * fallbackScale;
         houseBases.push({
-          hx: door.x - Math.sin(door.rotY) * 4.4,
-          hz: door.z - Math.cos(door.rotY) * 4.4,
+          hx: door.x - Math.sin(door.rotY) * doorstepLocalZ,
+          hz: door.z - Math.cos(door.rotY) * doorstepLocalZ,
           rotY: door.rotY,
-          scale: 1.0,
+          scale: fallbackScale,
         });
       }
     }
 
-    // 也覆盖第 5 座广场木屋，让整圈木屋都有人烟灯火
     for (let i = 0; i < knownSquareHouses.length; i++) {
       if (!matchedCenters.has(i)) {
         const kh = knownSquareHouses[i];
@@ -646,13 +655,13 @@ export class LivingWorld {
       const cosR = Math.cos(hb.rotY);
       const sinR = Math.sin(hb.rotY);
 
-      const windowSideOffsets = idx % 2 === 0 ? [-2.02, 2.02] : [-2.02, 2.02];
+      const windowSideOffsets = [-2.02, 2.02];
       for (let wIdx = 0; wIdx < windowSideOffsets.length; wIdx++) {
-        // 留出 20% 自然留白，不显得每扇窗都一模一样
-        if (idx === 4 && wIdx === 1) continue;
+        // 留出自然留白，避免每扇窗完全重复
+        if (idx === 3 && wIdx === 1) continue;
         const lx = windowSideOffsets[wIdx] + (wIdx === 0 ? 0.14 : -0.12);
-        const ly = 2.08; // 窗下沿附近起身
-        const lz = 3.05; // 紧贴内凹暖光玻璃外侧 1.5cm，位于十字窗棂 (3.06~3.085) 之后！
+        const ly = 2.08;
+        const lz = 3.05;
 
         const wx = hb.hx + (lx * cosR + lz * sinR) * hb.scale;
         const wz = hb.hz + (-lx * sinR + lz * cosR) * hb.scale;
@@ -776,10 +785,16 @@ export class LivingWorld {
   }
 
   private buildSquareCarolers(): void {
-    const treeX = 0;
-    const treeZ = 62;
-    const arcCenterX = this.carolersCenter.x;
-    const arcCenterZ = this.carolersCenter.y;
+    const treeX = SQUARE_POS.x;
+    const treeZ = SQUARE_POS.z;
+    // 在 (SQUARE_POS.x - 5.2, SQUARE_POS.z - 2.6) 附近面向圣诞树围成温馨小弧，并与礼盒堆/神秘大礼盒保持充裕净空
+    let arcCenterX = this.carolersCenter.x;
+    let arcCenterZ = this.carolersCenter.y;
+    if (Math.hypot(arcCenterX - GIFT_PICKUP_POS.x, arcCenterZ - GIFT_PICKUP_POS.z) < 2.6) {
+      arcCenterX = SQUARE_POS.x - 5.7;
+      arcCenterZ = SQUARE_POS.z - 1.4;
+      this.carolersCenter.set(arcCenterX, arcCenterZ);
+    }
     const baseAngle = Math.atan2(treeX - arcCenterX, treeZ - arcCenterZ);
     const tangentX = Math.cos(baseAngle);
     const tangentZ = -Math.sin(baseAngle);
@@ -797,10 +812,20 @@ export class LivingWorld {
 
     for (let i = 0; i < 5; i++) {
       const frac = i - 2; // -2 .. +2
-      const lateral = frac * 0.92;
-      const curveBack = -Math.abs(frac) * 0.24; // 面向圣诞树微弯成温馨弧形
-      const cx = arcCenterX + tangentX * lateral + fwdX * curveBack;
-      const cz = arcCenterZ + tangentZ * lateral + fwdZ * curveBack;
+      const lateral = frac * 0.72;
+      const curveBack = -Math.abs(frac) * 0.22; // 面向圣诞树微弯成温馨弧形
+      let cx = arcCenterX + tangentX * lateral + fwdX * curveBack;
+      let cz = arcCenterZ + tangentZ * lateral + fwdZ * curveBack;
+      // 避让礼物堆与神秘礼盒
+      for (const avoid of [GIFT_PICKUP_POS, SURPRISE_GIFT_POS]) {
+        const adx = cx - avoid.x;
+        const adz = cz - avoid.z;
+        const ad = Math.hypot(adx, adz);
+        if (ad < 1.85 && ad > 1e-4) {
+          cx = avoid.x + (adx / ad) * 1.85;
+          cz = avoid.z + (adz / ad) * 1.85;
+        }
+      }
       const cy = getTerrainHeight(cx, cz) + 0.14; // 稳立在广场石阶平面上
       const rotY = Math.atan2(treeX - cx, treeZ - cz);
 
@@ -1006,7 +1031,8 @@ export class LivingWorld {
     this.passingCarGroup.add(poolMesh);
 
     this.group.add(this.passingCarGroup);
-    this.syncPassingCarTransform(0, new THREE.Vector3(27, 0, 61), new THREE.Vector3(27, 0, 61));
+    const spawnPlaceholder = new THREE.Vector3(CAR_SPAWN.x, 0, CAR_SPAWN.z);
+    this.syncPassingCarTransform(0, spawnPlaceholder, spawnPlaceholder);
   }
 
   private syncPassingCarTransform(dt: number, playerPos: THREE.Vector3, carPos: THREE.Vector3): void {

@@ -1,17 +1,21 @@
 import * as THREE from 'three';
 import type { LandmarkDef, SurfaceType } from '../types';
 
-export const WORLD_SIZE = 440;
-export const WORLD_PLAYABLE_RADIUS = 178;
+export const WORLD_SIZE = 280;
+export const WORLD_PLAYABLE_RADIUS = 112;
 
-export const LAKE_CENTER = { x: 0, z: -18 } as const;
-export const LAKE_RX = 52;
-export const LAKE_RZ = 37;
+export const LAKE_CENTER = { x: 0, z: -12 } as const;
+export const LAKE_RX = 33;
+export const LAKE_RZ = 24;
+
+export const SQUARE_POS = { x: 0, z: 38 } as const;
+export const CAMPFIRE_POS = { x: 56, z: 6 } as const;
+export const SUMMIT_POS = { x: 8, z: -80 } as const;
 
 // 森林暖炉木屋精确几何常量（室内外通行、碰撞与音频共用）
 export const CABIN_POS = {
-  x: -96,
-  z: -66,
+  x: -58,
+  z: -42,
   width: 9.2,
   depth: 8.2,
   doorHalfWidth: 1.35,
@@ -20,19 +24,24 @@ export const CABIN_POS = {
 
 // 冰湖极光木栈桥（从西岸向东伸入冰湖）
 export const PIER_BOUNDS = {
-  minX: -56,
-  maxX: -30,
-  centerZ: -12,
-  halfWidth: 2.35,
+  minX: -36,
+  maxX: -19,
+  centerZ: -8,
+  halfWidth: 2.25,
   deckY: 0.72,
 };
 
-// 车辆出生点（圣诞树广场东侧公路，车头面向圣诞树广场）
+// 车辆出生点（圣诞广场东侧入口，车头正对节庆欢迎木拱门与广场圣诞巨树）
 export const CAR_SPAWN = {
-  x: 27,
-  z: 61,
-  heading: -Math.PI * 0.56, // 面向西偏北，透过挡风玻璃第一眼望见广场圣诞树与雪夜公路
+  x: 18,
+  z: 37,
+  heading: -Math.PI * 0.54,
 };
+
+// 圣诞广场核心互动点单源常量
+export const SURPRISE_GIFT_POS = { x: 4.2, z: 33.8 } as const;
+export const GIFT_PICKUP_POS = { x: -4.4, z: 33.6 } as const;
+export const TREE_SWITCH_POS = { x: 3.6, z: 38.4 } as const;
 
 export const LANDMARK_DEFS: LandmarkDef[] = [
   {
@@ -40,10 +49,10 @@ export const LANDMARK_DEFS: LandmarkDef[] = [
     name: '圣诞树广场',
     shortName: '圣诞广场',
     icon: '🎄',
-    x: 0,
-    z: 62,
-    radius: 22,
-    subtitle: '巨型雪松与满镇琥珀灯火',
+    x: SQUARE_POS.x,
+    z: SQUARE_POS.z,
+    radius: 18,
+    subtitle: '巨型雪松、圣诞集市与满镇琥珀灯火',
     blessing: '愿今夜圣诞树上的每一盏暖灯，都照亮你新一年的归途。',
   },
   {
@@ -51,9 +60,9 @@ export const LANDMARK_DEFS: LandmarkDef[] = [
     name: '林间雪夜篝火',
     shortName: '篝火营地',
     icon: '🔥',
-    x: 92,
-    z: 10,
-    radius: 17,
+    x: CAMPFIRE_POS.x,
+    z: CAMPFIRE_POS.z,
+    radius: 14,
     subtitle: '柴火噼啪作响，松林里最暖的一隅',
     blessing: '大雪落在松枝上，而炉火与笑声都恰逢其时。',
   },
@@ -62,9 +71,9 @@ export const LANDMARK_DEFS: LandmarkDef[] = [
     name: '冰湖极光栈桥',
     shortName: '冰湖栈桥',
     icon: '🌉',
-    x: -35,
-    z: -12,
-    radius: 14,
+    x: -22,
+    z: PIER_BOUNDS.centerZ,
+    radius: 12,
     subtitle: '步入冰湖中央，看极光与雪影倒映',
     blessing: '世界安静下来的时候，连雪花飘落冰面都有回声。',
     walkPreferred: true,
@@ -74,9 +83,9 @@ export const LANDMARK_DEFS: LandmarkDef[] = [
     name: '雪山星空观景台',
     shortName: '山顶观景台',
     icon: '🏔️',
-    x: 12,
-    z: -128,
-    radius: 20,
+    x: SUMMIT_POS.x,
+    z: SUMMIT_POS.z,
+    radius: 16,
     subtitle: '俯瞰整座圣诞灯火山谷',
     blessing: '翻过积雪盘山弯道，整片圣诞星夜都在你脚下闪光。',
   },
@@ -87,7 +96,7 @@ export const LANDMARK_DEFS: LandmarkDef[] = [
     icon: '🏠',
     x: CABIN_POS.x,
     z: CABIN_POS.z,
-    radius: 14,
+    radius: 13,
     subtitle: '推门入室，守壁炉看窗外大雪',
     blessing: '外面风雪再大，总有一扇暖黄的窗和一炉热火为你留着。',
     walkPreferred: true,
@@ -163,44 +172,45 @@ export function isNearCabinPorch(x: number, z: number): boolean {
 }
 
 /**
- * 确定性雪谷高度场：确保地形、道路、建筑、树木、车辆和行人共享同一高度基准
+ * 确定性 280m 紧凑北欧圣诞雪谷高度场：确保地形、道路、建筑、树木、车辆和行人共享同一高度基准
  */
 export function getTerrainHeight(x: number, z: number): number {
-  // 1) 基础缓坡丘陵
-  let h = 2.6 + fbm(x * 0.011, z * 0.011) * 3.1 + fbm(x * 0.028 + 4.3, z * 0.028 - 2.1) * 0.85;
+  // 1) 基础紧凑丘陵起伏
+  let h = 2.4 + fbm(x * 0.015, z * 0.015) * 2.5 + fbm(x * 0.036 + 4.3, z * 0.036 - 2.1) * 0.72;
 
-  // 2) 北侧雪山抬升（通往观景台，平缓爬坡）
-  const summitDist = Math.hypot((x - 12) * 0.9, z + 128);
-  const northMountain = 16.5 * (1 - smoothstep(14, 96, summitDist));
+  // 2) 北侧雪山抬升（以 SUMMIT_POS 为峰顶平缓爬坡）
+  const summitDist = Math.hypot((x - SUMMIT_POS.x) * 0.9, z - SUMMIT_POS.z);
+  const northMountain = 14.5 * (1 - smoothstep(12, 62, summitDist));
   h += northMountain;
 
-  // 观景台顶部平地压平，便于停车和散步赏景
-  const summitFlat = 1 - smoothstep(12, 24, Math.hypot(x - 12, z + 128));
-  h = THREE.MathUtils.lerp(h, 17.8, summitFlat);
+  // 观景台顶部平地压平，便于停车和散步俯瞰灯火山谷
+  const summitFlat = 1 - smoothstep(10, 20, Math.hypot(x - SUMMIT_POS.x, z - SUMMIT_POS.z));
+  h = THREE.MathUtils.lerp(h, 15.8, summitFlat);
 
-  // 3) 圣诞树广场平地（南岸中心）
-  const squareFlat = 1 - smoothstep(22, 42, Math.hypot(x - 0, z - 62));
+  // 3) 圣诞树广场平地（南岸中心，紧密拥抱集市与木屋群）
+  const squareFlat = 1 - smoothstep(18, 30, Math.hypot(x - SQUARE_POS.x, z - SQUARE_POS.z));
   h = THREE.MathUtils.lerp(h, 1.9, squareFlat);
 
-  // 4) 篝火营地平地（东岸林间）
-  const campFlat = 1 - smoothstep(12, 24, Math.hypot(x - 92, z - 10));
-  h = THREE.MathUtils.lerp(h, 3.0, campFlat);
+  // 4) 篝火营地平地（东岸松林空地）
+  const campFlat = 1 - smoothstep(10, 18, Math.hypot(x - CAMPFIRE_POS.x, z - CAMPFIRE_POS.z));
+  h = THREE.MathUtils.lerp(h, 2.8, campFlat);
 
-  // 5) 森林暖炉小屋平地（西北松林）
-  const cabinFlat = 1 - smoothstep(11, 23, Math.hypot(x - CABIN_POS.x, z - CABIN_POS.z));
-  h = THREE.MathUtils.lerp(h, 4.6, cabinFlat);
+  // 5) 森林暖炉小屋平地（西北松林缓台）
+  const cabinFlat = 1 - smoothstep(10, 19, Math.hypot(x - CABIN_POS.x, z - CABIN_POS.z));
+  h = THREE.MathUtils.lerp(h, 4.2, cabinFlat);
 
-  // 6) 冰湖盆地与缓坡入湖通道（南岸/东南岸尤为平缓，开车可直接溜进冰湖）
+  // 6) 冰湖盆地与缓坡入湖通道（南岸开阔平缓，开车可直接溜进冰湖）
   const lakeD = lakeNormalizedDist(x, z);
-  const lakeBlend = smoothstep(0.95, 1.38, lakeD);
+  const lakeBlend = smoothstep(0.95, 1.36, lakeD);
   h *= lakeBlend;
 
-  // 7) 远山边界环抱（半径 > 158m 起平滑抬升为群山，封住视野边缘）
+  // 7) 高山碗状群峰环抱（半径 92..136m 拔起至 ~38m，将整座 280m 圣诞村庄温柔环抱在雪山盆地中）
   const radial = Math.hypot(x, z);
-  const rimT = smoothstep(158, 224, radial);
+  const rimT = smoothstep(92, 136, radial);
   if (rimT > 0) {
-    const ridgeNoise = 0.65 + 0.35 * (valueNoise(x * 0.025, z * 0.025) + 0.5 * valueNoise(x * 0.06, z * 0.06));
-    h += rimT * rimT * 42 * ridgeNoise;
+    const ridgeNoise =
+      0.65 + 0.35 * (valueNoise(x * 0.032, z * 0.032) + 0.5 * valueNoise(x * 0.075, z * 0.075));
+    h += rimT * rimT * 38 * ridgeNoise;
   }
 
   return h;
@@ -214,7 +224,7 @@ export function getWalkGroundHeight(x: number, z: number): number {
 
   // 冰湖栈桥（从西岸缓步走上木栈桥）
   if (isOnPier(x, z)) {
-    const shoreBlend = smoothstep(PIER_BOUNDS.minX, PIER_BOUNDS.minX + 3.2, x);
+    const shoreBlend = smoothstep(PIER_BOUNDS.minX, PIER_BOUNDS.minX + 3.0, x);
     return Math.max(baseH, THREE.MathUtils.lerp(baseH, PIER_BOUNDS.deckY, shoreBlend));
   }
 
@@ -269,50 +279,50 @@ function sampleCurve(curve: THREE.CatmullRomCurve3, segments: number): RoadSampl
 export function getRoadNetwork(): RoadNetwork {
   if (cachedRoadNetwork) return cachedRoadNetwork;
 
-  // 环湖圣诞主干道（闭合曲线）
+  // 紧凑环湖圣诞主干道（闭合曲线，紧密串联 5 大地标）
   const mainPoints = [
-    [0, 82],      // 广场南环
-    [38, 74],     // 广场东口
-    [76, 46],     // 东南松林弯
-    [82, 10],     // 篝火营地西侧
-    [84, -30],    // 东岸光廊拱门入口
-    [70, -64],    // 东北湖岸（森林灯廊段）
-    [32, -74],    // 北岸分叉口（通往雪山观景台）
-    [-22, -72],   // 西北湖岸
-    [-68, -56],   // 暖炉小屋支路分叉
-    [-76, -12],   // 冰湖栈桥岸边停车区
-    [-68, 36],    // 西南雪坡弯
-    [-38, 72],    // 广场西口
+    [0, 54],      // 广场南环
+    [24, 48],     // 广场东南弯
+    [46, 28],     // 东南松林弯
+    [49, 6],      // 篝火营地西侧
+    [51, -18],    // 东岸林道
+    [43, -40],    // 东北湖岸
+    [20, -47],    // 北岸分叉口（通往雪山观景台）
+    [-14, -46],   // 西北湖岸
+    [-42, -35],   // 暖炉小屋支路分叉
+    [-47, -8],    // 冰湖栈桥岸边停车区
+    [-42, 22],    // 西南雪坡弯
+    [-24, 46],    // 广场西南口
   ].map(([x, z]) => new THREE.Vector3(x, getTerrainHeight(x, z), z));
 
   const mainLoop = new THREE.CatmullRomCurve3(mainPoints, true, 'catmullrom', 0.45);
 
   // 盘山支路：从北岸分叉口平滑 S 弯登上雪山观景台
   const summitPoints = [
-    [32, -74],
-    [52, -88],
-    [56, -108],
-    [40, -122],
-    [22, -128],
-    [12, -128],
+    [20, -47],
+    [33, -55],
+    [35, -67],
+    [25, -76],
+    [14, -80],
+    [8, -80],
   ].map(([x, z]) => new THREE.Vector3(x, getTerrainHeight(x, z), z));
   const summitBranch = new THREE.CatmullRomCurve3(summitPoints, false, 'catmullrom', 0.45);
 
   // 暖炉小屋短支路（从主路拐到小屋门前空地）
   const cabinPoints = [
-    [-68, -56],
-    [-82, -56],
-    [-94, -56],
+    [-42, -35],
+    [-50, -35],
+    [-57, -35],
   ].map(([x, z]) => new THREE.Vector3(x, getTerrainHeight(x, z), z));
   const cabinSpur = new THREE.CatmullRomCurve3(cabinPoints, false, 'catmullrom', 0.45);
 
-  const mainLoopSamples = sampleCurve(mainLoop, 220);
-  const summitSamples = sampleCurve(summitBranch, 72);
-  const cabinSpurSamples = sampleCurve(cabinSpur, 26);
+  const mainLoopSamples = sampleCurve(mainLoop, 200);
+  const summitSamples = sampleCurve(summitBranch, 64);
+  const cabinSpurSamples = sampleCurve(cabinSpur, 22);
   const samples = [...mainLoopSamples, ...summitSamples, ...cabinSpurSamples];
 
-  // 空间网格加速最近道路距离查询（避免每帧遍历 300 个点）
-  const cellSize = 18;
+  // 空间网格加速最近道路距离查询（避免每帧遍历数百个点）
+  const cellSize = 14;
   const grid = new Map<string, RoadSample[]>();
   for (const s of samples) {
     const cx = Math.floor(s.x / cellSize);
@@ -366,11 +376,11 @@ export function getSurfaceType(x: number, z: number, isWalking: boolean): Surfac
     return 'ice';
   }
   const roadDist = getRoadNetwork().distanceToRoad(x, z);
-  if (roadDist < 4.9) {
+  if (roadDist < 4.5) {
     return 'road';
   }
   // 广场区域路面
-  if (Math.hypot(x, z - 62) < 20) {
+  if (Math.hypot(x - SQUARE_POS.x, z - SQUARE_POS.z) < 16.5) {
     return 'road';
   }
   return 'snow';
@@ -429,7 +439,7 @@ export class CollisionWorld {
     let rz = z;
     let hit = false;
 
-    // 圆形碰撞体（大树、圣诞树、帐篷、石头、路灯柱等）
+    // 圆形碰撞体（大树、圣诞树、摊位、石头、路灯柱等）
     for (let i = 0; i < this.circles.length; i++) {
       const c = this.circles[i];
       if (isCar ? !c.blocksCar : !c.blocksWalker) continue;

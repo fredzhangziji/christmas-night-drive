@@ -78,6 +78,7 @@ export async function generateChristmasPostcard(opts: PostcardOptions): Promise<
     sh = srcW / dstRatio;
     sy = (srcH - sh) * 0.5;
   }
+  // 必须保持同步执行（位于任何 await 之前！），确保在 preserveDrawingBuffer: false 下立即捕获刚渲染好的 WebGL 画面
   ctx.drawImage(opts.sceneCanvas, sx, sy, sw, sh, photoX, photoY, photoW, photoH);
 
   // 电影柔光暗角

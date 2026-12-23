@@ -1420,6 +1420,43 @@ body,
   margin-bottom: 8px;
 }
 
+/* Jellycat 姜饼人惊喜礼盒庆祝弹窗 */
+.gingerbread-card {
+  position: relative;
+  text-align: center;
+  background: linear-gradient(165deg, rgba(24, 17, 14, 0.94) 0%, rgba(12, 20, 34, 0.94) 100%);
+  border-color: rgba(255, 205, 134, 0.48);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.66),
+    0 0 36px rgba(245, 168, 72, 0.18),
+    inset 0 1px 0 rgba(255, 232, 186, 0.22);
+}
+
+.gingerbread-close {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+}
+
+.gingerbread-icon {
+  font-size: 40px;
+  margin-bottom: 10px;
+  letter-spacing: 0.08em;
+}
+
+.gingerbread-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--amber-bright);
+  margin-bottom: 10px;
+}
+
+.gingerbread-subtitle {
+  color: #e6dccf;
+  line-height: 1.65;
+  margin-bottom: 16px;
+}
+
 /* ========== 手机竖屏精细排版优化 ========== */
 @media (max-width: 720px) {
   .desktop-hint {

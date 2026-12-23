@@ -980,4 +980,184 @@ export class SoundEngine {
       pluck.start(time, Math.random() * 1.4, 0.025);
     }
   }
+
+  /**
+   * 拆开神秘圣诞礼盒时的欢庆序曲：
+   * 丝带弹开脆响 + 钢片琴/竖琴星光上行琶音（C5-E5-G5-B5-C6-E6-G6）+ 温暖柔和八音盒大九和弦
+   */
+  playGiftUnboxFanfare(): void {
+    if (!this.ctx || !this.masterGain) return;
+    const ctx = this.ctx;
+    const master = this.masterGain;
+    const now = ctx.currentTime;
+
+    // 1) 明亮欢快的丝带弹开噪声爆点 + 盒盖轻脆“啵”声
+    if (this.noiseBuffer) {
+      const ribbon = ctx.createBufferSource();
+      ribbon.buffer = this.noiseBuffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1600, now);
+      filter.frequency.exponentialRampToValueAtTime(4200, now + 0.09);
+      filter.Q.value = 1.8;
+
+      const rGain = ctx.createGain();
+      rGain.gain.setValueAtTime(0.0001, now);
+      rGain.gain.linearRampToValueAtTime(0.18, now + 0.006);
+      rGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.14);
+
+      ribbon.connect(filter);
+      filter.connect(rGain);
+      rGain.connect(master);
+      ribbon.start(now, Math.random() * 1.2, 0.16);
+    }
+
+    const pop = ctx.createOscillator();
+    const popGain = ctx.createGain();
+    pop.type = 'sine';
+    pop.frequency.setValueAtTime(220, now + 0.015);
+    pop.frequency.exponentialRampToValueAtTime(640, now + 0.06);
+    popGain.gain.setValueAtTime(0.0001, now + 0.015);
+    popGain.gain.linearRampToValueAtTime(0.11, now + 0.022);
+    popGain.gain.exponentialRampToValueAtTime(0.0006, now + 0.088);
+    pop.connect(popGain);
+    popGain.connect(master);
+    pop.start(now + 0.015);
+    pop.stop(now + 0.1);
+
+    // 2) 晶莹上行钢片琴/竖琴琶音（C5-E5-G5-B5-C6-E6-G6）
+    const arpNotes = [72, 76, 79, 83, 84, 88, 91];
+    arpNotes.forEach((midi, idx) => {
+      const t = now + 0.07 + idx * 0.068;
+      const isPeak = idx === arpNotes.length - 1;
+      const freq = midiToFreq(midi);
+      const dur = isPeak ? 1.35 : 0.92;
+      const amp = isPeak ? 0.13 : 0.105;
+
+      const osc = ctx.createOscillator();
+      const over2 = ctx.createOscillator();
+      const over3 = ctx.createOscillator();
+      const g2 = ctx.createGain();
+      const g3 = ctx.createGain();
+      const env = ctx.createGain();
+
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t);
+      over2.type = 'sine';
+      over2.frequency.setValueAtTime(freq * 2.0, t);
+      g2.gain.value = 0.24;
+
+      over3.type = 'triangle';
+      over3.frequency.setValueAtTime(freq * 3.0, t);
+      g3.gain.setValueAtTime(0.08, t);
+      g3.gain.exponentialRampToValueAtTime(0.0005, t + 0.22);
+
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.linearRampToValueAtTime(amp, t + 0.008);
+      env.gain.exponentialRampToValueAtTime(0.0006, t + dur);
+
+      osc.connect(env);
+      over2.connect(g2);
+      g2.connect(env);
+      over3.connect(g3);
+      g3.connect(env);
+      env.connect(master);
+
+      osc.start(t);
+      over2.start(t);
+      over3.start(t);
+      osc.stop(t + dur + 0.05);
+      over2.stop(t + dur + 0.05);
+      over3.stop(t + 0.26);
+    });
+
+    // 3) 温暖柔和八音盒大九和弦（Cmaj9：C4-E4-G4-B4-D5）
+    const chordStart = now + 0.56;
+    const chordFilter = ctx.createBiquadFilter();
+    chordFilter.type = 'lowpass';
+    chordFilter.frequency.setValueAtTime(1450, chordStart);
+    chordFilter.frequency.exponentialRampToValueAtTime(660, chordStart + 1.55);
+    chordFilter.Q.value = 0.7;
+    chordFilter.connect(master);
+
+    const chordNotes = [60, 64, 67, 71, 74];
+    chordNotes.forEach((midi, idx) => {
+      const t = chordStart + idx * 0.022;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(midiToFreq(midi), t);
+
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(0.052, t + 0.085);
+      gain.gain.exponentialRampToValueAtTime(0.0005, t + 1.65);
+
+      osc.connect(gain);
+      gain.connect(chordFilter);
+      osc.start(t);
+      osc.stop(t + 1.72);
+    });
+  }
+
+  /**
+   * 与姜饼人玩偶打招呼时的软萌俏皮三音木琴/铃铛弹跳声（G5-B5-D6）
+   */
+  playGingerbreadGiggle(): void {
+    if (!this.ctx || !this.masterGain) return;
+    const ctx = this.ctx;
+    const master = this.masterGain;
+    const now = ctx.currentTime;
+
+    const bounceNotes: Array<{ midi: number; offset: number; dur: number; amp: number }> = [
+      { midi: 79, offset: 0.0, dur: 0.28, amp: 0.13 },    // G5
+      { midi: 83, offset: 0.085, dur: 0.28, amp: 0.135 }, // B5
+      { midi: 86, offset: 0.175, dur: 0.54, amp: 0.145 }, // D6
+    ];
+
+    for (const note of bounceNotes) {
+      const t = now + note.offset;
+      const freq = midiToFreq(note.midi);
+
+      // 木琴温润基频（带极轻可爱上滑音）
+      const body = ctx.createOscillator();
+      body.type = 'sine';
+      body.frequency.setValueAtTime(freq * 0.985, t);
+      body.frequency.exponentialRampToValueAtTime(freq, t + 0.015);
+
+      // 马林巴木条特征 4 倍泛音（快速收敛）
+      const woodBar = ctx.createOscillator();
+      woodBar.type = 'sine';
+      woodBar.frequency.setValueAtTime(freq * 3.98, t);
+      const woodGain = ctx.createGain();
+      woodGain.gain.setValueAtTime(0.16, t);
+      woodGain.gain.exponentialRampToValueAtTime(0.0006, t + 0.068);
+
+      // 清脆铃铛 2 倍泛音余韵
+      const bell = ctx.createOscillator();
+      bell.type = 'sine';
+      bell.frequency.setValueAtTime(freq * 2.0, t);
+      const bellGain = ctx.createGain();
+      bellGain.gain.setValueAtTime(0.18, t);
+      bellGain.gain.exponentialRampToValueAtTime(0.0006, t + note.dur * 0.9);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.linearRampToValueAtTime(note.amp, t + 0.006);
+      env.gain.exponentialRampToValueAtTime(0.0006, t + note.dur);
+
+      body.connect(env);
+      woodBar.connect(woodGain);
+      woodGain.connect(env);
+      bell.connect(bellGain);
+      bellGain.connect(env);
+      env.connect(master);
+
+      body.start(t);
+      woodBar.start(t);
+      bell.start(t);
+      body.stop(t + note.dur + 0.04);
+      woodBar.stop(t + 0.085);
+      bell.stop(t + note.dur + 0.04);
+    }
+  }
 }

@@ -309,16 +309,23 @@ export class DashboardTexture {
   ctx: CanvasRenderingContext2D;
   texture: THREE.CanvasTexture;
   private lastDrawTime = -1;
-  private lastClockText = '23:40';
+  private lastClockText = '';
+  private lastSurface: SurfaceType | null = null;
+  private lastHeadlight: HeadlightMode | null = null;
+  private lastWiperOn: boolean | null = null;
+  private lastRadioLabel = '';
+  private lastGear: 'P' | 'R' | 'D' | null = null;
+  private wasHidden = false;
 
   constructor() {
-    const [canvas, ctx] = makeCanvas(1024, 320);
+    // 512x160 physical canvas with 0.5x logical 1024x320 transform -> 4x smaller RGBA upload
+    const [canvas, ctx] = makeCanvas(512, 160);
     this.canvas = canvas;
     this.ctx = ctx;
     this.texture = new THREE.CanvasTexture(canvas);
     this.texture.colorSpace = THREE.SRGBColorSpace;
     this.texture.anisotropy = 4;
-    this.update(0, 'road', 'high', true, 'FM 12.24 八音盒', 0, false, true, '23:40');
+    this.update(0, 'road', 'high', true, 'FM 12.24 八音盒', 0, false, true, '23:40', true);
   }
 
   update(
@@ -331,13 +338,40 @@ export class DashboardTexture {
     reversing: boolean,
     force = false,
     clockText = '23:40',
+    visible = true,
   ): void {
+    if (!visible) {
+      this.wasHidden = true;
+      return;
+    }
+
     const safeClock = clockText && clockText.trim() ? clockText.trim() : '23:40';
-    if (!force && safeClock === this.lastClockText && elapsed - this.lastDrawTime < 0.055) return;
+    const gear: 'P' | 'R' | 'D' = Math.abs(speedKmh) < 0.8 ? 'P' : reversing ? 'R' : 'D';
+    const stateChanged =
+      this.wasHidden ||
+      safeClock !== this.lastClockText ||
+      headlight !== this.lastHeadlight ||
+      wiperOn !== this.lastWiperOn ||
+      radioLabel !== this.lastRadioLabel ||
+      surface !== this.lastSurface ||
+      gear !== this.lastGear;
+
+    const minInterval = Math.abs(speedKmh) > 0.5 ? 0.12 : 0.45;
+    if (!force && !stateChanged && this.lastDrawTime >= 0 && elapsed - this.lastDrawTime < minInterval) {
+      return;
+    }
+
+    this.wasHidden = false;
     this.lastDrawTime = elapsed;
     this.lastClockText = safeClock;
+    this.lastSurface = surface;
+    this.lastHeadlight = headlight;
+    this.lastWiperOn = wiperOn;
+    this.lastRadioLabel = radioLabel;
+    this.lastGear = gear;
 
     const ctx = this.ctx;
+    ctx.setTransform(0.5, 0, 0, 0.5, 0, 0);
     ctx.clearRect(0, 0, 1024, 320);
 
     // ===== 1) 左侧信息副屏（x: 34..326）=====
@@ -432,7 +466,6 @@ export class DashboardTexture {
     ctx.stroke();
 
     // 中央数字时速与档位
-    const gear = Math.abs(speedKmh) < 0.8 ? 'P' : reversing ? 'R' : 'D';
     ctx.textAlign = 'center';
     ctx.fillStyle = gear === 'R' ? '#ff7d7d' : '#ffd285';
     ctx.font = '700 30px ui-monospace, monospace';

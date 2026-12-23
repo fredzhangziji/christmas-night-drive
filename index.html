@@ -9,6 +9,11 @@
     <meta name="theme-color" content="#060c18" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23060d18'/%3E%3Cpolygon points='32,8 14,36 24,36 12,52 52,52 40,36 50,36' fill='%232f8f5b'/%3E%3Ccircle cx='32' cy='11' r='4' fill='%23ffd97d'/%3E%3Crect x='28' y='52' width='8' height='6' fill='%237a4b2a'/%3E%3C/svg%3E"
+    />
     <title>雪夜驰行 · Christmas Night Drive</title>
     <meta
       name="description"
@@ -30,7 +35,7 @@
         <div class="loading-card">
           <div class="intro-badge">PHOTOREALISTIC PBR · HDRI · 3D MODELS</div>
           <h1 class="loading-title">雪夜驰行</h1>
-          <p class="loading-notice">请耐心等待，正在加载照片扫描级 PBR 材质、真实夜空 HDRI 与 3D 实景模型…</p>
+          <p class="loading-notice">请耐心等待，正在极速加载核心圣诞广场（其余场景细节将在后台静默载入）…</p>
           <div class="loading-bar-track">
             <div id="loading-bar-fill" class="loading-bar-fill" style="width: 6%"></div>
           </div>
@@ -436,6 +441,26 @@
             </button>
             <button id="retake-postcard-btn" class="secondary-btn" type="button">
               继续逛风景
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 拆开神秘圣诞礼物：Jellycat 姜饼人玩偶庆祝弹窗 -->
+      <div id="gingerbread-modal" class="modal-backdrop hidden">
+        <div class="modal-card compact gingerbread-card">
+          <button id="close-gingerbread" class="close-x gingerbread-close" type="button" aria-label="关闭">✕</button>
+          <div class="gingerbread-icon">🎁🧸🎀</div>
+          <h2 class="gingerbread-title">🎁 圣诞惊喜拆开啦！</h2>
+          <p class="modal-desc gingerbread-subtitle">
+            一只软绵绵、系着红蝴蝶结的 Jellycat 姜饼人玩偶从礼盒里跳了出来，正在圣诞树下向你招手——并且也在法拉利中控台为你安放了一只迷你同款，陪你雪夜兜风！
+          </p>
+          <div class="postcard-actions">
+            <button id="gingerbread-photo-btn" class="primary-btn small" type="button">
+              📸 和姜饼人合影
+            </button>
+            <button id="gingerbread-continue-btn" class="secondary-btn" type="button">
+              ✨ 继续逛圣诞夜
             </button>
           </div>
         </div>

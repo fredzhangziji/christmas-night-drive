@@ -16,6 +16,7 @@ import {
   createWindshieldFrostTexture,
   DashboardTexture,
 } from '../world/textures';
+import { createJellycatGingerbreadMan } from '../world/gingerbread';
 
 const TRACK_MAX = 180;
 const SPRAY_MAX = 72;
@@ -66,6 +67,8 @@ export class SnowCar {
   // 原生 GLB 骨骼/节点引用
   private steeringWheel: THREE.Object3D | null = null;
   private steeringBaseQuat = new THREE.Quaternion();
+  private steeringAxis = new THREE.Vector3(0, 1, 0);
+  private steeringSpinQuat = new THREE.Quaternion();
   private wheels: THREE.Object3D[] = [];
   private frontWheelSteerPivots: THREE.Group[] = [];
   private headlightBulbMats: THREE.MeshStandardMaterial[] = [];
@@ -79,6 +82,12 @@ export class SnowCar {
   };
   private dashClusterScreen!: THREE.Mesh;
   private dashboard = new DashboardTexture();
+  private forceDashboardRefresh = false;
+
+  // 副驾中控台迷你 Jellycat 姜饼人副驾搭档（开箱后解锁）
+  private dashboardGingerbreadMount = new THREE.Group();
+  private dashboardGingerbread: ReturnType<typeof createJellycatGingerbreadMan> | null = null;
+  private dashboardGingerbreadUnlocked = false;
 
   // 午夜座舱层次补光与低位暖琥珀氛围灯带
   private cabinBounceLight!: THREE.PointLight;
@@ -156,7 +165,29 @@ export class SnowCar {
     this.driverEyeAnchor.position.set(-0.346, 0.995, 0.17);
     this.hoodEyeAnchor.position.set(0, 1.18, -0.95);
 
-    this.root.add(this.carModel, this.driverEyeAnchor, this.hoodEyeAnchor);
+    // 副驾中控台上方迷你姜饼人底座（默认隐藏，开箱解锁后贴实落于真皮台面，零悬空）
+    const dashPlushX = 0.04;
+    const dashPlushZ = -0.64;
+    const dashPlushRotY = -0.35;
+    const dashPlushScale = 0.175;
+    const dashPlushY = this.computeDashboardPlushSeatY(
+      dashPlushX,
+      dashPlushZ,
+      dashPlushRotY,
+      dashPlushScale,
+    );
+    this.dashboardGingerbreadMount.name = 'dashboard_gingerbread_mount';
+    this.dashboardGingerbreadMount.position.set(dashPlushX, dashPlushY, dashPlushZ);
+    this.dashboardGingerbreadMount.rotation.order = 'YXZ';
+    this.dashboardGingerbreadMount.rotation.y = dashPlushRotY;
+    this.dashboardGingerbreadMount.visible = false;
+
+    this.root.add(
+      this.carModel,
+      this.driverEyeAnchor,
+      this.hoodEyeAnchor,
+      this.dashboardGingerbreadMount,
+    );
     this.root.position.copy(this.position);
     this.root.rotation.y = -this.heading;
     this.lastTrackPos.copy(this.position);
@@ -908,8 +939,82 @@ export class SnowCar {
     this.setHeadlightShadowsEnabled(enabled);
   }
 
+  /**
+   * 仅在画质档位切换时调用，游戏过程中切远近光/关灯绝不改动 castShadow，杜绝运行期着色器重编译卡顿！
+   */
   setHeadlightShadowsEnabled(enabled: boolean): void {
+    if (this.mainSpotLight.castShadow === enabled) return;
     this.mainSpotLight.castShadow = enabled;
+  }
+
+  /**
+   * 在初始化阶段（carModel 处于本地原点）向下射线探测中控台真皮台面高度，
+   * 取中心与左右脚掌落点的最低高度再微嵌 4mm，确保双脚严丝合缝贴实仪表台、绝不悬空漏雪。
+   */
+  private computeDashboardPlushSeatY(
+    x: number,
+    z: number,
+    rotY: number,
+    scale: number,
+  ): number {
+    const fallbackY = 0.828;
+    const targets: THREE.Mesh[] = [];
+    this.carModel.updateMatrixWorld(true);
+    this.carModel.traverse((obj) => {
+      if (obj instanceof THREE.Mesh && obj.material !== this.glassMat) {
+        targets.push(obj);
+      }
+    });
+    if (targets.length === 0) return fallbackY;
+
+    const raycaster = new THREE.Raycaster();
+    const down = new THREE.Vector3(0, -1, 0);
+    const origin = new THREE.Vector3();
+    const cosR = Math.cos(rotY);
+    const sinR = Math.sin(rotY);
+    const footSamples: Array<[number, number]> = [
+      [0, 0],
+      [-0.114 * scale, 0.022 * scale],
+      [0.114 * scale, 0.022 * scale],
+      [0, 0.08 * scale],
+    ];
+
+    let minDashY = Infinity;
+    for (const [lx, lz] of footSamples) {
+      const sx = x + lx * cosR + lz * sinR;
+      const sz = z - lx * sinR + lz * cosR;
+      origin.set(sx, 1.05, sz);
+      raycaster.set(origin, down);
+      const hits = raycaster.intersectObjects(targets, false);
+      for (const hit of hits) {
+        if (hit.point.y >= 0.76 && hit.point.y <= 0.92) {
+          if (hit.point.y < minDashY) minDashY = hit.point.y;
+          break;
+        }
+      }
+    }
+
+    if (!Number.isFinite(minDashY)) return fallbackY;
+    return THREE.MathUtils.clamp(minDashY - 0.004, 0.815, 0.855);
+  }
+
+  /**
+   * 拆开神秘圣诞礼盒后，在法拉利副驾中控台上方安放一只迷你 Jellycat 姜饼人玩偶！
+   */
+  unlockDashboardGingerbread(): void {
+    if (!this.dashboardGingerbread) {
+      const plushie = createJellycatGingerbreadMan(0.175);
+      plushie.group.traverse((obj: THREE.Object3D) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.castShadow = false;
+          obj.userData.skipGTAO = true;
+        }
+      });
+      this.dashboardGingerbreadMount.add(plushie.group);
+      this.dashboardGingerbread = plushie;
+    }
+    this.dashboardGingerbreadUnlocked = true;
+    this.dashboardGingerbreadMount.visible = this.carModel.visible;
   }
 
   setHeadlightShadowMapSize(size: number): void {
@@ -983,16 +1088,23 @@ export class SnowCar {
 
   setCockpitVisible(showCockpit: boolean, isPlayerInside: boolean): void {
     const insideCockpit = isPlayerInside && showCockpit;
-    this.carModel.visible = !isPlayerInside || showCockpit;
+    const wasDashVisible = this.dashClusterScreen.visible;
+    const showCarInterior = !isPlayerInside || showCockpit;
+    this.carModel.visible = showCarInterior;
     this.dashClusterScreen.visible = insideCockpit;
-    this.ambientStripGroup.visible = !isPlayerInside || showCockpit;
+    this.ambientStripGroup.visible = showCarInterior;
+    this.dashboardGingerbreadMount.visible = this.dashboardGingerbreadUnlocked && showCarInterior;
+    if (insideCockpit && !wasDashVisible) {
+      this.forceDashboardRefresh = true;
+    }
 
+    // 保持座舱点光源 visible 恒定为 true，仅调节 intensity 避免切换机盖视角时触发 NUM_POINT_LIGHTS 着色器重编译！
     if (this.cabinBounceLight) {
-      this.cabinBounceLight.visible = insideCockpit || !isPlayerInside;
+      this.cabinBounceLight.visible = true;
       this.cabinBounceLight.intensity = insideCockpit ? 0.28 : !isPlayerInside ? 0.09 : 0.0;
     }
     if (this.clusterFillLight) {
-      this.clusterFillLight.visible = insideCockpit || !isPlayerInside;
+      this.clusterFillLight.visible = true;
       this.clusterFillLight.intensity = insideCockpit ? 0.07 : !isPlayerInside ? 0.03 : 0.0;
     }
     if (this.ambientStripMat) {
@@ -1133,11 +1245,14 @@ export class SnowCar {
 
     // ✅ 修复方向盘左右方向：局部 +Y 沿转向柱指向车头前方，正角度为顺时针向右打方向！
     if (this.steeringWheel) {
-      const spinQ = new THREE.Quaternion().setFromAxisAngle(
-        new THREE.Vector3(0, 1, 0),
-        this.steerAngle * 1.45,
-      );
-      this.steeringWheel.quaternion.copy(this.steeringBaseQuat).multiply(spinQ);
+      this.steeringSpinQuat.setFromAxisAngle(this.steeringAxis, this.steerAngle * 1.45);
+      this.steeringWheel.quaternion.copy(this.steeringBaseQuat).multiply(this.steeringSpinQuat);
+    }
+
+    // ✅ 中控台迷你 Jellycat 姜饼人稳稳贴合仪表台轻快摇摆 + 过弯可爱惯性微倾（不离地蹦跳）
+    if (this.dashboardGingerbread && this.dashboardGingerbreadMount.visible) {
+      this.dashboardGingerbread.animate(elapsed, false);
+      this.dashboardGingerbreadMount.rotation.z = this.steerAngle * 0.16;
     }
 
     // ✅ 左右前轮真实偏转转向 + 4 个轮胎随车速真实滚动
@@ -1165,17 +1280,21 @@ export class SnowCar {
       m.emissiveIntensity = braking ? 3.8 : 1.3;
     }
 
-    this.dashboard.update(
-      this.forwardSpeed * 3.6,
-      this.surface,
-      this.headlightMode,
-      this.wiperOn,
-      radioLabel,
-      elapsed,
-      this.forwardSpeed < -0.3,
-      false,
-      clockText,
-    );
+    if (this.dashClusterScreen.visible) {
+      this.dashboard.update(
+        this.forwardSpeed * 3.6,
+        this.surface,
+        this.headlightMode,
+        this.wiperOn,
+        radioLabel,
+        elapsed,
+        this.forwardSpeed < -0.3,
+        this.forceDashboardRefresh,
+        clockText,
+        true,
+      );
+      this.forceDashboardRefresh = false;
+    }
 
     if (this.position.distanceTo(this.lastTrackPos) > 1.15) {
       this.stampTireTracks();

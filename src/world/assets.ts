@@ -8,7 +8,7 @@ export interface PhotoPBRSet {
   armMap: THREE.Texture; // R=AO, G=Roughness, B=Metalness (Poly Haven standard)
 }
 
-export interface LoadedAssets {
+export interface CoreAssets {
   nightEnvMap: THREE.Texture;
   textures: {
     cabinWood: PhotoPBRSet;
@@ -19,17 +19,24 @@ export interface LoadedAssets {
   };
   models: {
     car: THREE.Group;
-    heater: THREE.Group;
-    firePit: THREE.Group;
     streetLamp: THREE.Group;
     lantern: THREE.Group;
-    rockingChair: THREE.Group;
-    woodTable: THREE.Group;
-    oilLamp: THREE.Group;
-    coffeeMug: THREE.Group;
-    rock: THREE.Group;
-    stump: THREE.Group;
   };
+}
+
+export interface DeferredModels {
+  heater: THREE.Group;
+  firePit: THREE.Group;
+  rockingChair: THREE.Group;
+  woodTable: THREE.Group;
+  oilLamp: THREE.Group;
+  coffeeMug: THREE.Group;
+  rock: THREE.Group;
+  stump: THREE.Group;
+}
+
+export interface LoadedAssets extends CoreAssets {
+  models: CoreAssets['models'] & DeferredModels;
 }
 
 export type AssetProgressCallback = (percent: number, label: string) => void;
@@ -155,20 +162,91 @@ function configureTexture(
   return tex;
 }
 
-export async function loadAllRealisticAssets(
-  renderer: THREE.WebGLRenderer,
-  onProgress?: AssetProgressCallback,
-): Promise<LoadedAssets> {
-  const maxAniso = renderer.capabilities.getMaxAnisotropy();
-  const texLoader = new THREE.TextureLoader();
+function sanitizeGeometry(geo: THREE.BufferGeometry): void {
+  const pos = geo.attributes.position;
+  if (!pos || pos.count === 0) return;
 
+  // 快速路径：computeBoundingSphere 即可 O(N) 检测任意 NaN/Inf 顶点，避免移动端主线程逐顶点双循环扫描
+  geo.computeBoundingSphere();
+  if (Number.isFinite(geo.boundingSphere?.radius)) return;
+
+  let posDirty = false;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+      pos.setXYZ(i, 0, 0, 0);
+      posDirty = true;
+    }
+  }
+  if (posDirty) {
+    pos.needsUpdate = true;
+    geo.computeBoundingSphere();
+    geo.computeBoundingBox();
+  }
+
+  const nor = geo.attributes.normal;
+  if (nor) {
+    let norDirty = false;
+    for (let i = 0; i < nor.count; i++) {
+      if (
+        !Number.isFinite(nor.getX(i)) ||
+        !Number.isFinite(nor.getY(i)) ||
+        !Number.isFinite(nor.getZ(i))
+      ) {
+        nor.setXYZ(i, 0, 1, 0);
+        norDirty = true;
+      }
+    }
+    if (norDirty) nor.needsUpdate = true;
+  }
+}
+
+function createDracoGltfLoader(): { dracoLoader: DRACOLoader; gltfLoader: GLTFLoader } {
   const dracoLoader = new DRACOLoader();
   dracoLoader.setDecoderPath('./draco/');
+  // 移动端/微信 WebView 仅开 2 个 Draco WASM Worker，大幅降低峰值内存与主线程争抢
+  dracoLoader.setWorkerLimit(2);
   const gltfLoader = new GLTFLoader();
   gltfLoader.setDRACOLoader(dracoLoader);
+  return { dracoLoader, gltfLoader };
+}
 
-  // 2 组英雄 PBR 材质 + 3 张枝叶/木窗贴图 + 11 个 Draco 写实 3D 模型 = 16 项网络资源
-  const totalTasks = 16;
+function prepareLoadedModel(root: THREE.Group, maxAniso: number): THREE.Group {
+  const aniso = Math.min(8, maxAniso);
+  root.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      sanitizeGeometry(obj.geometry);
+      obj.castShadow = true;
+      obj.receiveShadow = true;
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m instanceof THREE.MeshStandardMaterial) {
+          if (m.map) m.map.anisotropy = aniso;
+          if (m.normalMap) m.normalMap.anisotropy = aniso;
+        }
+      }
+    }
+  });
+  return root;
+}
+
+/**
+ * 阶段 1（首屏阻塞核心资源，总计 <= 1.25 MB）：
+ * 仅加载 5 组小体积核心贴图 + 3 个核心模型（跑车、路灯、灯笼）并烘焙程序化星空环境光，
+ * 让玩家以 2~3 倍速度率先进入圣诞广场，其余 8 个配角模型交由阶段 2 后台静默载入。
+ */
+export async function loadCoreRealisticAssets(
+  renderer: THREE.WebGLRenderer,
+  onProgress?: AssetProgressCallback,
+): Promise<CoreAssets> {
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  const texLoader = new THREE.TextureLoader();
+  const { dracoLoader, gltfLoader } = createDracoGltfLoader();
+
+  // 2 组英雄 PBR 材质 + 3 张枝叶/木窗贴图 + 3 个核心 Draco 模型 = 8 项首屏资源
+  const totalTasks = 8;
   let completed = 0;
 
   const track = <T>(p: Promise<T>, label: string): Promise<T> =>
@@ -200,145 +278,146 @@ export async function loadAllRealisticAssets(
     return { map, normalMap, armMap };
   };
 
-  const sanitizeGeometry = (geo: THREE.BufferGeometry): void => {
-    const pos = geo.attributes.position;
-    if (pos) {
-      let dirty = false;
-      for (let i = 0; i < pos.count; i++) {
-        const x = pos.getX(i);
-        const y = pos.getY(i);
-        const z = pos.getZ(i);
-        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-          pos.setXYZ(i, 0, 0, 0);
-          dirty = true;
-        }
-      }
-      if (dirty) {
-        pos.needsUpdate = true;
-        geo.computeBoundingSphere();
-        geo.computeBoundingBox();
-      }
-    }
-    const nor = geo.attributes.normal;
-    if (nor) {
-      let dirty = false;
-      for (let i = 0; i < nor.count; i++) {
-        if (!Number.isFinite(nor.getX(i)) || !Number.isFinite(nor.getY(i)) || !Number.isFinite(nor.getZ(i))) {
-          nor.setXYZ(i, 0, 1, 0);
-          dirty = true;
-        }
-      }
-      if (dirty) nor.needsUpdate = true;
-    }
-  };
-
-  const loadModel = async (path: string, label: string): Promise<THREE.Group> => {
+  const loadCoreModel = async (path: string, label: string): Promise<THREE.Group> => {
     const gltf = await gltfLoader.loadAsync(path);
-    const root = gltf.scene;
-    root.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        sanitizeGeometry(obj.geometry);
-        obj.castShadow = true;
-        obj.receiveShadow = true;
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        for (const m of mats) {
-          if (m instanceof THREE.MeshStandardMaterial) {
-            if (m.map) m.map.anisotropy = Math.min(8, maxAniso);
-            if (m.normalMap) m.normalMap.anisotropy = Math.min(8, maxAniso);
-          }
-        }
-      }
-    });
+    const root = prepareLoadedModel(gltf.scene, maxAniso);
     completed++;
     const pct = Math.min(92, Math.round(10 + (completed / totalTasks) * 82));
     onProgress?.(pct, label);
     return root;
   };
 
-  onProgress?.(10, '正在加载精简英雄 WebP 材质与 11 个 Draco 写实 3D 模型…');
+  onProgress?.(10, '正在极速加载核心圣诞广场材质与跑车模型…');
 
-  const [
-    cabinWood,
-    oakFloor,
-    spruceBranch,
-    xmasBranch,
-    nordicWindow,
-    car,
-    heater,
-    firePit,
-    streetLamp,
-    lantern,
-    rockingChair,
-    woodTable,
-    oilLamp,
-    coffeeMug,
-    rock,
-    stump,
-  ] = await Promise.all([
-    loadPBR('brown_planks_04', 2, 2, '北欧木屋原木 PBR 材质已就绪'),
-    loadPBR('oak_wood_planks', 3, 3, '室内橡木地板 PBR 材质已就绪'),
-    track(
-      texLoader.loadAsync('./assets/textures/foliage/spruce_branch.webp').then((t) => {
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = Math.min(8, maxAniso);
-        return t;
-      }),
-      '冷杉覆雪针叶卡片已就绪',
-    ),
-    track(
-      texLoader.loadAsync('./assets/textures/foliage/xmas_branch.webp').then((t) => {
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = Math.min(8, maxAniso);
-        return t;
-      }),
-      '写实圣诞树枝叶贴图已就绪',
-    ),
-    track(
-      texLoader.loadAsync('./assets/textures/nordic_window.webp').then((t) => {
-        t.colorSpace = THREE.SRGBColorSpace;
-        t.anisotropy = Math.min(8, maxAniso);
-        return t;
-      }),
-      '北欧暖光冰霜木窗贴图已就绪',
-    ),
-    loadModel('./assets/models/ferrari.glb', '写实汽车与碳纤维真皮驾驶舱已加载'),
-    loadModel('./assets/models/scandinavian_masonry_heater.glb', '斯堪的纳维亚真实暖炉已加载'),
-    loadModel('./assets/models/stone_fire_pit.glb', '天然石砌篝火坑已加载'),
-    loadModel('./assets/models/street_lamp_01.glb', '欧式铸铁路灯已加载'),
-    loadModel('./assets/models/Lantern_01.glb', '古董黄铜灯笼已加载'),
-    loadModel('./assets/models/Rockingchair_01.glb', '古董实木摇椅已加载'),
-    loadModel('./assets/models/WoodenTable_02.glb', '乡村实木茶桌已加载'),
-    loadModel('./assets/models/vintage_oil_lamp.glb', '古董铜制油灯已加载'),
-    loadModel('./assets/models/coffeeMug.glb', '陶瓷咖啡杯已加载'),
-    loadModel('./assets/models/rock_07.glb', '北欧冰湖天然岩石已加载'),
-    loadModel('./assets/models/tree_stump_01.glb', '林间覆雪古树桩已加载'),
-  ]);
-
-  onProgress?.(94, '正在实时烘焙程序化深邃午夜星空环境光贴图…');
-  const nightEnvMap = buildProceduralNightEnvMap(renderer);
-  dracoLoader.dispose();
-
-  return {
-    nightEnvMap,
-    textures: {
+  try {
+    const [
       cabinWood,
       oakFloor,
       spruceBranch,
       xmasBranch,
       nordicWindow,
-    },
-    models: {
       car,
-      heater,
-      firePit,
       streetLamp,
       lantern,
+    ] = await Promise.all([
+      loadPBR('brown_planks_04', 2, 2, '北欧木屋原木 PBR 材质已就绪'),
+      loadPBR('oak_wood_planks', 3, 3, '室内橡木地板 PBR 材质已就绪'),
+      track(
+        texLoader.loadAsync('./assets/textures/foliage/spruce_branch.webp').then((t) => {
+          t.colorSpace = THREE.SRGBColorSpace;
+          t.anisotropy = Math.min(8, maxAniso);
+          return t;
+        }),
+        '冷杉覆雪针叶卡片已就绪',
+      ),
+      track(
+        texLoader.loadAsync('./assets/textures/foliage/xmas_branch.webp').then((t) => {
+          t.colorSpace = THREE.SRGBColorSpace;
+          t.anisotropy = Math.min(8, maxAniso);
+          return t;
+        }),
+        '写实圣诞树枝叶贴图已就绪',
+      ),
+      track(
+        texLoader.loadAsync('./assets/textures/nordic_window.webp').then((t) => {
+          t.colorSpace = THREE.SRGBColorSpace;
+          t.anisotropy = Math.min(8, maxAniso);
+          return t;
+        }),
+        '北欧暖光冰霜木窗贴图已就绪',
+      ),
+      loadCoreModel('./assets/models/ferrari.glb', '写实跑车与碳纤维真皮驾驶舱已加载'),
+      loadCoreModel('./assets/models/street_lamp_01.glb', '欧式铸铁路灯已加载'),
+      loadCoreModel('./assets/models/Lantern_01.glb', '古董黄铜灯笼已加载'),
+    ]);
+
+    onProgress?.(94, '正在实时烘焙程序化深邃午夜星空环境光贴图…');
+    const nightEnvMap = buildProceduralNightEnvMap(renderer);
+
+    return {
+      nightEnvMap,
+      textures: {
+        cabinWood,
+        oakFloor,
+        spruceBranch,
+        xmasBranch,
+        nordicWindow,
+      },
+      models: {
+        car,
+        streetLamp,
+        lantern,
+      },
+    };
+  } finally {
+    dracoLoader.dispose();
+  }
+}
+
+/**
+ * 阶段 2（后台静默增量加载 8 个配角模型）：
+ * 使用独立 DracoLoader（workerLimit=2）静默解码，完成后立即释放 Worker 与临时 URL。
+ */
+export async function loadDeferredPropModels(
+  renderer: THREE.WebGLRenderer,
+): Promise<DeferredModels> {
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  const { dracoLoader, gltfLoader } = createDracoGltfLoader();
+
+  const loadProp = async (path: string): Promise<THREE.Group> => {
+    const gltf = await gltfLoader.loadAsync(path);
+    return prepareLoadedModel(gltf.scene, maxAniso);
+  };
+
+  try {
+    const [
+      heater,
+      firePit,
       rockingChair,
       woodTable,
       oilLamp,
       coffeeMug,
       rock,
       stump,
+    ] = await Promise.all([
+      loadProp('./assets/models/scandinavian_masonry_heater.glb'),
+      loadProp('./assets/models/stone_fire_pit.glb'),
+      loadProp('./assets/models/Rockingchair_01.glb'),
+      loadProp('./assets/models/WoodenTable_02.glb'),
+      loadProp('./assets/models/vintage_oil_lamp.glb'),
+      loadProp('./assets/models/coffeeMug.glb'),
+      loadProp('./assets/models/rock_07.glb'),
+      loadProp('./assets/models/tree_stump_01.glb'),
+    ]);
+
+    return {
+      heater,
+      firePit,
+      rockingChair,
+      woodTable,
+      oilLamp,
+      coffeeMug,
+      rock,
+      stump,
+    };
+  } finally {
+    dracoLoader.dispose();
+  }
+}
+
+export async function loadAllRealisticAssets(
+  renderer: THREE.WebGLRenderer,
+  onProgress?: AssetProgressCallback,
+): Promise<LoadedAssets> {
+  const [core, deferred] = await Promise.all([
+    loadCoreRealisticAssets(renderer, onProgress),
+    loadDeferredPropModels(renderer),
+  ]);
+  return {
+    ...core,
+    models: {
+      ...core.models,
+      ...deferred,
     },
   };
 }
