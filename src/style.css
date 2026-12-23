@@ -303,7 +303,8 @@ body,
 }
 
 .primary-btn:active {
-  transform: scale(0.98);
+  transform: scale(0.96);
+  filter: brightness(0.95);
 }
 
 .secondary-btn {
@@ -315,6 +316,12 @@ body,
   color: var(--text-main);
   font-size: 14px;
   cursor: pointer;
+  transition: transform 0.1s ease, filter 0.1s ease;
+}
+
+.secondary-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .share-preview-btn {
@@ -343,8 +350,8 @@ body,
   pointer-events: auto;
 }
 
-/* ========== 3D 世界锚定：姜饼人神秘礼盒浮动高亮按钮 ========== */
-.world-gift-btn {
+/* ========== 3D 世界锚定：神秘礼盒浮动高亮按钮 ========== */
+.hud .world-gift-btn {
   position: fixed;
   top: 0;
   left: 0;
@@ -371,14 +378,26 @@ body,
     0 0 16px rgba(255, 204, 112, 0.34),
     inset 0 1px 0 rgba(255, 236, 190, 0.24);
   cursor: pointer;
-  will-change: transform;
+  opacity: 0;
+  scale: 0.94;
+  pointer-events: none;
+  will-change: transform, opacity;
   transition:
+    opacity 0.2s cubic-bezier(0.22, 1, 0.36, 1),
+    scale 0.14s ease,
+    filter 0.12s ease,
     background 0.22s ease,
     border-color 0.22s ease,
     color 0.22s ease,
     box-shadow 0.22s ease,
     padding 0.2s ease,
     font-size 0.2s ease;
+}
+
+.hud .world-gift-btn.is-visible {
+  opacity: 1;
+  scale: 1;
+  pointer-events: auto;
 }
 
 .world-gift-btn::after {
@@ -396,13 +415,13 @@ body,
   pointer-events: none;
 }
 
-.world-gift-btn:active {
+.hud .world-gift-btn.is-visible:active {
   scale: 0.96;
-  filter: brightness(0.96);
+  filter: brightness(1.08);
 }
 
 /* 走近/驶近（<= 6.5m）：高亮节日金红发光主行动按钮 */
-.world-gift-btn.is-ready {
+.hud .world-gift-btn.is-ready {
   min-height: 40px;
   padding: 8px 18px;
   border: 2px solid #ffe49c;
@@ -431,8 +450,13 @@ body,
   filter: drop-shadow(0 2px 6px rgba(255, 174, 68, 0.65));
 }
 
-.world-gift-btn.is-ready:hover {
+.hud .world-gift-btn.is-visible.is-ready:hover {
   filter: brightness(1.07);
+}
+
+.hud .world-gift-btn.is-visible.is-ready:active {
+  scale: 0.96;
+  filter: brightness(0.94);
 }
 
 @keyframes worldGiftPulse {
@@ -523,6 +547,12 @@ body,
 
 .pill-btn {
   cursor: pointer;
+  transition: transform 0.1s ease, filter 0.1s ease;
+}
+
+.pill-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .clock-pill {
@@ -690,6 +720,12 @@ body,
   -webkit-backdrop-filter: blur(10px);
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 0.1s ease, filter 0.1s ease;
+}
+
+.icon-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .share-accent-btn {
@@ -727,7 +763,17 @@ body,
   -webkit-backdrop-filter: blur(14px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 232, 186, 0.14);
   pointer-events: auto;
-  transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
+  transition:
+    transform 0.1s ease,
+    filter 0.1s ease,
+    border-color 0.25s ease,
+    box-shadow 0.25s ease,
+    background 0.25s ease;
+}
+
+.mission-guide-pill:active {
+  transform: scale(0.96);
+  filter: brightness(1.08);
 }
 
 .mission-guide-pill.is-onboarding {
@@ -856,6 +902,12 @@ body,
   flex-shrink: 0;
 }
 
+.mission-unpin-btn:active,
+.mission-open-btn:active,
+.mission-collapse-btn:active {
+  filter: brightness(1.14);
+}
+
 .mission-guide-pill.is-collapsed {
   align-self: flex-end;
   padding: 3px;
@@ -934,7 +986,13 @@ body,
   box-shadow: 0 10px 26px rgba(245, 173, 72, 0.42);
   cursor: pointer;
   pointer-events: auto;
+  transition: scale 0.1s ease, filter 0.1s ease;
   animation: pulseBtn 1.8s ease-in-out infinite;
+}
+
+.interact-btn:active {
+  scale: 0.96;
+  filter: brightness(0.94);
 }
 
 @keyframes pulseBtn {
@@ -949,14 +1007,15 @@ body,
 
 .toast-bar {
   max-width: min(90vw, 440px);
-  padding: 7px 14px;
-  border-radius: 999px;
+  padding: 6px 14px;
+  border-radius: 18px;
   background: rgba(14, 24, 42, 0.86);
   border: 1px solid rgba(247, 201, 126, 0.35);
   color: #fff2d6;
   font-size: 12.5px;
   line-height: 1.4;
   text-align: center;
+  text-wrap: balance;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
@@ -1003,11 +1062,12 @@ body,
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: transform 0.08s ease, background 0.1s ease, border-color 0.1s ease;
+  transition: transform 0.08s ease, filter 0.08s ease, background 0.1s ease, border-color 0.1s ease;
 }
 
 .touch-pad.pressed {
-  transform: scale(0.95);
+  transform: scale(0.96);
+  filter: brightness(1.1);
   background: rgba(247, 201, 126, 0.34);
   border-color: var(--amber);
 }
@@ -1102,6 +1162,12 @@ body,
   -webkit-backdrop-filter: blur(10px);
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 0.1s ease, filter 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.mini-toggle:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .mini-toggle.active {
@@ -1128,6 +1194,12 @@ body,
   backdrop-filter: blur(10px);
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 0.1s ease, filter 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.mode-switch-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .mode-switch-btn.primary-mode {
@@ -1215,11 +1287,12 @@ body,
   -webkit-backdrop-filter: blur(10px);
   cursor: pointer;
   white-space: nowrap;
-  transition: transform 0.1s ease, border-color 0.15s ease, background 0.15s ease;
+  transition: transform 0.1s ease, filter 0.1s ease, border-color 0.15s ease, background 0.15s ease;
 }
 
 .snow-pill-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.96);
+  filter: brightness(1.12);
   border-color: var(--amber);
   background: rgba(247, 201, 126, 0.24);
 }
@@ -1348,6 +1421,12 @@ body,
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
+  transition: transform 0.1s ease, filter 0.1s ease;
+}
+
+.photo-exit-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .photo-bottom-bar {
@@ -1385,7 +1464,12 @@ body,
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+  transition: transform 0.1s ease, filter 0.1s ease, background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.filter-chip:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .filter-chip.active {
@@ -1447,10 +1531,12 @@ body,
   box-shadow: 0 8px 24px rgba(245, 180, 88, 0.36);
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 0.1s ease, filter 0.1s ease;
 }
 
 .photo-shutter-btn:active {
-  transform: scale(0.98);
+  transform: scale(0.96);
+  filter: brightness(0.95);
 }
 
 /* ========== ?debug=1 真机性能监控条 ========== */
@@ -1573,6 +1659,12 @@ body,
   background: rgba(255, 255, 255, 0.08);
   color: var(--text-main);
   cursor: pointer;
+  transition: transform 0.1s ease, filter 0.1s ease;
+}
+
+.close-x:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .modal-desc {
@@ -1615,7 +1707,12 @@ body,
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.1s ease, filter 0.1s ease, background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.guide-tab-btn:active {
+  transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .guide-tab-btn.active {
@@ -1741,11 +1838,12 @@ body,
   color: var(--amber-bright);
   cursor: pointer;
   white-space: nowrap;
-  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+  transition: transform 0.1s ease, filter 0.1s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
 .guide-action-btn:active {
   transform: scale(0.96);
+  filter: brightness(1.12);
 }
 
 .guide-action-btn.is-pinned {
@@ -1962,13 +2060,13 @@ body,
     gap: 5px;
   }
 
-  .world-gift-btn {
+  .hud .world-gift-btn {
     min-height: 28px;
     padding: 4px 10px;
     font-size: 11.5px;
   }
 
-  .world-gift-btn.is-ready {
+  .hud .world-gift-btn.is-ready {
     min-height: 40px;
     padding: 8px 16px;
     font-size: 13.5px;
@@ -2048,8 +2146,11 @@ body,
   }
 
   .toast-bar {
+    max-width: min(88vw, 350px);
     font-size: 12px;
+    line-height: 1.4;
     padding: 6px 12px;
+    border-radius: 16px;
   }
 
   .controls-layer {

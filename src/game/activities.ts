@@ -104,12 +104,45 @@ const FIREFLY_PALETTE: readonly THREE.Color[] = [
 ];
 
 const GINGERBREAD_GREET_LINES: readonly string[] = [
-  '🧸 姜饼人开心地蹦了一下：「圣诞快乐！副驾上我也一直在陪你看雪哦～」',
-  '🧸 姜饼人挥挥小手：「外面的松树和雪光好美，我们再去冰湖边转转吧！」',
-  '🧸 姜饼人歪歪脑袋笑了：「刚出炉的肉桂香配上雪夜暖灯，今晚真是太治愈啦！」',
-  '🧸 姜饼人晃了晃红蝴蝶结：「听说给四栋木屋送完礼物，整条雪街都会亮起暖灯呢～」',
-  '🧸 姜饼人高高举起小手：「记得去篝火边暖暖手，还要一起等零点的圣诞烟花哦！」',
+  '🧸 饼饼蹦了一下：「圣诞快乐，一直陪你看雪哦～」',
+  '🧸 饼饼挥挥小手：「快带我去冰湖边兜风吧！」',
+  '🧸 饼饼歪歪脑袋：「今晚的雪夜暖灯好治愈呀～」',
+  '🧸 饼饼晃晃蝴蝶结：「给四栋木屋送完礼，整条街会更亮哦！」',
+  '🧸 饼饼举起小手：「去篝火边暖暖手，一起等零点烟花吧！」',
 ];
+
+function applyCappedPointsShader(
+  mat: THREE.PointsMaterial,
+  maxPx: number,
+  fadeNear: number,
+  fadeFar: number,
+): void {
+  const maxStr = maxPx.toFixed(1);
+  const nearStr = fadeNear.toFixed(2);
+  const farStr = fadeFar.toFixed(2);
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vPtNearFade;')
+      .replace(
+        '#include <logdepthbuf_vertex>',
+        `float ptCamDist = max( 0.0, -mvPosition.z );
+        vPtNearFade = smoothstep( ${nearStr}, ${farStr}, ptCamDist );
+        gl_PointSize = min( gl_PointSize, ${maxStr} );
+        if ( vPtNearFade < 0.01 ) {
+          gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+          gl_PointSize = 0.0;
+        }
+        #include <logdepthbuf_vertex>`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vPtNearFade;')
+      .replace(
+        '#include <alphatest_fragment>',
+        'diffuseColor.a *= vPtNearFade;\n#include <alphatest_fragment>',
+      );
+  };
+  mat.customProgramCacheKey = () => `act-capped-points-${maxStr}-${nearStr}-${farStr}`;
+}
 
 function toColoredGeo(
   raw: THREE.BufferGeometry,
@@ -541,6 +574,7 @@ interface DoorstepMarker {
   ringMesh: THREE.Mesh;
   chevron: THREE.Mesh;
   sparkle: THREE.Sprite;
+  sparkleBaseOpacity: number;
   deliveredGift: THREE.Mesh | null;
   deliverAnim: number;
 }
@@ -609,6 +643,7 @@ export class ActivitiesSystem {
   private readonly collisions: CollisionWorld;
   private readonly callbacks: ActivityCallbacks;
   private readonly lightPool?: DynamicLightPool;
+  private readonly isMobile: boolean;
 
   // A) 零点倒计时状态
   private countdownSecLeft = COUNTDOWN_TOTAL_REAL_SEC;
@@ -630,11 +665,15 @@ export class ActivitiesSystem {
   private surpriseLidPivot = new THREE.Group();
   private surpriseCushionMesh!: THREE.Mesh;
   private surpriseInteriorGlowSprite!: THREE.Sprite;
+  private surpriseBaseY = 0;
+  private readonly surpriseInteriorWorldPos = new THREE.Vector3();
+  private surpriseInteriorBaseOpacity = 0;
   private surpriseBeaconGroup = new THREE.Group();
   private surpriseBeaconRing!: THREE.Mesh;
   private surpriseBeaconChevron!: THREE.Mesh;
   private surpriseBeaconChevronMat!: THREE.MeshBasicMaterial;
   private surpriseBeaconSprite!: THREE.Sprite;
+  private surpriseBeaconBaseOpacity = 0.72;
   private surpriseAccentLight: THREE.PointLight | null = null;
   private surpriseVirtualLight: VirtualPointLight | null = null;
   private gingerbreadRig!: GingerbreadPlushRig;
@@ -657,21 +696,26 @@ export class ActivitiesSystem {
   private giftsDelivered = 0;
   private readonly deliveredHouseIds = new Set<string>();
   private giftStackGroup = new THREE.Group();
+  private giftBaseY = 0;
   private giftBeaconGroup = new THREE.Group();
   private giftBeaconChevron!: THREE.Mesh;
   private giftBeaconSprite!: THREE.Sprite;
+  private giftBeaconBaseOpacity = 0.62;
   private giftBeaconRing!: THREE.Mesh;
   private doorstepMarkers: DoorstepMarker[] = [];
 
   // D) 圣诞巨树灯开关状态与模型
   private treeLit = false;
+  private treeSwitchBaseY = 0;
   private switchLeverPivot = new THREE.Group();
   private switchLampMat!: THREE.MeshStandardMaterial;
   private switchGlowSprite!: THREE.Sprite;
+  private switchGlowBaseOpacity = 0.45;
   private treeSwitchBeaconGroup = new THREE.Group();
   private treeSwitchBeaconRing!: THREE.Mesh;
   private treeSwitchBeaconChevron!: THREE.Mesh;
   private treeSwitchBeaconSprite!: THREE.Sprite;
+  private treeSwitchBeaconBaseOpacity = 0.58;
   private leverAnim = 0;
 
   // E) 篝火烤火坐姿状态
@@ -726,10 +770,12 @@ export class ActivitiesSystem {
     collisions: CollisionWorld,
     callbacks: ActivityCallbacks,
     lightPool?: DynamicLightPool,
+    isMobile = false,
   ) {
     this.collisions = collisions;
     this.callbacks = callbacks;
     this.lightPool = lightPool;
+    this.isMobile = isMobile;
     this.giftsTotal = HOUSE_DOORS.length;
 
     this.buildSurpriseGiftBox();
@@ -755,9 +801,14 @@ export class ActivitiesSystem {
 
   private buildSurpriseGiftBox(): void {
     const baseY = getTerrainHeight(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z) + 0.14;
+    this.surpriseBaseY = baseY;
     this.surpriseGiftGroup.position.set(SURPRISE_GIFT_POS.x, baseY, SURPRISE_GIFT_POS.z);
     // 面向圣诞广场南偏东合影视角（与 Photo Mode 默认机位 photoOrbitYaw = 0.25 精准正面相对！）
     this.surpriseGiftGroup.rotation.y = 0.25;
+    this.surpriseInteriorWorldPos
+      .set(0, 0.78, -0.12)
+      .applyAxisAngle(new THREE.Vector3(0, 1, 0), 0.25)
+      .add(this.surpriseGiftGroup.position);
 
     const { baseGeo, cushionGeo, lidGeo } = buildHeroSurpriseBoxParts();
     const heroBoxMat = new THREE.MeshStandardMaterial({
@@ -912,7 +963,7 @@ export class ActivitiesSystem {
     confettiGeo.setAttribute('position', new THREE.BufferAttribute(this.confettiPositions, 3));
     confettiGeo.setAttribute('color', new THREE.BufferAttribute(this.confettiColors, 3));
     const confettiMat = new THREE.PointsMaterial({
-      size: 0.25,
+      size: this.isMobile ? 0.22 : 0.25,
       map: this.warmGlowTex,
       vertexColors: true,
       transparent: true,
@@ -920,6 +971,7 @@ export class ActivitiesSystem {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
+    applyCappedPointsShader(confettiMat, this.isMobile ? 22 : 34, 0.45, 1.25);
     this.confettiPoints = new THREE.Points(confettiGeo, confettiMat);
     this.confettiPoints.frustumCulled = false;
     this.confettiPoints.visible = false;
@@ -992,7 +1044,7 @@ export class ActivitiesSystem {
     fireflyGeo.setAttribute('color', new THREE.BufferAttribute(this.fireflyColors, 3));
 
     this.fireflyMat = new THREE.PointsMaterial({
-      size: 0.34,
+      size: this.isMobile ? 0.30 : 0.34,
       map: this.warmGlowTex,
       vertexColors: true,
       transparent: true,
@@ -1000,6 +1052,7 @@ export class ActivitiesSystem {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
+    applyCappedPointsShader(this.fireflyMat, this.isMobile ? 22 : 34, 0.55, 1.35);
 
     this.fireflyPoints = new THREE.Points(fireflyGeo, this.fireflyMat);
     this.fireflyPoints.frustumCulled = false;
@@ -1047,6 +1100,7 @@ export class ActivitiesSystem {
 
   private buildGiftPickupStack(): void {
     const baseY = getTerrainHeight(GIFT_PICKUP_POS.x, GIFT_PICKUP_POS.z) + 0.14;
+    this.giftBaseY = baseY;
     this.giftStackGroup.position.set(GIFT_PICKUP_POS.x, baseY, GIFT_PICKUP_POS.z);
 
     const specs: {
@@ -1185,6 +1239,7 @@ export class ActivitiesSystem {
         ringMesh,
         chevron,
         sparkle,
+        sparkleBaseOpacity: 0.62,
         deliveredGift: null,
         deliverAnim: 0,
       });
@@ -1193,6 +1248,7 @@ export class ActivitiesSystem {
 
   private buildTreeSwitchPost(): void {
     const baseY = getTerrainHeight(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z) + 0.14;
+    this.treeSwitchBaseY = baseY;
     const postGroup = new THREE.Group();
     postGroup.position.set(TREE_SWITCH_POS.x, baseY, TREE_SWITCH_POS.z);
     // 朝向圣诞树广场外侧方便拉闸操作
@@ -1389,6 +1445,7 @@ export class ActivitiesSystem {
       opacity: 0.68,
       depthWrite: false,
     });
+    applyCappedPointsShader(powderMat, this.isMobile ? 26 : 40, 0.55, 1.4);
     this.powderPoints = new THREE.Points(powderGeo, powderMat);
     this.powderPoints.frustumCulled = false;
     this.powderPoints.visible = false;
@@ -1697,12 +1754,12 @@ export class ActivitiesSystem {
       }
     }
 
-    // 7) 拆盒后走近姜饼人玩偶打招呼（4.2m 内）
+    // 7) 拆盒后走近饼饼打招呼（4.2m 内）
     if (this.gingerbreadUnboxed && this.unboxProgress >= 0.85 && distSurprise <= 4.2) {
       return {
         id: 'greet_gingerbread',
         icon: '🧸',
-        label: '和姜饼人玩偶打招呼',
+        label: '和饼饼打招呼',
       };
     }
 
@@ -1871,11 +1928,13 @@ export class ActivitiesSystem {
     return [
       {
         id: 'open_surprise_gift',
-        icon: '🧸',
-        title: '拆开神秘姜饼人礼盒',
-        subtitle: '圣诞树东侧发光礼盒，靠近即可打开',
+        icon: this.gingerbreadUnboxed ? '🧸' : '🎁',
+        title: this.gingerbreadUnboxed ? '拆开圣诞树下的饼饼礼盒' : '拆开圣诞树下的神秘礼盒',
+        subtitle: this.gingerbreadUnboxed
+          ? '饼饼正站在盒里招手，也在副驾陪你兜风'
+          : '圣诞树东侧发光礼盒，靠近点击即可打开',
         done: this.gingerbreadUnboxed,
-        progressText: this.gingerbreadUnboxed ? '已拆开' : '等你开启',
+        progressText: this.gingerbreadUnboxed ? '饼饼已解锁' : '等你开启',
         targetX: SURPRISE_GIFT_POS.x,
         targetZ: SURPRISE_GIFT_POS.z,
         isPrimary: !this.gingerbreadUnboxed,
@@ -1979,9 +2038,9 @@ export class ActivitiesSystem {
       if (pinnedTargetId === 'open_surprise_gift' && !this.gingerbreadUnboxed) {
         return {
           id: 'open_surprise_gift',
-          icon: '🧸',
-          title: '拆开圣诞树下的姜饼人礼盒',
-          subtitle: '开车或步行靠近发光礼盒即可打开',
+          icon: '🎁',
+          title: '拆开圣诞树下的神秘礼盒',
+          subtitle: '靠近点击礼盒上的高亮按钮即可打开',
           targetX: SURPRISE_GIFT_POS.x,
           targetZ: SURPRISE_GIFT_POS.z,
           distanceM: distTo(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z),
@@ -2084,13 +2143,13 @@ export class ActivitiesSystem {
       }
     }
 
-    // 2) 自动渐进引导优先级：姜饼人开箱 > 手持礼物派送 > 点亮巨树 > 领取礼物 > 打卡地标 > 篝火坐下 > 静候零点
+    // 2) 自动渐进引导优先级：神秘礼盒开箱 > 手持礼物派送 > 点亮巨树 > 领取礼物 > 打卡地标 > 篝火坐下 > 静候零点
     if (!this.gingerbreadUnboxed) {
       return {
         id: 'open_surprise_gift',
-        icon: '🧸',
-        title: '拆开圣诞树下的姜饼人礼盒',
-        subtitle: '开车或步行靠近发光礼盒即可打开',
+        icon: '🎁',
+        title: '拆开圣诞树下的神秘礼盒',
+        subtitle: '靠近点击礼盒上的高亮按钮即可打开',
         targetX: SURPRISE_GIFT_POS.x,
         targetZ: SURPRISE_GIFT_POS.z,
         distanceM: distTo(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z),
@@ -2214,7 +2273,129 @@ export class ActivitiesSystem {
     this.snowmanInstanced.setMatrixAt(index, this.tmpObj.matrix);
   }
 
-  update(dt: number, elapsed: number, started: boolean, playerPos: THREE.Vector3): void {
+  private applyNearCameraGlowSprite(
+    sprite: THREE.Sprite,
+    wx: number,
+    wy: number,
+    wz: number,
+    baseScaleX: number,
+    baseScaleY: number,
+    baseOpacity: number,
+    camPos: THREE.Vector3,
+    fadeStart = 0.72,
+    fadeEnd = 2.0,
+  ): void {
+    if (baseOpacity <= 0.002) {
+      sprite.visible = false;
+      return;
+    }
+    const dist = Math.hypot(camPos.x - wx, camPos.y - wy, camPos.z - wz);
+    const nearMul = THREE.MathUtils.smoothstep(dist, fadeStart, fadeEnd);
+    if (nearMul < 0.02) {
+      sprite.visible = false;
+      return;
+    }
+    sprite.visible = true;
+    const scaleMul = dist < fadeEnd ? Math.max(0.32, dist / fadeEnd) : 1.0;
+    sprite.scale.set(baseScaleX * scaleMul, baseScaleY * scaleMul, 1);
+    (sprite.material as THREE.SpriteMaterial).opacity = baseOpacity * nearMul;
+  }
+
+  /**
+   * 玩家步行贴近任意活动光晕精灵（< 2.0m）时平滑衰减透明度并钳制屏幕占比，
+   * 杜绝近距叠加光晕撑满屏幕造成的移动端掉帧（幂等、零堆分配）。
+   */
+  updateCameraProximity(cameraPos: THREE.Vector3): void {
+    if (this.gingerbreadUnboxed && this.surpriseInteriorBaseOpacity > 0.002) {
+      this.applyNearCameraGlowSprite(
+        this.surpriseInteriorGlowSprite,
+        this.surpriseInteriorWorldPos.x,
+        this.surpriseInteriorWorldPos.y,
+        this.surpriseInteriorWorldPos.z,
+        1.18,
+        0.88,
+        this.surpriseInteriorBaseOpacity,
+        cameraPos,
+        0.65,
+        2.0,
+      );
+    } else {
+      this.surpriseInteriorGlowSprite.visible = false;
+    }
+
+    if (this.surpriseBeaconGroup.visible) {
+      this.applyNearCameraGlowSprite(
+        this.surpriseBeaconSprite,
+        SURPRISE_GIFT_POS.x,
+        this.surpriseBaseY + this.surpriseBeaconSprite.position.y,
+        SURPRISE_GIFT_POS.z,
+        1.75,
+        1.75,
+        this.surpriseBeaconBaseOpacity,
+        cameraPos,
+      );
+    }
+
+    if (this.giftBeaconGroup.visible) {
+      this.applyNearCameraGlowSprite(
+        this.giftBeaconSprite,
+        GIFT_PICKUP_POS.x,
+        this.giftBaseY + this.giftBeaconSprite.position.y,
+        GIFT_PICKUP_POS.z,
+        1.4,
+        1.4,
+        this.giftBeaconBaseOpacity,
+        cameraPos,
+      );
+    }
+
+    for (let i = 0; i < this.doorstepMarkers.length; i++) {
+      const m = this.doorstepMarkers[i];
+      if (!m.markerGroup.visible) continue;
+      this.applyNearCameraGlowSprite(
+        m.sparkle,
+        m.x,
+        m.y + m.sparkle.position.y,
+        m.z,
+        1.48,
+        1.48,
+        m.sparkleBaseOpacity,
+        cameraPos,
+      );
+    }
+
+    this.applyNearCameraGlowSprite(
+      this.switchGlowSprite,
+      TREE_SWITCH_POS.x,
+      this.treeSwitchBaseY + 1.44,
+      TREE_SWITCH_POS.z,
+      1.1,
+      1.1,
+      this.switchGlowBaseOpacity,
+      cameraPos,
+    );
+
+    if (this.treeSwitchBeaconGroup.visible) {
+      this.applyNearCameraGlowSprite(
+        this.treeSwitchBeaconSprite,
+        TREE_SWITCH_POS.x,
+        this.treeSwitchBaseY + this.treeSwitchBeaconSprite.position.y,
+        TREE_SWITCH_POS.z,
+        1.35,
+        1.35,
+        this.treeSwitchBeaconBaseOpacity,
+        cameraPos,
+      );
+    }
+  }
+
+  update(
+    dt: number,
+    elapsed: number,
+    started: boolean,
+    playerPos: THREE.Vector3,
+    cameraPos?: THREE.Vector3,
+  ): void {
     this.lastPlayerX = playerPos.x;
     this.lastPlayerZ = playerPos.z;
 
@@ -2248,9 +2429,10 @@ export class ActivitiesSystem {
       this.midnightWaveProgress = Math.min(1, this.midnightWaveProgress + dt * 0.14);
     }
 
-    // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人玩偶互动 + 暖金悬空信标
+    // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人「饼饼」互动 + 暖金悬空信标
     if (!this.gingerbreadUnboxed) {
       this.surpriseBeaconGroup.visible = true;
+      this.surpriseInteriorBaseOpacity = 0;
       this.surpriseInteriorGlowSprite.visible = false;
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.0);
       const bob = Math.sin(elapsed * 2.5) * 0.14;
@@ -2258,7 +2440,9 @@ export class ActivitiesSystem {
       this.surpriseBeaconChevron.rotation.y = elapsed * 1.35;
       this.surpriseBeaconChevronMat.opacity = 0.86 + pulse * 0.12;
       this.surpriseBeaconSprite.position.y = 2.15 + bob;
-      (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.56 + pulse * 0.3;
+      this.surpriseBeaconBaseOpacity = 0.56 + pulse * 0.3;
+      (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity =
+        this.surpriseBeaconBaseOpacity;
       const rScale = 0.96 + pulse * 0.14;
       this.surpriseBeaconRing.scale.set(rScale, rScale, 1);
       (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.38 + pulse * 0.28;
@@ -2292,6 +2476,7 @@ export class ActivitiesSystem {
         const fadeT = THREE.MathUtils.clamp(this.unboxProgress / 0.42, 0, 1);
         const fadeRemain = 1 - fadeT;
         if (fadeRemain <= 0.01) {
+          this.surpriseBeaconBaseOpacity = 0;
           this.surpriseBeaconGroup.visible = false;
         } else {
           const liftY = 2.15 + fadeT * 0.45;
@@ -2299,7 +2484,9 @@ export class ActivitiesSystem {
           this.surpriseBeaconChevron.rotation.y = elapsed * 2.2;
           this.surpriseBeaconChevronMat.opacity = 0.92 * fadeRemain;
           this.surpriseBeaconSprite.position.y = liftY;
-          (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.72 * fadeRemain;
+          this.surpriseBeaconBaseOpacity = 0.72 * fadeRemain;
+          (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity =
+            this.surpriseBeaconBaseOpacity;
           (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.48 * fadeRemain;
         }
 
@@ -2307,8 +2494,9 @@ export class ActivitiesSystem {
         this.surpriseInteriorGlowSprite.visible = true;
         const rimFlash = Math.sin(riseRaw * Math.PI) * 0.22;
         const rimBase = THREE.MathUtils.lerp(0.04, 0.19, riseSmooth);
+        this.surpriseInteriorBaseOpacity = rimBase + rimFlash;
         (this.surpriseInteriorGlowSprite.material as THREE.SpriteMaterial).opacity =
-          rimBase + rimFlash;
+          this.surpriseInteriorBaseOpacity;
 
         const openLight = THREE.MathUtils.lerp(1.45, 1.35, riseSmooth) + Math.sin(riseRaw * Math.PI) * 0.26;
         this.setSurpriseLight(openLight, 11);
@@ -2320,6 +2508,7 @@ export class ActivitiesSystem {
         this.unboxAnimating = false;
         this.surpriseLidPivot.rotation.x = -1.95;
         this.surpriseCushionMesh.position.y = 0.71;
+        this.surpriseBeaconBaseOpacity = 0;
         this.surpriseBeaconGroup.visible = false;
 
         if (this.gingerbreadGreetHopTimer > 0) {
@@ -2340,8 +2529,9 @@ export class ActivitiesSystem {
 
         // 开盒后维持克制的暖琥珀背光晕（opacity <= 0.21）与 1.2–1.44 柔光，让肉桂绒毛与黑豆眼始终锐利立体
         this.surpriseInteriorGlowSprite.visible = true;
+        this.surpriseInteriorBaseOpacity = 0.18 + Math.sin(elapsed * 2.1) * 0.03;
         (this.surpriseInteriorGlowSprite.material as THREE.SpriteMaterial).opacity =
-          0.18 + Math.sin(elapsed * 2.1) * 0.03;
+          this.surpriseInteriorBaseOpacity;
 
         const exciteRatio = THREE.MathUtils.clamp(this.gingerbreadExcitedTimer / 4.5, 0, 1);
         const unboxedPriority = THREE.MathUtils.lerp(5, 11, exciteRatio);
@@ -2449,7 +2639,9 @@ export class ActivitiesSystem {
       this.giftBeaconChevron.position.y = 2.05 + bob;
       this.giftBeaconChevron.rotation.y = elapsed * 1.25;
       this.giftBeaconSprite.position.y = 2.05 + bob;
-      (this.giftBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.48 + pulse * 0.28;
+      this.giftBeaconBaseOpacity = 0.48 + pulse * 0.28;
+      (this.giftBeaconSprite.material as THREE.SpriteMaterial).opacity =
+        this.giftBeaconBaseOpacity;
       const rScale = 0.96 + pulse * 0.11;
       this.giftBeaconRing.scale.set(rScale, rScale, 1);
       (this.giftBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.3 + pulse * 0.24;
@@ -2466,7 +2658,8 @@ export class ActivitiesSystem {
         m.chevron.position.y = 2.8 + bob;
         m.chevron.rotation.y = elapsed * 1.3 + i * 0.7;
         m.sparkle.position.y = 2.8 + bob;
-        (m.sparkle.material as THREE.SpriteMaterial).opacity = 0.46 + pulse * 0.32;
+        m.sparkleBaseOpacity = 0.46 + pulse * 0.32;
+        (m.sparkle.material as THREE.SpriteMaterial).opacity = m.sparkleBaseOpacity;
         const rs = 0.94 + pulse * 0.14;
         m.ringMesh.scale.set(rs, rs, 1);
         (m.ringMesh.material as THREE.MeshBasicMaterial).opacity = 0.34 + pulse * 0.28;
@@ -2489,12 +2682,16 @@ export class ActivitiesSystem {
     }
     if (this.treeLit) {
       this.switchLampMat.emissiveIntensity = 2.6;
-      (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity = 0.55;
+      this.switchGlowBaseOpacity = 0.55;
+      (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity =
+        this.switchGlowBaseOpacity;
       this.treeSwitchBeaconGroup.visible = false;
     } else {
       const blink = 0.5 + 0.5 * Math.sin(elapsed * 3.4);
       this.switchLampMat.emissiveIntensity = 1.1 + blink * 1.4;
-      (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity = 0.26 + blink * 0.28;
+      this.switchGlowBaseOpacity = 0.26 + blink * 0.28;
+      (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity =
+        this.switchGlowBaseOpacity;
 
       const showTreeBeacon = this.gingerbreadUnboxed || this.lastPinnedTargetId === 'light_tree';
       this.treeSwitchBeaconGroup.visible = showTreeBeacon;
@@ -2504,7 +2701,9 @@ export class ActivitiesSystem {
         this.treeSwitchBeaconChevron.position.y = 2.35 + bob;
         this.treeSwitchBeaconChevron.rotation.y = elapsed * 1.25;
         this.treeSwitchBeaconSprite.position.y = 2.35 + bob;
-        (this.treeSwitchBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.46 + pulse * 0.28;
+        this.treeSwitchBeaconBaseOpacity = 0.46 + pulse * 0.28;
+        (this.treeSwitchBeaconSprite.material as THREE.SpriteMaterial).opacity =
+          this.treeSwitchBeaconBaseOpacity;
         const rs = 0.95 + pulse * 0.12;
         this.treeSwitchBeaconRing.scale.set(rs, rs, 1);
         (this.treeSwitchBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.3 + pulse * 0.26;
@@ -2595,6 +2794,10 @@ export class ActivitiesSystem {
       if (!anyPowder) {
         this.powderPoints.visible = false;
       }
+    }
+
+    if (cameraPos) {
+      this.updateCameraProximity(cameraPos);
     }
   }
 }

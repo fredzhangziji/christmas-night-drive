@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { QualityMode, WeatherMode } from '../types';
 import { createGlowTexture } from './textures';
 import { isInsideCabin } from './terrain';
+import { getShaderMobileUniform } from './shaders';
 
 export interface SnowMotionContext {
   carVelocity?: THREE.Vector3;
@@ -337,6 +338,7 @@ export class AtmosphereSystem {
       blending: THREE.AdditiveBlending,
       fog: false,
     });
+    this.applyPointSizeCeiling(fwMat, 24.0, 42.0);
     const fwPoints = new THREE.Points(this.fwGeometry, fwMat);
     fwPoints.frustumCulled = false;
     this.group.add(fwPoints);
@@ -771,7 +773,7 @@ export class AtmosphereSystem {
     geo.setAttribute('aFlakeMeta', new THREE.InstancedBufferAttribute(flakeMeta, 4));
     geo.instanceCount = this.qualitySnowCap;
 
-    // Single-draw-call instanced motion-streaked, near-faded, headlight-illuminated snowfall
+    // Single-draw-call instanced motion-streaked, near-faded, screen-size-clamped, headlight-illuminated snowfall
     this.snowMaterial = new THREE.ShaderMaterial({
       transparent: true,
       depthWrite: false,
@@ -789,6 +791,7 @@ export class AtmosphereSystem {
         uOpacity: { value: 0.86 },
         uSizeScale: { value: 1.0 },
         uFogDensity: { value: 0.0065 },
+        uMobileMode: getShaderMobileUniform(),
       },
       vertexShader: /* glsl */ `
         attribute vec3 aInstancePos;
@@ -804,6 +807,7 @@ export class AtmosphereSystem {
         uniform float uOpacity;
         uniform float uSizeScale;
         uniform float uFogDensity;
+        uniform float uMobileMode;
 
         varying vec2 vUv;
         varying vec3 vColor;
@@ -815,9 +819,10 @@ export class AtmosphereSystem {
           vec3 worldCenter = (modelMatrix * vec4(aInstancePos, 1.0)).xyz;
           vec4 mvCenter = viewMatrix * vec4(worldCenter, 1.0);
           float viewDist = -mvCenter.z;
+          float camDist = length(mvCenter.xyz);
 
-          // Collapse flakes behind/too close to camera or beyond box fadeout
-          if (viewDist < 1.15 || viewDist > 47.0) {
+          // Collapse flakes behind/too close to camera (<0.8m) or beyond box fadeout
+          if (viewDist < 0.8 || camDist < 0.8 || viewDist > 47.0) {
             vColor = vec3(0.0);
             vAlpha = 0.0;
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -844,13 +849,21 @@ export class AtmosphereSystem {
           float carSpeed = length(uCarVelocity);
           float driveBlend = smoothstep(1.2, 14.0, carSpeed);
 
-          // Crisp crystal size with gentle far-distance readability floor
+          // Crisp crystal size with gentle far-distance readability floor + strict near-lens screen-space ceiling
           float baseR = aFlakeMeta.x * uSizeScale * (1.0 + clamp(viewDist, 0.0, 42.0) * 0.018);
           float windElong = min(speed2d * 0.0055, baseR * 0.55);
           float driveElong = min(speed2d * (0.018 + 0.022 * driveBlend), 0.56);
           float halfLen = baseR + mix(windElong, driveElong, driveBlend);
           float streakFactor = clamp((halfLen - baseR) / max(baseR * 6.0, 0.01), 0.0, 1.0);
           float halfWidth = baseR * mix(1.0, 0.68, streakFactor);
+
+          // 屏幕空间角尺寸上限（移动端 ~16px / 桌面端 ~26px），杜绝近镜头雪花膨胀成大面积半透方块过绘制
+          float projScale = max(0.5, projectionMatrix[1][1]);
+          float maxNdcHalfW = mix(0.036, 0.019, uMobileMode);
+          float maxWorldHalfW = (viewDist * maxNdcHalfW) / projScale;
+          float maxWorldHalfL = mix(maxWorldHalfW * 1.55, (viewDist * mix(0.14, 0.075, uMobileMode)) / projScale, driveBlend);
+          halfWidth = min(halfWidth, maxWorldHalfW);
+          halfLen = min(halfLen, maxWorldHalfL);
 
           vec2 local = position.xy * 2.0;
           vec3 viewOffset = vec3(perpDir * (local.x * halfWidth) + streakDir * (local.y * halfLen), 0.0);
@@ -875,8 +888,8 @@ export class AtmosphereSystem {
           col *= twinkle * (0.92 + hlFactor * 0.65);
           vColor = clamp(col, 0.0, 1.75);
 
-          // Smooth near-camera fadeout (zero giant blurry dots on camera lens!)
-          float nearFade = smoothstep(1.3, 3.6, viewDist);
+          // Smooth near-camera fadeout (<1.4m smoothly fades out to zero, preventing lens-plane overdraw spikes)
+          float nearFade = smoothstep(0.8, 1.5, camDist) * smoothstep(0.8, 2.6, viewDist);
           float farFade = 1.0 - smoothstep(30.0, 44.5, viewDist);
           float streakAlpha = mix(1.0, 0.82, streakFactor);
           float beamVis = mix(0.72, 1.0, clamp(hlFactor, 0.0, 1.0));
@@ -894,14 +907,14 @@ export class AtmosphereSystem {
           vec2 uv = clamp(vUv, 0.0, 1.0);
           vec2 p = uv * 2.0 - 1.0;
           float r2 = dot(p, p);
-          if (r2 >= 1.0) discard;
+          float circleMask = 1.0 - smoothstep(0.84, 1.0, r2);
 
           float core = exp(-r2 * 5.2);
-          float halo = smoothstep(1.0, 0.12, sqrt(max(0.0, r2))) * 0.36;
+          float halo = smoothstep(1.0, 0.12, sqrt(clamp(r2, 0.0, 1.0))) * 0.36;
           float shape = clamp(core * 0.88 + halo, 0.0, 1.0);
-          float alpha = clamp(shape * vAlpha, 0.0, 1.0);
-          if (alpha < 0.008) discard;
+          float alpha = clamp(shape * circleMask * vAlpha, 0.0, 1.0);
 
+          // depthWrite=false 下 alpha=0 零影响混合，无需 discard 阻塞移动端 TBDR
           gl_FragColor = vec4(clamp(vColor, 0.0, 1.75), alpha);
         }
       `,
@@ -983,12 +996,36 @@ export class AtmosphereSystem {
       depthWrite: false,
       fog: false,
     });
+    this.applyPointSizeCeiling(trailMat, 22.0, 40.0);
     const trailPoints = new THREE.Points(this.santaTrailGeo, trailMat);
     trailPoints.frustumCulled = false;
     this.group.add(trailPoints);
 
     this.santaGroup.visible = false;
     this.group.add(this.santaGroup);
+  }
+
+  private applyPointSizeCeiling(mat: THREE.PointsMaterial, maxMobilePx: number, maxDesktopPx: number): void {
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uMobileMode = getShaderMobileUniform();
+      shader.uniforms.uMaxMobilePx = { value: maxMobilePx };
+      shader.uniforms.uMaxDesktopPx = { value: maxDesktopPx };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uMobileMode;
+          uniform float uMaxMobilePx;
+          uniform float uMaxDesktopPx;`,
+        )
+        .replace(
+          '#include <logdepthbuf_vertex>',
+          `float pAtmMaxPx = mix(uMaxDesktopPx, uMaxMobilePx, uMobileMode);
+          gl_PointSize = clamp(gl_PointSize, 1.0, pAtmMaxPx);
+          #include <logdepthbuf_vertex>`,
+        );
+    };
+    mat.customProgramCacheKey = () => `atm-points-cap-v1-${maxMobilePx}-${maxDesktopPx}`;
   }
 
   setWeather(mode: WeatherMode): void {

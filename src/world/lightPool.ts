@@ -11,6 +11,11 @@ export interface VirtualPointLight {
   enabled: boolean;
 }
 
+export interface DynamicLightPoolOptions {
+  distanceScale?: number;
+  maxDistance?: number;
+}
+
 interface PoolSlot {
   light: THREE.PointLight;
   ownerIndex: number;
@@ -38,6 +43,9 @@ export class DynamicLightPool {
 
   private readonly slots: PoolSlot[] = [];
   private readonly registered: VirtualPointLight[] = [];
+  private readonly distanceScale: number;
+  private readonly maxDistance: number;
+  private readonly intensityComp: number;
 
   // 预分配每帧零 GC 复用缓冲区（仅在 register() 时扩容）
   private isWinner = new Uint8Array(0);
@@ -46,13 +54,23 @@ export class DynamicLightPool {
   private readonly topScores: Float32Array;
   private hasUpdated = false;
 
-  constructor(scene: THREE.Scene, poolSize: number) {
+  constructor(scene: THREE.Scene, poolSize: number, opts?: DynamicLightPoolOptions) {
     this.poolSize = Math.max(0, Math.floor(poolSize));
+    this.distanceScale =
+      opts?.distanceScale !== undefined && Number.isFinite(opts.distanceScale) && opts.distanceScale > 0
+        ? opts.distanceScale
+        : 1.0;
+    this.maxDistance =
+      opts?.maxDistance !== undefined && Number.isFinite(opts.maxDistance) && opts.maxDistance > 0
+        ? opts.maxDistance
+        : Infinity;
+    this.intensityComp = this.distanceScale < 1.0 ? 1.04 : 1.0;
     this.topIndices = new Int32Array(this.poolSize);
     this.topScores = new Float32Array(this.poolSize);
 
+    const initDist = Math.min(this.maxDistance, 20);
     for (let i = 0; i < this.poolSize; i++) {
-      const light = new THREE.PointLight(0xffffff, 0, 20, 1.6);
+      const light = new THREE.PointLight(0xffffff, 0, initDist, 1.6);
       light.castShadow = false;
       scene.add(light);
       this.lights.push(light);
@@ -137,7 +155,8 @@ export class DynamicLightPool {
       const dx = v.position.x - focusX;
       const dy = v.position.y - focusY;
       const dz = v.position.z - focusZ;
-      const maxRange = v.distance + EXTRA_RANGE_METERS;
+      const effectiveDist = Math.min(this.maxDistance, v.distance * this.distanceScale);
+      const maxRange = effectiveDist + EXTRA_RANGE_METERS;
       const distSq = dx * dx + dy * dy + dz * dz;
       if (distSq > maxRange * maxRange) continue;
 
@@ -195,14 +214,16 @@ export class DynamicLightPool {
 
       if (this.isWinner[ownerIdx] === 1) {
         const v = this.registered[ownerIdx];
+        const effectiveDist = Math.min(this.maxDistance, v.distance * this.distanceScale);
+        const baseIntensity = v.intensity * this.intensityComp;
         slot.fade = snap ? 1.0 : Math.min(1.0, slot.fade + safeDt * FADE_IN_SPEED);
-        slot.lastBaseIntensity = v.intensity;
+        slot.lastBaseIntensity = baseIntensity;
         const light = slot.light;
         light.position.copy(v.position);
         light.color.copy(v.color);
-        light.distance = v.distance;
+        light.distance = effectiveDist;
         light.decay = v.decay;
-        light.intensity = v.intensity * slot.fade;
+        light.intensity = baseIntensity * slot.fade;
       } else {
         slot.fade = snap ? 0.0 : Math.max(0.0, slot.fade - safeDt * FADE_OUT_SPEED);
         if (slot.fade <= 0.005 || slot.lastBaseIntensity <= 0.01) {
@@ -233,17 +254,19 @@ export class DynamicLightPool {
 
       const slot = this.slots[freeSlot];
       const v = this.registered[lightIdx];
+      const effectiveDist = Math.min(this.maxDistance, v.distance * this.distanceScale);
+      const baseIntensity = v.intensity * this.intensityComp;
       slot.ownerIndex = lightIdx;
       this.assignedSlotOfLight[lightIdx] = freeSlot;
       slot.fade = snap ? 1.0 : Math.min(1.0, safeDt * FADE_IN_SPEED);
-      slot.lastBaseIntensity = v.intensity;
+      slot.lastBaseIntensity = baseIntensity;
 
       const light = slot.light;
       light.position.copy(v.position);
       light.color.copy(v.color);
-      light.distance = v.distance;
+      light.distance = effectiveDist;
       light.decay = v.decay;
-      light.intensity = v.intensity * slot.fade;
+      light.intensity = baseIntensity * slot.fade;
     }
 
     this.hasUpdated = true;

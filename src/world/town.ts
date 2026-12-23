@@ -704,6 +704,7 @@ export class TownWorld {
   // 全局批处理收集队列
   private streetLampMatrices: THREE.Matrix4[] = [];
   private streetLampPositions: THREE.Vector3[] = [];
+  private mistConeLampPositions: THREE.Vector3[] = [];
   private lanternMatrices: THREE.Matrix4[] = [];
   private glowHalos: GlowHaloEntry[] = [];
   private rockMatrices: THREE.Matrix4[] = [];
@@ -1053,18 +1054,18 @@ export class TownWorld {
   }
 
   private updateNearestMistCones(playerPos: THREE.Vector3, force = false): void {
-    if (!this.mistConeInstanced || this.streetLampPositions.length === 0) return;
+    if (!this.mistConeInstanced || this.mistConeLampPositions.length === 0) return;
     if (!force && playerPos.distanceToSquared(this.lastMistUpdatePos) < 2.25) return;
     this.lastMistUpdatePos.copy(playerPos);
 
-    const n = this.streetLampPositions.length;
-    const maxActive = Math.min(8, n);
+    const n = this.mistConeLampPositions.length;
+    const maxActive = Math.min(this.isMobile ? 4 : 8, n);
     if (this.mistRankIndices.length !== n) {
       this.mistRankIndices = new Array(n);
       this.mistRankDists = new Array(n);
     }
     for (let i = 0; i < n; i++) {
-      const p = this.streetLampPositions[i];
+      const p = this.mistConeLampPositions[i];
       const dx = p.x - playerPos.x;
       const dz = p.z - playerPos.z;
       this.mistRankIndices[i] = i;
@@ -1088,13 +1089,66 @@ export class TownWorld {
         this.mistRankDists[k] = this.mistRankDists[best];
         this.mistRankDists[best] = td;
       }
-      const lp = this.streetLampPositions[this.mistRankIndices[k]];
+      const lp = this.mistConeLampPositions[this.mistRankIndices[k]];
       this.mistScratchMat.makeTranslation(lp.x, lp.y, lp.z);
       this.mistConeInstanced.setMatrixAt(k, this.mistScratchMat);
     }
 
     this.mistConeInstanced.count = maxActive;
     this.mistConeInstanced.instanceMatrix.needsUpdate = true;
+  }
+
+  /**
+   * 为 PointsMaterial 注入移动端/桌面端像素尺寸上限与近距柔隐，杜绝贴近篝火火花或烟囱炊烟产生全屏半透方块
+   */
+  private applySafePointSizeClamp(
+    mat: THREE.PointsMaterial,
+    maxMobilePx: number,
+    maxDesktopPx: number,
+    nearFadeStart: number,
+    nearFadeEnd: number,
+  ): void {
+    const maxPx = this.isMobile ? maxMobilePx : maxDesktopPx;
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uMaxPointPx = { value: maxPx };
+      shader.uniforms.uNearFadeStart = { value: nearFadeStart };
+      shader.uniforms.uNearFadeEnd = { value: nearFadeEnd };
+
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          uniform float uMaxPointPx;
+          uniform float uNearFadeStart;
+          uniform float uNearFadeEnd;
+          varying float vPtNearFade;`,
+        )
+        .replace(
+          '#include <logdepthbuf_vertex>',
+          `float pPtCamDist = length(mvPosition.xyz);
+          vPtNearFade = smoothstep(uNearFadeStart, uNearFadeEnd, pPtCamDist);
+          gl_PointSize = clamp(gl_PointSize, 1.0, uMaxPointPx);
+          if (-mvPosition.z < 0.35 || vPtNearFade <= 0.001) {
+            gl_PointSize = 0.0;
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          }
+          #include <logdepthbuf_vertex>`,
+        );
+
+      shader.fragmentShader = shader.fragmentShader
+        .replace(
+          '#include <common>',
+          `#include <common>
+          varying float vPtNearFade;`,
+        )
+        .replace(
+          '#include <map_particle_fragment>',
+          `#include <map_particle_fragment>
+          diffuseColor.a *= vPtNearFade;`,
+        );
+    };
+    mat.customProgramCacheKey = () =>
+      `safe-points-v1-${this.isMobile ? 'm' : 'd'}-${maxPx}-${nearFadeStart}-${nearFadeEnd}`;
   }
 
   private registerContactShadow(x: number, y: number, z: number, radiusX: number, radiusZ = radiusX): void {
@@ -1310,7 +1364,7 @@ export class TownWorld {
       },
     });
 
-    // 3) 全部静态路灯/栈桥/市集/路标光晕合并为 1 个相机朝向广告牌 InstancedMesh
+    // 3) 全部静态路灯/栈桥/市集/路标光晕合并为 1 个相机朝向广告牌 InstancedMesh（含最大角尺寸钳制 + 近距柔隐 + 无 discard）
     if (this.glowHalos.length > 0) {
       const quadGeo = new THREE.PlaneGeometry(1, 1);
       const glowParams = new Float32Array(this.glowHalos.length * 2);
@@ -1328,9 +1382,23 @@ export class TownWorld {
           varying float vOpacity;
           void main() {
             vUv = uv;
-            vOpacity = aGlowParams.y;
             vec4 mvCenter = viewMatrix * modelMatrix * instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
-            mvCenter.xy += position.xy * aGlowParams.x;
+            float viewDepth = -mvCenter.z;
+            float camDist = length(mvCenter.xyz);
+            float nearFade = smoothstep(0.8, 2.4, camDist);
+            float farFade = 1.0 - smoothstep(130.0, 195.0, camDist);
+            float effOpacity = aGlowParams.y * nearFade * farFade;
+
+            if (viewDepth < 0.6 || camDist < 0.8 || effOpacity <= 0.001) {
+              vOpacity = 0.0;
+              gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+              return;
+            }
+
+            // 钳制最大屏幕角尺寸，步行贴近灯杆或摊位灯笼时绝不铺满半屏造成过绘制
+            float effectiveScale = min(aGlowParams.x, camDist * 0.36);
+            vOpacity = effOpacity;
+            mvCenter.xy += position.xy * effectiveScale;
             gl_Position = projectionMatrix * mvCenter;
           }
         `,
@@ -1339,12 +1407,12 @@ export class TownWorld {
           varying vec2 vUv;
           varying float vOpacity;
           void main() {
-            vec4 tex = texture2D(uMap, vUv);
-            float a = tex.a * vOpacity;
-            if (a < 0.002) discard;
+            vec2 safeUv = clamp(vUv, 0.0, 1.0);
+            vec4 tex = texture2D(uMap, safeUv);
+            float a = clamp(tex.a * vOpacity, 0.0, 1.0);
             vec3 warmTint = mix(vec3(1.0, 0.90, 0.72), vec3(1.0, 0.98, 0.92), smoothstep(0.25, 0.85, tex.a));
             vec3 col = clamp(tex.rgb * warmTint, vec3(0.0), vec3(1.8));
-            gl_FragColor = vec4(col, clamp(a, 0.0, 1.0));
+            gl_FragColor = vec4(col, a);
           }
         `,
       });
@@ -1365,9 +1433,9 @@ export class TownWorld {
       this.group.add(haloInst);
     }
 
-    // 4) 8 盏最近路灯的体积薄雾光锥复用池
-    if (this.streetLampPositions.length > 0) {
-      const cap = Math.min(8, this.streetLampPositions.length);
+    // 4) 最近路灯体积薄雾光锥复用池（桌面最多 8 盏；移动端仅保留村中心广场与山顶地标路灯，最多 4 盏）
+    if (this.mistConeLampPositions.length > 0) {
+      const cap = Math.min(this.isMobile ? 4 : 8, this.mistConeLampPositions.length);
       const mistInst = new THREE.InstancedMesh(this.streetLampConeGeo, this.streetLampBeamMat, cap);
       mistInst.castShadow = false;
       mistInst.receiveShadow = false;
@@ -1437,6 +1505,7 @@ export class TownWorld {
         opacity: 0.17,
         depthWrite: false,
       });
+      this.applySafePointSizeClamp(smokeMat, 28.0, 54.0, 0.6, 1.4);
       const smokePoints = new THREE.Points(smokeGeo, smokeMat);
       smokePoints.userData.skipGTAO = true;
       this.sharedSmokePoints = smokePoints;
@@ -1735,6 +1804,7 @@ export class TownWorld {
     rotY: number,
     addRealPointLight: boolean,
     isSquareLight = false,
+    isLandmarkLamp = false,
   ): void {
     const y = getTerrainHeight(x, z);
     const m = new THREE.Matrix4();
@@ -1743,8 +1813,12 @@ export class TownWorld {
       new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), rotY),
       new THREE.Vector3(1.32, 1.32, 1.32),
     );
+    const conePos = new THREE.Vector3(x, y + 2.48, z);
     this.streetLampMatrices.push(m);
-    this.streetLampPositions.push(new THREE.Vector3(x, y + 2.48, z));
+    this.streetLampPositions.push(conePos);
+    if (!this.isMobile || isSquareLight || isLandmarkLamp) {
+      this.mistConeLampPositions.push(conePos);
+    }
     this.queueGlowHalo(x, y + 4.7, z, 2.0, 0.16);
 
     if (isSquareLight) {
@@ -3018,6 +3092,7 @@ export class TownWorld {
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
+    this.applySafePointSizeClamp(mat, 22.0, 36.0, 0.55, 1.4);
     const points = new THREE.Points(geo, mat);
     points.userData.skipGTAO = true;
     parent.add(points);
@@ -3202,8 +3277,8 @@ export class TownWorld {
       this.group.add(railMesh);
     }
 
-    this.placeRealisticStreetLamp(sx - 6.0, sz + 5.4, Math.PI * 0.3, true);
-    this.placeRealisticStreetLamp(sx + 6.0, sz + 5.4, -Math.PI * 0.3, false);
+    this.placeRealisticStreetLamp(sx - 6.0, sz + 5.4, Math.PI * 0.3, true, false, true);
+    this.placeRealisticStreetLamp(sx + 6.0, sz + 5.4, -Math.PI * 0.3, false, false, true);
 
     this.collisions.addBox(sx, sz + 9.3, 14.5, 1.2, true, true);
   }
@@ -4447,7 +4522,7 @@ export class TownWorld {
       transparent: true,
       depthWrite: false,
       depthTest: true,
-      side: THREE.DoubleSide,
+      side: THREE.FrontSide,
       blending: THREE.AdditiveBlending,
       fog: false,
       vertexShader: /* glsl */ `
@@ -4478,8 +4553,9 @@ export class TownWorld {
 
           vec4 mvCenter = viewMatrix * vec4(worldCenter, 1.0);
           float viewDist = -mvCenter.z;
+          float camDist = length(mvCenter.xyz);
 
-          if (viewDist < 0.8 || viewDist > 170.0) {
+          if (viewDist < 0.6 || camDist < 0.8 || camDist > 170.0) {
             vTwinkle = 0.0;
             vFade = 0.0;
             gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -4490,13 +4566,15 @@ export class TownWorld {
           float twB = 0.84 + 0.16 * cos(uTime * (aBulbParams.z * 0.53) + aBulbParams.y * 1.73);
           vTwinkle = twA * twB * aBulbParams.w;
 
-          // 远距柔和最小角尺寸兜底，确保跨越冰湖与广场望去依旧晶莹可辨而不糊成大团
-          float worldDiam = max(aBulbParams.x, viewDist * 0.0102) * (0.90 + 0.16 * twA);
+          // 远距柔和最小角尺寸兜底 + 近距最大角尺寸钳制（贴近冷杉时杜绝数十盏灯珠叠出全屏过绘制！）
+          float rawDiam = max(aBulbParams.x, camDist * 0.0102) * (0.90 + 0.16 * twA);
+          float maxAngularDiam = camDist * (aBulbParams.w < 0.95 ? 0.12 : 0.055);
+          float worldDiam = min(rawDiam, maxAngularDiam);
           mvCenter.xy += position.xy * worldDiam;
           gl_Position = projectionMatrix * mvCenter;
 
-          float nearFade = smoothstep(0.9, 2.2, viewDist);
-          float farFade = 1.0 - smoothstep(95.0, 165.0, viewDist);
+          float nearFade = smoothstep(0.8, 2.4, camDist);
+          float farFade = 1.0 - smoothstep(95.0, 165.0, camDist);
           vFade = nearFade * farFade;
         }
       `,
@@ -4512,19 +4590,18 @@ export class TownWorld {
           vec2 uv = clamp(vUv, 0.0, 1.0);
           vec2 d = uv * 2.0 - 1.0;
           float r2 = dot(d, d);
-          if (r2 >= 1.0) discard;
-
-          float r = sqrt(max(1e-4, r2));
+          float circleMask = 1.0 - smoothstep(0.75, 1.0, r2);
+          float r = sqrt(clamp(r2, 1e-4, 1.0));
           float core = exp(-r2 * 16.0);
           float body = exp(-r2 * 4.4) * 0.58;
           float halo = pow(max(1e-4, 1.0 - r), 2.3) * 0.30;
 
-          float intensity = (core + body + halo) * vTwinkle * vFade * uBoost;
-          if (intensity < 0.005) discard;
+          float intensity = clamp((core + body + halo) * circleMask * vTwinkle * vFade * uBoost, 0.0, 1.0);
 
           vec3 hotCore = mix(vColor, vec3(1.0, 0.97, 0.90), 0.72);
           vec3 col = mix(vColor, hotCore, clamp(core, 0.0, 1.0));
-          gl_FragColor = vec4(clamp(col * (0.95 + core * 0.75), 0.0, 2.2), clamp(intensity, 0.0, 1.0));
+          // AdditiveBlending 下 alpha=0 零开销混合，无 discard 管线停顿
+          gl_FragColor = vec4(clamp(col * (0.95 + core * 0.75), 0.0, 2.2), intensity);
         }
       `,
     });

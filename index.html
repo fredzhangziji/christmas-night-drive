@@ -95,8 +95,13 @@
 
       <!-- 游戏内极简 HUD -->
       <div id="hud" class="hud hidden">
-        <!-- 3D 锚定在姜饼人礼盒上方的浮动高亮按钮（z-index 低于顶部栏/控制层/弹窗） -->
-        <button id="world-gift-btn" class="world-gift-btn hidden" type="button"></button>
+        <!-- 3D 锚定在神秘礼盒上方的浮动高亮按钮（z-index 低于顶部栏/控制层/弹窗） -->
+        <button
+          id="world-gift-btn"
+          class="world-gift-btn hidden"
+          type="button"
+          aria-label="圣诞树下的神秘礼盒"
+        ></button>
 
         <!-- 顶部整体垂直容器：顶部栏 + 顶部居中栈（彻底消除任何重叠） -->
         <div class="hud-top-area">
@@ -164,8 +169,8 @@
                 type="button"
                 title="查看当前雪夜任务详情"
               >
-                <span id="mission-guide-icon" class="mission-guide-icon">🧸</span>
-                <span id="mission-guide-title" class="mission-guide-title">拆开圣诞树下的姜饼人礼盒</span>
+                <span id="mission-guide-icon" class="mission-guide-icon">🎁</span>
+                <span id="mission-guide-title" class="mission-guide-title">拆开圣诞树下的神秘礼盒</span>
                 <span id="mission-guide-progress" class="mission-guide-progress hidden"></span>
                 <span id="mission-guide-dist" class="mission-guide-dist">· 14m</span>
               </button>
@@ -375,7 +380,7 @@
             </button>
           </div>
           <p id="guide-modal-desc" class="modal-desc guide-modal-desc">
-            跟随温柔的雪夜指引完成圣诞奇遇：点击「🧭 指引」锁定顶部罗盘方向，或点「🚗 前往」直达目标附近。
+            点「🧭 指引」锁定罗盘方向，或点「🚗 前往」直达目标附近。
           </p>
           <div id="quests-list" class="guide-list" role="tabpanel" aria-labelledby="tab-quests"></div>
           <div id="landmarks-list" class="guide-list hidden" role="tabpanel" aria-labelledby="tab-landmarks"></div>

@@ -204,10 +204,12 @@ function showToast(msg: string): void {
 let locationBannerHideTimer = 0;
 let lastZoneBannerKey = '';
 
-// 3D 锚定神秘礼盒浮动按钮状态（60fps GPU 合成定位，零每帧布局读写）
+// 3D 锚定神秘礼盒浮动按钮状态（60fps GPU 合成定位，平滑淡入淡出，零每帧布局读写）
 let latestGiftOverlay: WorldButtonProjection | null = null;
 let worldGiftBtnVisible = false;
 let worldGiftBtnInRange = false;
+let worldGiftShowRaf = 0;
+let worldGiftHideTimer = 0;
 let lastGiftReady: boolean | null = null;
 let lastGiftLabel = '';
 let lastGiftX = Number.NaN;
@@ -309,27 +311,56 @@ function syncInteractPrompt(hud: HudSnapshot | null): void {
   interactTextEl.textContent = promptLabel;
 }
 
-function updateWorldGiftButton(proj: WorldButtonProjection | null): void {
+function updateWorldGiftButton(proj: WorldButtonProjection | null, immediate = false): void {
   latestGiftOverlay = proj;
-  const shouldShow =
-    Boolean(proj && proj.visible) &&
-    engine.started &&
-    !isAnyModalOpen() &&
-    !latestHud?.photoMode;
+  const modalOrPhoto = isAnyModalOpen() || Boolean(latestHud?.photoMode);
+  const shouldShow = Boolean(proj && proj.visible) && engine.started && !modalOrPhoto;
 
   if (!shouldShow || !proj) {
-    if (worldGiftBtnVisible || !worldGiftBtn.classList.contains('hidden')) {
+    const hideImmediate = immediate || modalOrPhoto || !engine.started;
+
+    if (worldGiftShowRaf) {
+      cancelAnimationFrame(worldGiftShowRaf);
+      worldGiftShowRaf = 0;
+    }
+
+    const wasVisible = worldGiftBtnVisible;
+    const wasActiveGift = worldGiftBtnVisible && worldGiftBtnInRange;
+    worldGiftBtnVisible = false;
+    worldGiftBtnInRange = false;
+
+    if (wasActiveGift) {
+      syncInteractPrompt(latestHud);
+    }
+
+    if (hideImmediate) {
+      window.clearTimeout(worldGiftHideTimer);
+      worldGiftHideTimer = 0;
+      worldGiftBtn.classList.remove('is-visible');
       worldGiftBtn.classList.add('hidden');
-      const wasActiveGift = worldGiftBtnVisible && worldGiftBtnInRange;
-      worldGiftBtnVisible = false;
-      worldGiftBtnInRange = false;
       lastGiftX = Number.NaN;
       lastGiftY = Number.NaN;
-      if (wasActiveGift) {
-        syncInteractPrompt(latestHud);
-      }
+      return;
+    }
+
+    if (wasVisible && !worldGiftBtn.classList.contains('hidden')) {
+      worldGiftBtn.classList.remove('is-visible');
+      window.clearTimeout(worldGiftHideTimer);
+      worldGiftHideTimer = window.setTimeout(() => {
+        worldGiftHideTimer = 0;
+        if (!worldGiftBtnVisible) {
+          worldGiftBtn.classList.add('hidden');
+          lastGiftX = Number.NaN;
+          lastGiftY = Number.NaN;
+        }
+      }, 200);
     }
     return;
+  }
+
+  if (worldGiftHideTimer) {
+    window.clearTimeout(worldGiftHideTimer);
+    worldGiftHideTimer = 0;
   }
 
   const ready = proj.inRange;
@@ -337,7 +368,8 @@ function updateWorldGiftButton(proj: WorldButtonProjection | null): void {
     proj.label ||
     (ready ? '✨ 打开神秘礼物' : `🎁 神秘礼盒 · ${Math.max(1, Math.round(proj.distanceM))}m`);
 
-  const stateChanged = !worldGiftBtnVisible || ready !== lastGiftReady || label !== lastGiftLabel;
+  const wasHidden = worldGiftBtn.classList.contains('hidden');
+  const stateChanged = !worldGiftBtnVisible || wasHidden || ready !== lastGiftReady || label !== lastGiftLabel;
 
   if (ready !== lastGiftReady) {
     worldGiftBtn.classList.toggle('is-ready', ready);
@@ -348,7 +380,7 @@ function updateWorldGiftButton(proj: WorldButtonProjection | null): void {
     worldGiftBtn.setAttribute('aria-label', label);
     lastGiftLabel = label;
   }
-  if (!worldGiftBtnVisible) {
+  if (wasHidden) {
     worldGiftBtn.classList.remove('hidden');
   }
 
@@ -415,6 +447,18 @@ function updateWorldGiftButton(proj: WorldButtonProjection | null): void {
     lastGiftX = rx;
     lastGiftY = ry;
     worldGiftBtn.style.transform = `translate3d(${rx}px, ${ry}px, 0) translate(-50%, -100%)`;
+  }
+
+  if (wasHidden) {
+    if (worldGiftShowRaf) cancelAnimationFrame(worldGiftShowRaf);
+    worldGiftShowRaf = requestAnimationFrame(() => {
+      worldGiftShowRaf = 0;
+      if (worldGiftBtnVisible && !worldGiftBtn.classList.contains('hidden')) {
+        worldGiftBtn.classList.add('is-visible');
+      }
+    });
+  } else if (!worldGiftBtn.classList.contains('is-visible') && !worldGiftShowRaf) {
+    worldGiftBtn.classList.add('is-visible');
   }
 }
 
@@ -534,9 +578,12 @@ function renderHud(hud: HudSnapshot): void {
       typeof s.minFps === 'number' && s.minFps > 0 ? Math.round(s.minFps) : Math.round(s.fps);
     const lightsVal = typeof s.pointLightCount === 'number' ? s.pointLightCount : '--';
     const qualityLabel = s.quality === 'cinematic' ? 'Cinematic' : 'Smooth';
-    debugPerfHudEl.textContent =
+    const perfText =
       `FPS ${Math.round(s.fps)} (min ${minFpsVal}) · ${s.avgFrameMs.toFixed(1)}ms · Calls ${s.calls}\n` +
       `Tris ${trisLabel} · Lights ${lightsVal} · DPR ${s.pixelRatio.toFixed(2)} · ${qualityLabel}`;
+    if (debugPerfHudEl.textContent !== perfText) {
+      debugPerfHudEl.textContent = perfText;
+    }
   } else {
     debugPerfHudEl.classList.add('hidden');
   }
@@ -650,7 +697,7 @@ function renderHud(hud: HudSnapshot): void {
   updateCompass(hud);
   updateGiftSafeBounds();
   if (hud.photoMode || isAnyModalOpen()) {
-    updateWorldGiftButton(null);
+    updateWorldGiftButton(null, true);
   } else if (latestGiftOverlay === null && hud.giftOverlay) {
     updateWorldGiftButton(hud.giftOverlay);
   }
@@ -793,8 +840,8 @@ function setActiveGuideTab(tab: 'quests' | 'landmarks'): void {
   landmarksListEl.classList.toggle('hidden', isQuests);
 
   guideModalDescEl.textContent = isQuests
-    ? '跟随温柔的雪夜指引完成圣诞奇遇：点「🧭 指引」锁定顶部罗盘方向，或点「🚗 前往」直达目标附近。'
-    : '点亮全部 5 处雪夜地标，将触发整座山谷的盛大圣诞烟花秀与极光演出。支持罗盘指引或一键前往。';
+    ? '点「🧭 指引」锁定罗盘方向，或点「🚗 前往」直达目标附近。'
+    : '点亮全部 5 处雪夜地标，即可触发山谷烟花秀与极光演出。';
 }
 
 function renderGuideModal(): void {
@@ -831,7 +878,7 @@ function renderGuideModal(): void {
 
     const badgeEl = document.createElement('span');
     badgeEl.className = `guide-status-badge ${q.done ? 'done' : 'pending'}`;
-    badgeEl.textContent = q.done ? '✓ 已完成' : q.progressText;
+    badgeEl.textContent = q.done ? `✓ ${q.progressText || '已完成'}` : q.progressText;
 
     topRow.append(titleEl, badgeEl);
 
@@ -1327,8 +1374,8 @@ qualitySegmented.addEventListener('click', (e) => {
     syncQualityButtons(q);
     showToast(
       q === 'smooth'
-        ? '⚡ 已切换至流畅模式（省电稳帧，保留 PBR 材质）'
-        : '🎬 已切换至电影画质（开启 HDR 辉光与实时阴影）',
+        ? '⚡ 已切换至流畅模式（省电稳帧）'
+        : '🎬 已切换至电影画质（HDR 辉光与实时阴影）',
     );
   }
 });

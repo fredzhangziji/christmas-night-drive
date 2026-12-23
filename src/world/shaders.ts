@@ -12,6 +12,13 @@ export function setShaderMobileMode(mobile: boolean): void {
 }
 
 /**
+ * 共享移动端标志 Uniform（供天气/粒子 Shader 零分配实时同步移动端模式）
+ */
+export function getShaderMobileUniform(): { value: number } {
+  return shaderMobileUniform;
+}
+
+/**
  * 共享无正弦精度漂移的高速 2D/3D Hash、Value Noise 与旋转 FBM GLSL 工具库（WebGL2 / 移动端安全）
  * 所有函数统一使用 `p_` 前缀，杜绝与 Three.js r174 内置 `#include <common>` 符号冲突。
  */
@@ -196,13 +203,18 @@ export function createProceduralSnowMaterial(
           return vec3(drift + sastrugi + fineVal, grad);
         }
 
-        // 近距细腻粉雪微晶解析梯度（双层无理角旋转 2D Simplex + 平滑有理压缩，彻底根除火光下斜方格块感）
+        // 近距细腻粉雪微晶解析梯度（桌面双层无理角旋转 2D Simplex；移动端单层 C2 解析 Simplex，零方格且近距减负 ~35%）
         vec2 p_snowMicroGrad(vec2 xz) {
           mat2 rotA = mat2(0.8, -0.6, 0.6, 0.8);
-          mat2 rotB = mat2(0.5403, -0.8415, 0.8415, 0.5403);
           vec2 g1 = p_snoise2d(rotA * xz * 6.2 + vec2(3.7, -8.2)).yz * rotA;
-          vec2 g2 = p_snoise2d(rotB * xz * 13.8 + vec2(-11.4, 5.9)).yz * rotB;
-          vec2 g = (g1 * 0.58 + g2 * 0.42) * 0.36;
+          vec2 g;
+          if (uMobileMode > 0.5) {
+            g = g1 * 0.32;
+          } else {
+            mat2 rotB = mat2(0.5403, -0.8415, 0.8415, 0.5403);
+            vec2 g2 = p_snoise2d(rotB * xz * 13.8 + vec2(-11.4, 5.9)).yz * rotB;
+            g = (g1 * 0.58 + g2 * 0.42) * 0.36;
+          }
           return g / (1.0 + length(g) * 0.75);
         }`,
       )
@@ -248,8 +260,8 @@ export function createProceduralSnowMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 解析 2D Simplex 风蚀雪波法线扰动（移动端 14m / 桌面端 24m 平滑归零，零有限差分且平滑有理压缩无硬截断！）
-        float pSnowNormalMax = mix(24.0, 14.0, uMobileMode);
+        // 解析 2D Simplex 风蚀雪波法线扰动（移动端 12m / 桌面端 24m 平滑归零，零有限差分且平滑有理压缩无硬截断！）
+        float pSnowNormalMax = mix(24.0, 12.0, uMobileMode);
         if (pSnowCamDist < pSnowNormalMax && pSnowUpGate > 0.01) {
           float pSnowBumpFade = (1.0 - smoothstep(pSnowNormalMax * 0.45, pSnowNormalMax, pSnowCamDist)) * pSnowUpGate;
           if (pSnowBumpFade > 0.005) {
@@ -261,8 +273,8 @@ export function createProceduralSnowMaterial(
             float pMacroBumpAmp = mix(0.22, 0.16, uMobileMode);
             normal = normalize(normal - pViewBump * (pMacroBumpAmp * pSnowBumpFade));
           }
-          // 近距丝绒感高频粉雪晶粒微法线（2D Simplex 解析梯度 + 平滑有理压缩，移动端 12m / 桌面端 20m 提前退出）
-          float pMicroMax = mix(20.0, 12.0, uMobileMode);
+          // 近距丝绒感高频粉雪晶粒微法线（2D Simplex 解析梯度 + 平滑有理压缩，移动端 10m / 桌面端 20m 提前退出）
+          float pMicroMax = mix(20.0, 10.0, uMobileMode);
           if (pSnowCamDist < pMicroMax) {
             float pMicroFade = (1.0 - smoothstep(pMicroMax * 0.32, pMicroMax, pSnowCamDist)) * pSnowUpGate;
             if (pMicroFade > 0.005) {
@@ -321,7 +333,7 @@ export function createProceduralSnowMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-snow-v6';
+  mat.customProgramCacheKey = () => 'procedural-snow-v7';
   return mat;
 }
 
@@ -461,8 +473,8 @@ export function createProceduralAsphaltMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 沥青骨料细凹凸（移动端 14m / 桌面端 24m 平滑归零并提前退出）
-        float pRoadNormalMax = mix(24.0, 14.0, uMobileMode);
+        // 沥青骨料细凹凸（移动端 11m / 桌面端 24m 平滑归零并提前退出）
+        float pRoadNormalMax = mix(24.0, 11.0, uMobileMode);
         if (pRoadCamDist < pRoadNormalMax) {
           float pRoadBumpFade = (1.0 - smoothstep(pRoadNormalMax * 0.45, pRoadNormalMax, pRoadCamDist)) * (1.0 - pWetPuddle * 0.78);
           if (pRoadBumpFade > 0.005) {
@@ -480,7 +492,7 @@ export function createProceduralAsphaltMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-asphalt-v2';
+  mat.customProgramCacheKey = () => 'procedural-asphalt-v3';
   return mat;
 }
 
@@ -606,8 +618,8 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 移动端 14m / 桌面端 24m 平滑归零并提前退出
-        float pStoneNormalMax = mix(24.0, 14.0, uMobileMode);
+        // 移动端 11m / 桌面端 24m 平滑归零并提前退出
+        float pStoneNormalMax = mix(24.0, 11.0, uMobileMode);
         if (pStoneCamDist < pStoneNormalMax) {
           float pStoneBumpFade = 1.0 - smoothstep(pStoneNormalMax * 0.45, pStoneNormalMax, pStoneCamDist);
           if (pStoneBumpFade > 0.005) {
@@ -629,7 +641,7 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-stone-v2';
+  mat.customProgramCacheKey = () => 'procedural-stone-v3';
   return mat;
 }
 
@@ -724,8 +736,8 @@ export function createProceduralBarkMaterial(): THREE.MeshStandardMaterial {
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 移动端 14m / 桌面端 24m 平滑归零并提前退出（大幅削减 3D 噪声片元算力）
-        float pBarkNormalMax = mix(24.0, 14.0, uMobileMode);
+        // 移动端 11m / 桌面端 24m 平滑归零并提前退出（大幅削减 3D 噪声片元算力）
+        float pBarkNormalMax = mix(24.0, 11.0, uMobileMode);
         if (pBarkCamDist < pBarkNormalMax) {
           float pBarkBumpFade = 1.0 - smoothstep(pBarkNormalMax * 0.45, pBarkNormalMax, pBarkCamDist);
           if (pBarkBumpFade > 0.005) {
@@ -744,7 +756,7 @@ export function createProceduralBarkMaterial(): THREE.MeshStandardMaterial {
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-bark-v2';
+  mat.customProgramCacheKey = () => 'procedural-bark-v3';
   return mat;
 }
 
@@ -951,8 +963,8 @@ export function enhanceFrozenLakeMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 冰面细微结晶波纹与压力裂纹微倒角法线（移动端 14m / 桌面端 24m 平滑归零并提前退出）
-        float pIceNormalMax = mix(24.0, 14.0, uMobileMode);
+        // 冰面细微结晶波纹与压力裂纹微倒角法线（移动端 11m / 桌面端 24m 平滑归零并提前退出）
+        float pIceNormalMax = mix(24.0, 11.0, uMobileMode);
         if (pLakeCamDist < pIceNormalMax) {
           float pIceBumpFade = 1.0 - smoothstep(pIceNormalMax * 0.45, pIceNormalMax, pLakeCamDist);
           if (pIceBumpFade > 0.005) {
@@ -972,7 +984,7 @@ export function enhanceFrozenLakeMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-frozen-lake-v5';
+  mat.customProgramCacheKey = () => 'procedural-frozen-lake-v6';
 }
 
 /**
@@ -1052,6 +1064,7 @@ export function enhanceWindFoliageMaterial(
 ): void {
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = timeUniform;
+    shader.uniforms.uMobileMode = shaderMobileUniform;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -1099,19 +1112,27 @@ export function enhanceWindFoliageMaterial(
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uMobileMode;
         varying vec3 vFoliageWorldPos;
         varying vec3 vFoliageWorldNormal;
         varying float vFoliageOuter;
         ${GLSL_NOISE_CORE}`,
       )
       .replace(
-        '#include <color_fragment>',
-        `#include <color_fragment>
-        // 仅在朝上外缘枝梢形成有机厚薄不均的松枝团雪，严格保留内部树冠自遮挡暗部层次！
+        '#include <alphatest_fragment>',
+        `#include <alphatest_fragment>
+        // 在 alphaTest 剔除透明枝叶像素后再计算团雪噪声，杜绝被丢弃像素空转 4 层噪声 ALU
         float pFolUp = clamp(normalize(vFoliageWorldNormal).y, 0.0, 1.0);
-        float pClumpMacro = p_fbm2(vFoliageWorldPos.xz * 0.95 + vFoliageWorldPos.y * 0.36);
-        float pClumpFine  = p_vnoise2(vFoliageWorldPos.xz * 2.85 - vFoliageWorldPos.y * 1.15);
-        float pClumpNoise = pClumpMacro * 0.65 + pClumpFine * 0.35;
+        float pClumpFine;
+        float pClumpNoise;
+        if (uMobileMode > 0.5) {
+          pClumpFine = p_vnoise2(vFoliageWorldPos.xz * 1.15 + vFoliageWorldPos.y * 0.42);
+          pClumpNoise = pClumpFine;
+        } else {
+          float pClumpMacro = p_fbm2(vFoliageWorldPos.xz * 0.95 + vFoliageWorldPos.y * 0.36);
+          pClumpFine  = p_vnoise2(vFoliageWorldPos.xz * 2.85 - vFoliageWorldPos.y * 1.15);
+          pClumpNoise = pClumpMacro * 0.65 + pClumpFine * 0.35;
+        }
         float pOuterGate  = mix(0.22, 1.0, vFoliageOuter);
         float pBoughSnow  = smoothstep(0.34, 0.80, pFolUp + (pClumpNoise - 0.46) * 0.42) * pOuterGate * 0.56;
         vec3 pBoughSnowCol = mix(vec3(0.75, 0.79, 0.85), vec3(0.86, 0.89, 0.93), pClumpFine) * mix(0.45, 1.0, vFoliageOuter);
@@ -1124,12 +1145,13 @@ export function enhanceWindFoliageMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-wind-foliage-v2';
+  mat.customProgramCacheKey = () => 'procedural-wind-foliage-v3';
 }
 
 /**
  * 8. 寒夜薄雾体积光束锥材质（用于欧式街灯丁达尔雾光锥）：
- * 平滑垂直衰减 + 菲涅尔边缘柔化（杜绝生硬锥边）+ 近/远距相机衰减
+ * - 顶点阶段完成近/远距衰减与近距 (<2.2m) 整锥裁剪平面折叠（走进路灯下零全屏半透三角形光栅化！）
+ * - 片元阶段移除 discard，AdditiveBlending 下 alpha=0 零开销混合不阻塞移动端 TBDR 管线
  */
 export function createVolumetricBeamMaterial(
   colorHex: string,
@@ -1146,11 +1168,40 @@ export function createVolumetricBeamMaterial(
       uOpacity: { value: opacity },
     },
     vertexShader: /* glsl */ `
+      uniform float uOpacity;
       varying vec2 vUv;
       varying vec3 vNormalView;
       varying vec3 vViewPos;
+      varying float vFade;
       void main() {
         vUv = uv;
+        vec4 localCenter = vec4(0.0, 0.0, 0.0, 1.0);
+        #ifdef USE_INSTANCING
+          localCenter = instanceMatrix * localCenter;
+        #endif
+        vec4 mvCenter = modelViewMatrix * localCenter;
+        float centerDist = length(mvCenter.xyz);
+
+        // 相机步入光锥近区 (<2.2m)、超远距或不可见时将顶点直接折叠至裁剪平面之外，彻底杜绝全屏半透光锥过绘制
+        if (centerDist < 2.2 || centerDist > 165.0 || uOpacity <= 0.001) {
+          vNormalView = vec3(0.0, 0.0, 1.0);
+          vViewPos = vec3(0.0, 0.0, 1.0);
+          vFade = 0.0;
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+
+        float nearFade = smoothstep(2.2, 5.0, centerDist);
+        float farFade = 1.0 - smoothstep(68.0, 165.0, centerDist);
+        float distFade = nearFade * farFade;
+        if (distFade <= 0.001) {
+          vNormalView = vec3(0.0, 0.0, 1.0);
+          vViewPos = vec3(0.0, 0.0, 1.0);
+          vFade = 0.0;
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          return;
+        }
+
         vec4 localPos = vec4(position, 1.0);
         vec3 localNormal = normal;
         #ifdef USE_INSTANCING
@@ -1161,6 +1212,7 @@ export function createVolumetricBeamMaterial(
         vNormalView = length(viewN) > 1e-5 ? normalize(viewN) : vec3(0.0, 0.0, 1.0);
         vec4 mvPosition = modelViewMatrix * localPos;
         vViewPos = -mvPosition.xyz;
+        vFade = distFade;
         gl_Position = projectionMatrix * mvPosition;
       }
     `,
@@ -1170,6 +1222,7 @@ export function createVolumetricBeamMaterial(
       varying vec2 vUv;
       varying vec3 vNormalView;
       varying vec3 vViewPos;
+      varying float vFade;
 
       void main() {
         float camDist = length(vViewPos);
@@ -1184,18 +1237,14 @@ export function createVolumetricBeamMaterial(
         float bottomSoft = smoothstep(0.0, 0.30, uvY);
         float verticalGrad = pow(max(1e-4, uvY), 1.35) * topSoft * bottomSoft;
 
-        // 相机贴近或远距离时自然渐隐
-        float nearFade = smoothstep(1.1, 4.2, camDist);
-        float farFade = 1.0 - smoothstep(68.0, 165.0, camDist);
-
-        float alpha = clamp(fresnel * verticalGrad * nearFade * farFade * uOpacity, 0.0, 0.65);
-        if (alpha < 0.002) discard;
+        float alpha = clamp(fresnel * verticalGrad * vFade * uOpacity, 0.0, 0.65);
 
         vec3 coreTint = clamp(
           mix(uColor, uColor * vec3(1.16, 1.08, 0.94), smoothstep(0.55, 0.95, uvY)),
           vec3(0.0),
           vec3(4.0)
         );
+        // AdditiveBlending (SRC_ALPHA, ONE) 下 alpha=0 零混合，无需 discard
         gl_FragColor = vec4(coreTint, alpha);
       }
     `,
@@ -1203,7 +1252,7 @@ export function createVolumetricBeamMaterial(
 }
 
 /**
- * 9. 物理色温自然木柴火焰 Shader（克制柔美，无刺眼过曝塑料三角）
+ * 9. 物理色温自然木柴火焰 Shader（克制柔美，移动端 2-octave 高速流畅火焰 + 近距柔隐 + 无 discard）
  */
 export function createVolumetricFlameMaterial(timeUniform: { value: number }): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -1213,40 +1262,49 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
     blending: THREE.AdditiveBlending,
     uniforms: {
       uTime: timeUniform,
+      uMobileMode: shaderMobileUniform,
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
+      varying float vNearFade;
       uniform float uTime;
       void main() {
         vUv = uv;
         vec3 pos = position;
         pos.x += sin(uTime * 5.2 + uv.y * 5.5) * 0.06 * uv.y;
         pos.z += cos(uTime * 4.4 + uv.y * 4.8) * 0.05 * uv.y;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+        float camDist = length(mvPosition.xyz);
+        vNearFade = smoothstep(0.45, 1.25, camDist);
+        gl_Position = projectionMatrix * mvPosition;
       }
     `,
     fragmentShader: /* glsl */ `
       varying vec2 vUv;
+      varying float vNearFade;
       uniform float uTime;
+      uniform float uMobileMode;
 
-      float hash(vec2 p) {
-        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      float flameHash(vec2 p) {
+        vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+        p3 += dot(p3, p3.yzx + 33.33);
+        return fract((p3.x + p3.y) * p3.z);
       }
-      float noise(vec2 p) {
+      float flameNoise(vec2 p) {
         vec2 i = floor(p);
         vec2 f = fract(p);
         vec2 u = f * f * (3.0 - 2.0 * f);
         return mix(
-          mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
-          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
+          mix(flameHash(i), flameHash(i + vec2(1.0, 0.0)), u.x),
+          mix(flameHash(i + vec2(0.0, 1.0)), flameHash(i + vec2(1.0, 1.0)), u.x),
           u.y
         );
       }
-      float fbm(vec2 p) {
+      float flameFbm4(vec2 p) {
         float v = 0.0;
         float a = 0.5;
         for (int i = 0; i < 4; i++) {
-          v += a * noise(p);
+          v += a * flameNoise(p);
           p *= 2.08;
           a *= 0.5;
         }
@@ -1257,16 +1315,22 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
         vec2 p = clamp(vUv, 0.0, 1.0);
         float dx = (p.x - 0.5) * 2.0;
 
-        float n1 = fbm(vec2(p.x * 4.2, p.y * 3.4 - uTime * 2.4));
-        float n2 = fbm(vec2(p.x * 8.4 + 3.7, p.y * 6.2 - uTime * 3.8));
-        float turb = n1 * 0.62 + n2 * 0.38;
+        float turb;
+        if (uMobileMode > 0.5) {
+          // 移动端高速 2-octave 柔美火焰（片元 ALU 降低 4x，保留灵动跃动轮廓与暖金火芯渐变）
+          float m1 = flameNoise(vec2(p.x * 4.2, p.y * 3.4 - uTime * 2.5));
+          float m2 = flameNoise(vec2(p.x * 8.6 + 3.7, p.y * 6.8 - uTime * 4.1));
+          turb = (m1 * 0.64 + m2 * 0.36) * 0.94;
+        } else {
+          float n1 = flameFbm4(vec2(p.x * 4.2, p.y * 3.4 - uTime * 2.4));
+          float n2 = flameFbm4(vec2(p.x * 8.4 + 3.7, p.y * 6.2 - uTime * 3.8));
+          turb = n1 * 0.62 + n2 * 0.38;
+        }
 
         float width = mix(0.82, 0.06, pow(max(1e-4, p.y), 0.8));
         float radial = 1.0 - smoothstep(width * 0.2, width, abs(dx + (turb - 0.5) * 0.55 * p.y));
         float vertical = smoothstep(0.0, 0.16, p.y) * smoothstep(1.0, 0.15, p.y + (turb - 0.44) * 0.46);
         float shape = radial * vertical * (0.5 + turb * 0.85);
-
-        if (shape < 0.04) discard;
 
         vec3 tipCol  = vec3(0.85, 0.18, 0.02);
         vec3 midCol  = vec3(1.25, 0.52, 0.09);
@@ -1275,7 +1339,9 @@ export function createVolumetricFlameMaterial(timeUniform: { value: number }): T
         vec3 col = mix(tipCol, midCol, smoothstep(0.18, 0.56, shape));
         col = mix(col, coreCol, smoothstep(0.62, 0.94, shape) * (1.0 - p.y * 0.6));
 
-        gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(3.0)), clamp(shape * 0.92, 0.0, 0.95));
+        float alpha = clamp(shape * 0.92, 0.0, 0.95) * smoothstep(0.02, 0.08, shape) * vNearFade;
+        // AdditiveBlending (SRC_ALPHA, ONE) 下 alpha=0 零开销混合，无 discard 管线停顿
+        gl_FragColor = vec4(clamp(col, vec3(0.0), vec3(3.0)), alpha);
       }
     `,
   });

@@ -353,6 +353,7 @@ export class ChristmasNightEngine {
     actionId: 'open_surprise_gift',
   };
   private latestGiftOverlay: WorldButtonProjection | null = null;
+  private lastSentGiftOverlayVisible = false;
 
   // 区域提示横幅 3.8s 自动淡出状态
   private activeZoneId: string | null = null;
@@ -368,6 +369,7 @@ export class ChristmasNightEngine {
 
   private tmpWorldPos = new THREE.Vector3();
   private tmpQuat = new THREE.Quaternion();
+  private readonly tmpLookQuat = new THREE.Quaternion();
   private tmpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
   private readonly tmpLightFocus = new THREE.Vector3();
   private readonly tmpCamForward = new THREE.Vector3();
@@ -452,8 +454,10 @@ export class ChristmasNightEngine {
     this.moonLight.shadow.normalBias = 0.035;
     this.scene.add(this.moonLight, this.moonLight.target);
 
-    // 一次性分配固定槽位的动态点光源池（移动端 4 槽 / 桌面端 6 槽，杜绝 25+ PointLight 展开与运行期重编译）
-    this.lightPool = new DynamicLightPool(this.scene, this.isMobile ? 4 : 6);
+    // 一次性分配固定槽位的动态点光源池（移动端 3 槽紧凑半径防密集灯群 4× PBR 重叠尖峰，桌面端 6 槽全范围）
+    this.lightPool = this.isMobile
+      ? new DynamicLightPool(this.scene, 3, { distanceScale: 0.84, maxDistance: 19 })
+      : new DynamicLightPool(this.scene, 6);
 
     onProgress?.(95, '正在布置紧凑北欧圣诞广场、市集摊位与冷杉雪林…');
     await nextPaintFrame();
@@ -547,18 +551,17 @@ export class ChristmasNightEngine {
           if (this.pinnedTargetId === 'open_surprise_gift') {
             this.pinnedTargetId = null;
           }
-          this.callbacks.onToast(
-            '🧸 拆开啦！Jellycat 姜饼人跳出来向你招手，还在法拉利中控台留了迷你同款陪你兜风！',
-          );
+          this.callbacks.onToast('🧸 饼饼跳出来啦！还留了一只迷你同款在中控台陪你～');
           this.updateGiftOverlayProjection();
           this.emitHud();
         },
         onGingerbreadGreet: () => {
           this.sound.playGingerbreadGiggle();
-          this.callbacks.onToast('🧸 姜饼人玩偶开心地向你挥挥手！');
+          this.callbacks.onToast('🧸 饼饼开心地向你挥挥手！');
         },
       },
       this.lightPool,
+      this.isMobile,
     );
 
     this.atmosphere = new AtmosphereSystem(this.scene, this.quality, {
@@ -623,6 +626,7 @@ export class ChristmasNightEngine {
       this.car.setCockpitVisible(this.cockpitView, false);
       this.updateDynamicLightPool(0);
     }
+    this.syncNearCameraOverdraw();
     this.renderCurrentFrame();
 
     this.initDurationMs = Math.round(performance.now() - t0);
@@ -885,21 +889,20 @@ export class ChristmasNightEngine {
     }
     minFps = Math.round(minFps * 10) / 10;
 
-    this.latestPerfStats = {
-      fps,
-      minFps,
-      avgFrameMs: Math.round(avgFrameMs * 100) / 100,
-      sampleCount: this.fpsWindowFilled,
-      calls: this.lastFrameCalls,
-      triangles: this.lastFrameTriangles,
-      geometries: this.renderer.info.memory.geometries,
-      textures: this.renderer.info.memory.textures,
-      pixelRatio: Math.round(this.renderer.getPixelRatio() * 100) / 100,
-      msaaSamples: this.lastUsedComposer ? this.composerMsaaSamples : 0,
-      gtaoEnabled: Boolean(this.lastUsedComposer && this.gtaoPass?.enabled),
-      quality: this.quality,
-      pointLightCount: this.scenePointLightCount,
-    };
+    const stats = this.latestPerfStats;
+    stats.fps = fps;
+    stats.minFps = minFps;
+    stats.avgFrameMs = Math.round(avgFrameMs * 100) / 100;
+    stats.sampleCount = this.fpsWindowFilled;
+    stats.calls = this.lastFrameCalls;
+    stats.triangles = this.lastFrameTriangles;
+    stats.geometries = this.renderer.info.memory.geometries;
+    stats.textures = this.renderer.info.memory.textures;
+    stats.pixelRatio = Math.round(this.renderer.getPixelRatio() * 100) / 100;
+    stats.msaaSamples = this.lastUsedComposer ? this.composerMsaaSamples : 0;
+    stats.gtaoEnabled = Boolean(this.lastUsedComposer && this.gtaoPass?.enabled);
+    stats.quality = this.quality;
+    stats.pointLightCount = this.scenePointLightCount;
   }
 
   getPerfStats(): DebugPerfStats {
@@ -1013,7 +1016,7 @@ export class ChristmasNightEngine {
     this.updateZoneBannerState(0);
     this.updateGiftOverlayProjection();
     this.emitHud();
-    this.callbacks.onToast('🎁 圣诞树下有个发光的姜饼人礼盒，开过去或走近点击礼盒上的高亮按钮就能拆开！');
+    this.callbacks.onToast('🎁 圣诞树下有个发光礼盒，靠近点礼盒上的按钮拆开看看吧！');
   }
 
   setShareBlessing(blessing: ShareBlessing | null): void {
@@ -1918,7 +1921,10 @@ export class ChristmasNightEngine {
     if (!this.started || this.photoMode || unboxed) {
       this.giftOverlayScratch.visible = false;
       this.latestGiftOverlay = null;
-      this.callbacks.onGiftOverlayFrame?.(null);
+      if (this.lastSentGiftOverlayVisible) {
+        this.lastSentGiftOverlayVisible = false;
+        this.callbacks.onGiftOverlayFrame?.(null);
+      }
       return;
     }
 
@@ -1956,7 +1962,10 @@ export class ChristmasNightEngine {
       this.giftOverlayScratch.distanceM = Math.round(dist);
       this.giftOverlayScratch.label = '';
       this.latestGiftOverlay = null;
-      this.callbacks.onGiftOverlayFrame?.(null);
+      if (this.lastSentGiftOverlayVisible) {
+        this.lastSentGiftOverlayVisible = false;
+        this.callbacks.onGiftOverlayFrame?.(null);
+      }
       return;
     }
 
@@ -1973,6 +1982,7 @@ export class ChristmasNightEngine {
     this.giftOverlayScratch.actionId = 'open_surprise_gift';
 
     this.latestGiftOverlay = this.giftOverlayScratch;
+    this.lastSentGiftOverlayVisible = true;
     this.callbacks.onGiftOverlayFrame?.(this.giftOverlayScratch);
   }
 
@@ -2130,12 +2140,20 @@ export class ChristmasNightEngine {
     this.lightPool.update(dt, this.tmpLightFocus, this.tmpLightForwardXZ);
   }
 
+  private syncNearCameraOverdraw(): void {
+    if (!this.car || !this.activities) return;
+    const isInsideCar = this.started && this.mode === 'drive' && !this.photoMode;
+    this.car.updateHeadlightNearCameraFade(this.camera.position, isInsideCar);
+    this.activities.updateCameraProximity(this.camera.position);
+  }
+
   /**
    * 关闭 preserveDrawingBuffer 后，在截屏/冲印明信片前同步渲染 1 帧，
    * 保证紧随其后的同步 ctx.drawImage(sceneCanvas, ...) 捕获到完整实景画面
    */
   renderSyncForCapture(): void {
     if (!this.ready) return;
+    this.syncNearCameraOverdraw();
     this.renderCurrentFrame();
   }
 
@@ -2160,7 +2178,6 @@ export class ChristmasNightEngine {
     }
     this.lastFrameCalls = this.renderer.info.render.calls;
     this.lastFrameTriangles = this.renderer.info.render.triangles;
-    this.refreshPerfStats();
   }
 
   private step(dt: number): void {
@@ -2285,6 +2302,7 @@ export class ChristmasNightEngine {
     );
 
     this.updateDynamicLightPool(dt);
+    this.syncNearCameraOverdraw();
     this.renderCurrentFrame();
 
     if (this.started && !this.photoMode) {
@@ -2294,7 +2312,8 @@ export class ChristmasNightEngine {
 
     if (this.started) {
       this.hudEmitTimer += dt;
-      if (this.hudEmitTimer >= 0.085) {
+      const hudInterval = this.isMobile ? 0.11 : 0.085;
+      if (this.hudEmitTimer >= hudInterval) {
         this.hudEmitTimer = 0;
         this.emitHud();
       }
@@ -2346,8 +2365,8 @@ export class ChristmasNightEngine {
 
     this.camera.position.copy(this.tmpWorldPos);
     this.tmpEuler.set(this.lookPitch, this.lookYawOffset, 0, 'YXZ');
-    const lookQ = new THREE.Quaternion().setFromEuler(this.tmpEuler);
-    this.camera.quaternion.copy(this.tmpQuat).multiply(lookQ);
+    this.tmpLookQuat.setFromEuler(this.tmpEuler);
+    this.camera.quaternion.copy(this.tmpQuat).multiply(this.tmpLookQuat);
   }
 
   private updateWalker(dt: number): void {

@@ -25,6 +25,39 @@ const EXHAUST_MAX = 28;
 // 出生车头微偏右指向圣诞巨树与神秘红金礼盒黄金中轴（直通 7.6m 广场木拱门，且在手机竖屏 390×844 与桌面横屏皆可完整同框！）
 const INITIAL_SPAWN_HEADING = CAR_SPAWN.heading + 0.16;
 
+function applyCappedPointsShader(
+  mat: THREE.PointsMaterial,
+  maxPx: number,
+  fadeNear: number,
+  fadeFar: number,
+): void {
+  const maxStr = maxPx.toFixed(1);
+  const nearStr = fadeNear.toFixed(2);
+  const farStr = fadeFar.toFixed(2);
+  mat.onBeforeCompile = (shader) => {
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vPtNearFade;')
+      .replace(
+        '#include <logdepthbuf_vertex>',
+        `float ptCamDist = max( 0.0, -mvPosition.z );
+        vPtNearFade = smoothstep( ${nearStr}, ${farStr}, ptCamDist );
+        gl_PointSize = min( gl_PointSize, ${maxStr} );
+        if ( vPtNearFade < 0.01 ) {
+          gl_Position = vec4( 2.0, 2.0, 2.0, 1.0 );
+          gl_PointSize = 0.0;
+        }
+        #include <logdepthbuf_vertex>`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vPtNearFade;')
+      .replace(
+        '#include <alphatest_fragment>',
+        'diffuseColor.a *= vPtNearFade;\n#include <alphatest_fragment>',
+      );
+  };
+  mat.customProgramCacheKey = () => `car-capped-points-${maxStr}-${nearStr}-${farStr}`;
+}
+
 interface DynamicParticle {
   x: number;
   y: number;
@@ -106,6 +139,18 @@ export class SnowCar {
   private headlightHalos: THREE.Sprite[] = [];
   private headlightBeams: THREE.Mesh[] = [];
   private headlightBeamMat!: THREE.ShaderMaterial;
+  private baseHeadlightBeamOpacity = 0.062;
+  private baseHeadlightHaloOpacity = 0.52;
+  private headlightNearMul = 1.0;
+  private readonly frontBumperLocal = new THREE.Vector3(0, 0.64, -2.22);
+  private readonly frontBumperWorld = new THREE.Vector3();
+  private readonly haloLocalPositions = [
+    new THREE.Vector3(-0.68, 0.64, -2.26),
+    new THREE.Vector3(0.68, 0.64, -2.26),
+  ];
+  private readonly haloWorldTmp = new THREE.Vector3();
+  private lastCamPos: THREE.Vector3 | null = null;
+  private lastIsInsideCar = true;
 
   // 复用的世界空间大灯光束参数（供 atmosphere 照亮光柱内雪花，零每帧分配）
   private beamOriginLocal = new THREE.Vector3(0, 0.66, -2.18);
@@ -684,9 +729,16 @@ export class SnowCar {
       this.headlightHalos.push(halo);
     }
 
-    // 极克制的双光束体积寒雾光柱（Fresnel 柔边 + 近端淡入 + 轴向柔和衰减，无硬边、不冲白木屋）
+    // 极克制的双光束体积寒雾光柱（Fresnel 柔边 + 近端淡入 + 轴向柔和衰减，无硬边、无 fragment discard、不冲白木屋）
     const beamLength = 18.0;
-    const beamGeo = new THREE.CylinderGeometry(0.22, 2.85, beamLength, 28, 8, true);
+    const beamGeo = new THREE.CylinderGeometry(
+      0.22,
+      2.85,
+      beamLength,
+      this.isMobile ? 16 : 28,
+      this.isMobile ? 4 : 8,
+      true,
+    );
     // 将窄端（uv.y = 1）置于原点并向前沿 -Z 延伸 18m
     beamGeo.translate(0, -beamLength * 0.5, 0);
     beamGeo.rotateX(Math.PI * 0.5);
@@ -698,10 +750,11 @@ export class SnowCar {
       side: THREE.FrontSide,
       fog: false,
       uniforms: {
-        uOpacity: { value: 0.065 },
+        uOpacity: { value: 0.062 },
         uTime: { value: 0.0 },
       },
       vertexShader: /* glsl */ `
+        uniform float uOpacity;
         varying vec2 vUv;
         varying vec3 vNormalView;
         varying vec3 vViewPos;
@@ -710,6 +763,10 @@ export class SnowCar {
           vNormalView = normalize(normalMatrix * normal);
           vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
           vViewPos = -mvPosition.xyz;
+          if (uOpacity <= 0.001) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+          }
           gl_Position = projectionMatrix * mvPosition;
         }
       `,
@@ -741,8 +798,7 @@ export class SnowCar {
           // 细微流动冬夜冷雾肌理
           float mist = 0.88 + 0.12 * sin(vUv.x * 18.8495 + t * 5.0 - uTime * 0.85) * cos(t * 9.0 + uTime * 0.45);
 
-          float alpha = uOpacity * fresnel * nearFade * farFade * camFade * mist;
-          if (alpha < 0.0005) discard;
+          float alpha = max(0.0, uOpacity * fresnel * nearFade * farFade * camFade * mist);
 
           vec3 nearCol = vec3(1.0, 0.90, 0.72);
           vec3 farCol = vec3(0.84, 0.91, 1.0);
@@ -802,6 +858,7 @@ export class SnowCar {
       opacity: 0.42,
       depthWrite: false,
     });
+    applyCappedPointsShader(sprayMat, this.isMobile ? 34 : 52, 0.75, 1.75);
     const sprayPts = new THREE.Points(this.sprayGeo, sprayMat);
     sprayPts.frustumCulled = false;
     scene.add(sprayPts);
@@ -817,6 +874,7 @@ export class SnowCar {
       opacity: 0.24,
       depthWrite: false,
     });
+    applyCappedPointsShader(exhaustMat, this.isMobile ? 26 : 42, 0.65, 1.55);
     const exhaustPts = new THREE.Points(this.exhaustGeo, exhaustMat);
     exhaustPts.frustumCulled = false;
     scene.add(exhaustPts);
@@ -1064,10 +1122,9 @@ export class SnowCar {
       this.mainSpotLight.distance = 78;
       this.mainSpotLight.angle = Math.PI / 3.3;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 2.8;
-      for (const h of this.headlightHalos) h.visible = true;
-      this.headlightBeamMat.uniforms.uOpacity.value = 0.062;
+      this.baseHeadlightHaloOpacity = 0.52;
+      this.baseHeadlightBeamOpacity = 0.062;
       for (const b of this.headlightBeams) {
-        b.visible = true;
         b.scale.set(1.0, 1.0, 1.0);
       }
       this.glassUniforms.uHeadlightPower.value = 1.0;
@@ -1076,20 +1133,115 @@ export class SnowCar {
       this.mainSpotLight.distance = 56;
       this.mainSpotLight.angle = Math.PI / 4.2;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 1.5;
-      for (const h of this.headlightHalos) h.visible = true;
-      this.headlightBeamMat.uniforms.uOpacity.value = 0.03;
+      this.baseHeadlightHaloOpacity = 0.42;
+      this.baseHeadlightBeamOpacity = 0.03;
       for (const b of this.headlightBeams) {
-        b.visible = true;
         b.scale.set(0.86, 0.86, 0.72);
       }
       this.glassUniforms.uHeadlightPower.value = 0.5;
     } else {
       this.mainSpotLight.intensity = 0;
       for (const m of this.headlightBulbMats) m.emissiveIntensity = 0.05;
-      for (const h of this.headlightHalos) h.visible = false;
-      this.headlightBeamMat.uniforms.uOpacity.value = 0.0;
-      for (const b of this.headlightBeams) b.visible = false;
+      this.baseHeadlightHaloOpacity = 0;
+      this.baseHeadlightBeamOpacity = 0;
       this.glassUniforms.uHeadlightPower.value = 0.0;
+    }
+
+    if (this.lastCamPos) {
+      this.updateHeadlightNearCameraFade(this.lastCamPos, this.lastIsInsideCar);
+    } else {
+      const active = this.headlightMode !== 'off' && this.headlightNearMul >= 0.02;
+      this.headlightBeamMat.uniforms.uOpacity.value = active
+        ? this.baseHeadlightBeamOpacity * this.headlightNearMul
+        : 0;
+      for (const h of this.headlightHalos) {
+        h.visible = active;
+        (h.material as THREE.SpriteMaterial).opacity = active
+          ? this.baseHeadlightHaloOpacity * this.headlightNearMul
+          : 0;
+      }
+      for (const b of this.headlightBeams) {
+        b.visible = active;
+      }
+    }
+  }
+
+  /**
+   * 步行或外部自由镜头靠近法拉利车头（< 3.4m）时平滑淡出大灯光晕精灵与体积光柱锥，
+   * 彻底杜绝走近车灯时全屏半透明叠加过绘导致的移动端掉帧（车内驾驶视角保持完整光束）。
+   */
+  updateHeadlightNearCameraFade(cameraPos: THREE.Vector3, isPlayerInsideCar: boolean): void {
+    this.lastCamPos = cameraPos;
+    this.lastIsInsideCar = isPlayerInsideCar;
+
+    if (this.headlightMode === 'off') {
+      this.headlightNearMul = 0;
+      this.headlightBeamMat.uniforms.uOpacity.value = 0;
+      for (let i = 0; i < this.headlightHalos.length; i++) {
+        this.headlightHalos[i].visible = false;
+      }
+      for (let i = 0; i < this.headlightBeams.length; i++) {
+        this.headlightBeams[i].visible = false;
+      }
+      return;
+    }
+
+    if (isPlayerInsideCar) {
+      this.headlightNearMul = 1.0;
+      this.headlightBeamMat.uniforms.uOpacity.value = this.baseHeadlightBeamOpacity;
+      for (let i = 0; i < this.headlightBeams.length; i++) {
+        this.headlightBeams[i].visible = true;
+      }
+      for (let i = 0; i < this.headlightHalos.length; i++) {
+        const h = this.headlightHalos[i];
+        h.visible = true;
+        h.scale.set(1.5, 1.15, 1);
+        (h.material as THREE.SpriteMaterial).opacity = this.baseHeadlightHaloOpacity;
+      }
+      return;
+    }
+
+    this.root.updateMatrixWorld(false);
+    this.frontBumperWorld.copy(this.frontBumperLocal).applyMatrix4(this.root.matrixWorld);
+    const camDistToFrontBumper = cameraPos.distanceTo(this.frontBumperWorld);
+
+    this.haloWorldTmp.copy(this.haloLocalPositions[0]).applyMatrix4(this.root.matrixWorld);
+    const distL = cameraPos.distanceTo(this.haloWorldTmp);
+    this.haloWorldTmp.copy(this.haloLocalPositions[1]).applyMatrix4(this.root.matrixWorld);
+    const distR = cameraPos.distanceTo(this.haloWorldTmp);
+
+    const minFrontDist = Math.min(camDistToFrontBumper, distL, distR);
+    const nearMul = THREE.MathUtils.smoothstep(minFrontDist, 1.2, 3.4);
+    this.headlightNearMul = nearMul;
+
+    if (nearMul < 0.02) {
+      this.headlightBeamMat.uniforms.uOpacity.value = 0;
+      for (let i = 0; i < this.headlightBeams.length; i++) {
+        this.headlightBeams[i].visible = false;
+      }
+      for (let i = 0; i < this.headlightHalos.length; i++) {
+        this.headlightHalos[i].visible = false;
+      }
+      return;
+    }
+
+    this.headlightBeamMat.uniforms.uOpacity.value = this.baseHeadlightBeamOpacity * nearMul;
+    for (let i = 0; i < this.headlightBeams.length; i++) {
+      this.headlightBeams[i].visible = true;
+    }
+
+    for (let i = 0; i < this.headlightHalos.length; i++) {
+      const h = this.headlightHalos[i];
+      const hDist = i === 0 ? distL : distR;
+      const haloMul = THREE.MathUtils.smoothstep(hDist, 1.2, 3.4);
+      if (haloMul < 0.02) {
+        h.visible = false;
+      } else {
+        h.visible = true;
+        const scaleClamp = hDist < 3.4 ? Math.max(0.42, hDist / 3.4) : 1.0;
+        h.scale.set(1.5 * scaleClamp, 1.15 * scaleClamp, 1);
+        (h.material as THREE.SpriteMaterial).opacity = this.baseHeadlightHaloOpacity * haloMul;
+      }
     }
   }
 
@@ -1164,6 +1316,8 @@ export class SnowCar {
     collisions: CollisionWorld,
     radioLabel: string,
     clockText = '23:40',
+    cameraPos?: THREE.Vector3,
+    isPlayerInsideCar = true,
   ): void {
     this.surface = getSurfaceType(this.position.x, this.position.z, false);
 
@@ -1321,6 +1475,10 @@ export class SnowCar {
 
     this.glassUniforms.uTime.value = elapsed;
     this.headlightBeamMat.uniforms.uTime.value = elapsed;
+
+    if (cameraPos) {
+      this.updateHeadlightNearCameraFade(cameraPos, isPlayerInsideCar);
+    }
 
     this.updateDynamicParticles(dt);
   }
