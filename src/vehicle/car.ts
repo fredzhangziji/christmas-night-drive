@@ -17,6 +17,7 @@ import {
   DashboardTexture,
 } from '../world/textures';
 import { createJellycatGingerbreadMan } from '../world/gingerbread';
+import type { DynamicLightPool, VirtualPointLight } from '../world/lightPool';
 
 const TRACK_MAX = 180;
 const SPRAY_MAX = 72;
@@ -89,9 +90,12 @@ export class SnowCar {
   private dashboardGingerbread: ReturnType<typeof createJellycatGingerbreadMan> | null = null;
   private dashboardGingerbreadUnlocked = false;
 
-  // 午夜座舱层次补光与低位暖琥珀氛围灯带
-  private cabinBounceLight!: THREE.PointLight;
-  private clusterFillLight!: THREE.PointLight;
+  // 午夜座舱层次补光（由 DynamicLightPool 统一托管，零额外常驻 PointLight）与低位暖琥珀氛围灯带
+  private cabinVirtualLight: VirtualPointLight | null = null;
+  private fallbackCabinLight: THREE.PointLight | null = null;
+  private readonly cabinLightLocalPos = new THREE.Vector3(-0.08, 0.94, -0.06);
+  private readonly cabinLightWorldPos = new THREE.Vector3();
+  private readonly isMobile: boolean;
   private ambientStripGroup = new THREE.Group();
   private ambientStripMat!: THREE.MeshStandardMaterial;
 
@@ -136,13 +140,16 @@ export class SnowCar {
     scene: THREE.Scene,
     carAsset: THREE.Group,
     callbacks?: { onWiperSweep?: () => void },
+    lightPool?: DynamicLightPool,
+    isMobile = false,
   ) {
     this.onWiperSweep = callbacks?.onWiperSweep;
+    this.isMobile = isMobile;
     this.carModel = carAsset;
 
     this.setupRealisticCarMaterialsAndNodes();
     this.setupClusterDisplay();
-    this.buildCockpitLighting();
+    this.buildCockpitLighting(lightPool);
     this.buildHeadlights();
     this.buildTireTracks(scene);
     this.buildSnowSprayAndExhaust(scene);
@@ -193,6 +200,7 @@ export class SnowCar {
     this.lastTrackPos.copy(this.position);
 
     scene.add(this.root);
+    this.syncCabinLightPosition();
     this.applyHeadlightState();
   }
 
@@ -595,22 +603,30 @@ export class SnowCar {
   }
 
   /**
-   * P0 午夜座舱层次光照：克制的穹顶暖琥珀漫反射 + 表壳内藏冷蓝微光 + 贴合下仪表台缝隙的 OEM 纤细暖琥珀氛围灯线
+   * 午夜座舱层次光照：单一虚拟座舱补光接入 DynamicLightPool（仅舱内驾驶时启用，零额外常驻 PointLight）
+   * + 贴合下仪表台缝隙的 OEM 纤细暖琥珀氛围灯线
    */
-  private buildCockpitLighting(): void {
-    // 1) 柔和座舱穹顶暖白琥珀补光（后移至座舱顶蓬处，柔和包裹方向盘、碳纤维辐条、中控棱线与 A 柱，绝不打白热点）
-    this.cabinBounceLight = new THREE.PointLight(0xffd8a8, 0.28, 2.3, 1.5);
-    this.cabinBounceLight.castShadow = false;
-    this.cabinBounceLight.position.set(0.02, 0.98, 0.12);
-    this.root.add(this.cabinBounceLight);
+  private buildCockpitLighting(lightPool?: DynamicLightPool): void {
+    if (lightPool) {
+      this.cabinVirtualLight = lightPool.register({
+        id: 'car_cabin_bounce',
+        position: this.cabinLightWorldPos.clone(),
+        color: 0xffdca8,
+        intensity: 0.34,
+        distance: 2.5,
+        decay: 1.5,
+        priority: 12,
+        enabled: true,
+      });
+    } else {
+      // 无 lightPool 时的单点光源兜底（保证零额外多光源膨胀）
+      this.fallbackCabinLight = new THREE.PointLight(0xffdca8, 0.34, 2.5, 1.5);
+      this.fallbackCabinLight.castShadow = false;
+      this.fallbackCabinLight.position.copy(this.cabinLightLocalPos);
+      this.root.add(this.fallbackCabinLight);
+    }
 
-    // 2) 仪表罩内藏冷调微弱背光（深嵌表壳内，轻拂拨片与方向盘内沿而绝不过曝方向盘 12 点钟轮缘）
-    this.clusterFillLight = new THREE.PointLight(0x8ec8ff, 0.07, 0.75, 2.0);
-    this.clusterFillLight.castShadow = false;
-    this.clusterFillLight.position.set(-0.346, 0.84, -0.56);
-    this.root.add(this.clusterFillLight);
-
-    // 3) 超纤细 OEM 级嵌入式暖琥珀氛围光导缝线（半径 1.0mm，深嵌下仪表台折缝 -9mm，柔和内敛绝非浮空橘管）
+    // 超纤细 OEM 级嵌入式暖琥珀氛围光导缝线（半径 1.0mm，深嵌下仪表台折缝 -9mm，柔和内敛绝非浮空橘管）
     this.ambientStripMat = new THREE.MeshStandardMaterial({
       color: 0x1e0e06,
       emissive: new THREE.Color('#c96a22'),
@@ -643,8 +659,10 @@ export class SnowCar {
     this.mainSpotLight = new THREE.SpotLight(0xffe6be, 165, 128, Math.PI / 3.4, 0.48, 1.35);
     this.mainSpotLight.map = createHeadlightIESTexture();
     this.mainSpotLight.position.set(0, 0.78, -2.05);
+    // 始终保持 castShadow = true 固定不变，杜绝运行期着色器重编译；移动端使用 512x512 降低 4 倍阴影填充开销
     this.mainSpotLight.castShadow = true;
-    this.mainSpotLight.shadow.mapSize.set(1024, 1024);
+    const headlightShadowSize = this.isMobile ? 512 : 1024;
+    this.mainSpotLight.shadow.mapSize.set(headlightShadowSize, headlightShadowSize);
     this.mainSpotLight.shadow.camera.near = 1.4;
     this.mainSpotLight.shadow.camera.far = 100;
     this.mainSpotLight.shadow.bias = -0.0004;
@@ -935,16 +953,22 @@ export class SnowCar {
     this.exhaustGeo.attributes.position.needsUpdate = true;
   }
 
-  setShadowsEnabled(enabled: boolean): void {
-    this.setHeadlightShadowsEnabled(enabled);
+  setShadowsEnabled(_enabled: boolean): void {
+    // 保持 mainSpotLight.castShadow 恒定为 true，严禁运行期切换 castShadow 触发着色器重编译
   }
 
   /**
-   * 仅在画质档位切换时调用，游戏过程中切远近光/关灯绝不改动 castShadow，杜绝运行期着色器重编译卡顿！
+   * 保持车灯 castShadow 永久固定为 true，绝不在运行期切换 NUM_SPOT_LIGHT_SHADOWS 导致着色器重编译卡顿！
    */
-  setHeadlightShadowsEnabled(enabled: boolean): void {
-    if (this.mainSpotLight.castShadow === enabled) return;
-    this.mainSpotLight.castShadow = enabled;
+  setHeadlightShadowsEnabled(_enabled: boolean): void {
+    // intentionally fixed true
+  }
+
+  syncCabinLightPosition(): void {
+    if (!this.cabinVirtualLight) return;
+    this.root.updateMatrixWorld(false);
+    this.cabinLightWorldPos.copy(this.cabinLightLocalPos).applyMatrix4(this.root.matrixWorld);
+    this.cabinVirtualLight.position.copy(this.cabinLightWorldPos);
   }
 
   /**
@@ -1098,14 +1122,14 @@ export class SnowCar {
       this.forceDashboardRefresh = true;
     }
 
-    // 保持座舱点光源 visible 恒定为 true，仅调节 intensity 避免切换机盖视角时触发 NUM_POINT_LIGHTS 着色器重编译！
-    if (this.cabinBounceLight) {
-      this.cabinBounceLight.visible = true;
-      this.cabinBounceLight.intensity = insideCockpit ? 0.28 : !isPlayerInside ? 0.09 : 0.0;
+    // 虚拟座舱补光仅在驾驶舱第一人称视角启用，退出舱内时释放 DynamicLightPool 槽位给场景灯光
+    if (this.cabinVirtualLight) {
+      this.cabinVirtualLight.enabled = insideCockpit;
+      this.cabinVirtualLight.intensity = insideCockpit ? 0.34 : 0.0;
     }
-    if (this.clusterFillLight) {
-      this.clusterFillLight.visible = true;
-      this.clusterFillLight.intensity = insideCockpit ? 0.07 : !isPlayerInside ? 0.03 : 0.0;
+    if (this.fallbackCabinLight) {
+      this.fallbackCabinLight.visible = true;
+      this.fallbackCabinLight.intensity = insideCockpit ? 0.34 : 0.0;
     }
     if (this.ambientStripMat) {
       this.ambientStripMat.emissiveIntensity = insideCockpit ? 0.22 : 0.08;
@@ -1129,6 +1153,7 @@ export class SnowCar {
     this.steerAngle = 0;
     this.root.position.copy(this.position);
     this.root.rotation.set(0, -this.heading, 0);
+    this.syncCabinLightPosition();
   }
 
   getWiperSweepValue(): number {
@@ -1242,6 +1267,7 @@ export class SnowCar {
     this.root.rotation.y = -this.heading;
     this.root.rotation.x = this.pitchVisual;
     this.root.rotation.z = this.rollVisual;
+    this.syncCabinLightPosition();
 
     // ✅ 修复方向盘左右方向：局部 +Y 沿转向柱指向车头前方，正角度为顺时针向右打方向！
     if (this.steeringWheel) {

@@ -1,5 +1,16 @@
 import * as THREE from 'three';
 
+let shaderMobileMode = typeof window !== 'undefined' && window.innerWidth < 900;
+const shaderMobileUniform = { value: shaderMobileMode ? 1.0 : 0.0 };
+
+/**
+ * 切换移动端/桌面端片元着色器细节与法线扰动提前退出阈值（零重编译热更新）
+ */
+export function setShaderMobileMode(mobile: boolean): void {
+  shaderMobileMode = mobile;
+  shaderMobileUniform.value = mobile ? 1.0 : 0.0;
+}
+
 /**
  * 共享无正弦精度漂移的高速 2D/3D Hash、Value Noise 与旋转 FBM GLSL 工具库（WebGL2 / 移动端安全）
  * 所有函数统一使用 `p_` 前缀，杜绝与 Three.js r174 内置 `#include <common>` 符号冲突。
@@ -81,6 +92,7 @@ export function createProceduralSnowMaterial(
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = timeUniform;
+    shader.uniforms.uMobileMode = shaderMobileUniform;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -109,12 +121,13 @@ export function createProceduralSnowMaterial(
         '#include <common>',
         `#include <common>
         uniform float uTime;
+        uniform float uMobileMode;
         varying vec3 vSnowWorldPos;
         varying vec3 vSnowWorldNormal;
         ${GLSL_NOISE_CORE}
 
         // 风蚀雪丘（Sastrugi）与细粉雪高度场（世界空间 XZ + 域扭曲，彻底消除平铺与平行条纹）
-        float p_snowHeight(vec2 xz) {
+        float p_snowHeight(vec2 xz, float detailFade) {
           vec2 windFrame = vec2(xz.x * 0.82 + xz.y * 0.57, -xz.x * 0.57 + xz.y * 0.82);
           vec2 warp = vec2(
             p_vnoise2(xz * 0.072 + vec2(4.1, -2.7)) - 0.5,
@@ -125,9 +138,13 @@ export function createProceduralSnowMaterial(
           float rippleRaw = p_vnoise2(wf * vec2(0.22, 0.56) + vec2(drift * 1.55, warp.x * 0.85));
           float sastrugi = 1.0 - abs(rippleRaw * 2.0 - 1.0);
           sastrugi = sastrugi * sastrugi * 0.24;
-          float fineWave = p_vnoise2(wf * vec2(0.74, 1.52)) * 0.10;
-          float powder = p_vnoise2(xz * 5.2) * 0.04;
-          return drift + sastrugi + fineWave + powder;
+          float hiOctaves = 0.07;
+          if (detailFade > 0.005) {
+            float fineWave = p_vnoise2(wf * vec2(0.74, 1.52)) * 0.10;
+            float powder = p_vnoise2(xz * 5.2) * 0.04;
+            hiOctaves = mix(0.07, fineWave + powder, detailFade);
+          }
+          return drift + sastrugi + hiOctaves;
         }
 
         // 近距细腻粉雪结晶微表面高度场（高频低幅，赋予精致粉雪质感，避免颗粒粗糙结块）
@@ -141,16 +158,23 @@ export function createProceduralSnowMaterial(
         '#include <color_fragment>',
         `#include <color_fragment>
         vec2 pSnowXZ = vSnowWorldPos.xz;
-        vec3 pSnowW = normalize(vSnowWorldNormal);
+        vec3 pSnowW = length(vSnowWorldNormal) > 1e-5 ? normalize(vSnowWorldNormal) : vec3(0.0, 1.0, 0.0);
         vec3 pSnowToCam = cameraPosition - vSnowWorldPos;
         float pSnowCamDist = length(pSnowToCam);
         vec3 pSnowViewDir = pSnowCamDist > 1e-4 ? (pSnowToCam / pSnowCamDist) : vec3(0.0, 1.0, 0.0);
 
+        // 移动端/桌面端自适应高频细节与法线扰动截断距离（零接缝平滑过渡）
+        float pSnowDetailMax = mix(32.0, 18.0, uMobileMode);
+        float pSnowDetailFade = 1.0 - smoothstep(pSnowDetailMax * 0.55, pSnowDetailMax, pSnowCamDist);
+
         // 陡立/垂直屋檐雪唇门控（pSnowW.y < 0.35 时完全平滑，彻底杜绝 2D XZ 噪声在立面拉出竖条纹！）
         float pSnowUpGate = smoothstep(0.35, 0.80, pSnowW.y);
         float pSnowMacro = p_fbm2(pSnowXZ * 0.042);
-        float pSnowH0 = p_snowHeight(pSnowXZ);
-        float pSnow3DSoft = p_vnoise3(vSnowWorldPos * 2.4);
+        float pSnowH0 = p_snowHeight(pSnowXZ, pSnowDetailFade);
+        float pSnow3DSoft = 0.5;
+        if (pSnowUpGate < 0.99 && pSnowCamDist < pSnowDetailMax) {
+          pSnow3DSoft = mix(0.5, p_vnoise3(vSnowWorldPos * 2.4), pSnowDetailFade);
+        }
         float pSnowMixVal = mix(0.62 + (pSnow3DSoft - 0.5) * 0.14, clamp(pSnowH0 * 0.80 + pSnowMacro * 0.24, 0.0, 1.0), pSnowUpGate);
 
         // 中性纯净冬雪反照率（均值 ~vec3(0.80, 0.84, 0.89)，月光下洁净清白，车灯与篝火下呈纯净暖白/琥珀金，杜绝偏粉偏紫！）
@@ -171,63 +195,71 @@ export function createProceduralSnowMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 世界空间有限差分计算风蚀雪波法线扰动（严格受 pSnowUpGate 门控，立面零竖条纹）
-        float pSnowBumpFade = (1.0 - smoothstep(42.0, 130.0, pSnowCamDist)) * pSnowUpGate;
-        if (pSnowBumpFade > 0.01) {
-          float pEps = 0.09;
-          float pHx = p_snowHeight(pSnowXZ + vec2(pEps, 0.0));
-          float pHz = p_snowHeight(pSnowXZ + vec2(0.0, pEps));
-          vec3 pWorldGrad = vec3((pHx - pSnowH0) / pEps, 0.0, (pHz - pSnowH0) / pEps);
-          pWorldGrad -= pSnowW * dot(pWorldGrad, pSnowW);
-          float pGradLen = length(pWorldGrad);
-          if (pGradLen > 0.75) pWorldGrad *= 0.75 / pGradLen;
-          vec3 pViewBump = (viewMatrix * vec4(pWorldGrad, 0.0)).xyz;
-          normal = normalize(normal - pViewBump * (0.19 * pSnowBumpFade));
-        }
-        // 近距细腻高频粉雪晶粒微法线（26/54 细腻高频 + 0.042 轻柔幅值，6m..20m 平滑衰减且仅作用于朝上雪面）
-        float pMicroFade = (1.0 - smoothstep(6.0, 20.0, pSnowCamDist)) * pSnowUpGate;
-        if (pMicroFade > 0.01) {
-          float pMEps = 0.009;
-          float pM0 = p_snowMicroGrain(pSnowXZ);
-          float pMx = p_snowMicroGrain(pSnowXZ + vec2(pMEps, 0.0));
-          float pMz = p_snowMicroGrain(pSnowXZ + vec2(0.0, pMEps));
-          vec3 pMGrad = vec3((pMx - pM0) / pMEps, 0.0, (pMz - pM0) / pMEps);
-          pMGrad -= pSnowW * dot(pMGrad, pSnowW);
-          float pMLen = length(pMGrad);
-          if (pMLen > 0.85) pMGrad *= 0.85 / pMLen;
-          vec3 pMViewBump = (viewMatrix * vec4(pMGrad, 0.0)).xyz;
-          normal = normalize(normal - pMViewBump * (0.042 * pMicroFade));
+        // 世界空间有限差分计算风蚀雪波法线扰动（移动端 14m / 桌面端 24m 平滑归零并提前退出）
+        float pSnowNormalMax = mix(24.0, 14.0, uMobileMode);
+        if (pSnowCamDist < pSnowNormalMax && pSnowUpGate > 0.01) {
+          float pSnowBumpFade = (1.0 - smoothstep(pSnowNormalMax * 0.45, pSnowNormalMax, pSnowCamDist)) * pSnowUpGate;
+          if (pSnowBumpFade > 0.005) {
+            float pEps = 0.09;
+            float pHx = p_snowHeight(pSnowXZ + vec2(pEps, 0.0), pSnowDetailFade);
+            float pHz = p_snowHeight(pSnowXZ + vec2(0.0, pEps), pSnowDetailFade);
+            vec3 pWorldGrad = vec3((pHx - pSnowH0) / pEps, 0.0, (pHz - pSnowH0) / pEps);
+            pWorldGrad -= pSnowW * dot(pWorldGrad, pSnowW);
+            float pGradLen = length(pWorldGrad);
+            if (pGradLen > 0.75) pWorldGrad *= 0.75 / pGradLen;
+            vec3 pViewBump = (viewMatrix * vec4(pWorldGrad, 0.0)).xyz;
+            normal = normalize(normal - pViewBump * (0.19 * pSnowBumpFade));
+          }
+          // 近距细腻高频粉雪晶粒微法线（移动端 12m / 桌面端 20m 平滑衰减且提前退出）
+          float pMicroMax = mix(20.0, 12.0, uMobileMode);
+          if (pSnowCamDist < pMicroMax) {
+            float pMicroFade = (1.0 - smoothstep(pMicroMax * 0.32, pMicroMax, pSnowCamDist)) * pSnowUpGate;
+            if (pMicroFade > 0.005) {
+              float pMEps = 0.009;
+              float pM0 = p_snowMicroGrain(pSnowXZ);
+              float pMx = p_snowMicroGrain(pSnowXZ + vec2(pMEps, 0.0));
+              float pMz = p_snowMicroGrain(pSnowXZ + vec2(0.0, pMEps));
+              vec3 pMGrad = vec3((pMx - pM0) / pMEps, 0.0, (pMz - pM0) / pMEps);
+              pMGrad -= pSnowW * dot(pMGrad, pSnowW);
+              float pMLen = length(pMGrad);
+              if (pMLen > 0.85) pMGrad *= 0.85 / pMLen;
+              vec3 pMViewBump = (viewMatrix * vec4(pMGrad, 0.0)).xyz;
+              normal = normalize(normal - pMViewBump * (0.042 * pMicroFade));
+            }
+          }
         }`,
       )
       .replace(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
-        // 视角相关极细雪面冰晶微闪（亚像素级微晶面高光，严格限制距离与密度，绝不成块状噪点）
-        float pGlintRange = smoothstep(1.0, 3.6, pSnowCamDist) * (1.0 - smoothstep(16.0, 44.0, pSnowCamDist));
-        float pGlintUp = smoothstep(0.52, 0.92, pSnowW.y);
-        if (pGlintRange * pGlintUp > 0.01) {
-          vec3 pCellCoord = vSnowWorldPos * 28.0 + pSnowViewDir * 0.35;
-          vec3 pCellId = floor(pCellCoord);
-          vec3 pCellLocal = fract(pCellCoord) - 0.5;
-          float pSeed = p_hash31(pCellId);
-          // 仅稀疏冰晶单元产生微闪，并用单元内径向掩码避免方形边缘
-          if (pSeed > 0.925) {
-            vec2 pJitter = (p_hash22(pCellId.xz + pCellId.y * 19.3) - 0.5) * 0.52;
-            float pSubDot = 1.0 - smoothstep(0.08, 0.28, length(pCellLocal.xz - pJitter));
-            vec3 pFacetN = normalize(vec3(
-              p_hash31(pCellId + 11.7) - 0.5,
-              0.78 + p_hash31(pCellId + 23.1) * 0.45,
-              p_hash31(pCellId + 41.3) - 0.5
-            ));
-            vec3 pHalfMoon = normalize(pSnowViewDir + normalize(vec3(-0.42, 0.56, -0.71)));
-            vec3 pHalfHead = normalize(pSnowViewDir + vec3(0.0, 0.28, 0.0));
-            float pSpecM = pow(max(1e-4, dot(pFacetN, pHalfMoon)), 38.0);
-            float pSpecH = pow(max(1e-4, dot(pFacetN, pHalfHead)), 46.0);
-            float pTwinkle = 0.72 + 0.28 * sin(uTime * 1.4 + pSeed * 180.0);
-            float pSparkle = max(pSpecM, pSpecH * 1.15) * pSubDot * pTwinkle * pGlintRange * pGlintUp;
-            // 仅在受光区域呈现微闪，避免阴影深处无端发亮
-            float pLitGate = clamp(length(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) * 1.6, 0.0, 1.0);
-            reflectedLight.directSpecular += vec3(0.86, 0.94, 1.0) * (pSparkle * pLitGate * 0.95);
+        // 视角相关极细雪面冰晶微闪（移动端 18m / 桌面端 32m 平滑归零并提前退出）
+        if (pSnowCamDist > 1.0 && pSnowCamDist < pSnowDetailMax && pSnowW.y > 0.52) {
+          float pGlintRange = smoothstep(1.0, 3.6, pSnowCamDist) * (1.0 - smoothstep(pSnowDetailMax * 0.55, pSnowDetailMax, pSnowCamDist));
+          float pGlintUp = smoothstep(0.52, 0.92, pSnowW.y);
+          if (pGlintRange * pGlintUp > 0.005) {
+            vec3 pCellCoord = vSnowWorldPos * 28.0 + pSnowViewDir * 0.35;
+            vec3 pCellId = floor(pCellCoord);
+            vec3 pCellLocal = fract(pCellCoord) - 0.5;
+            float pSeed = p_hash31(pCellId);
+            // 仅稀疏冰晶单元产生微闪，并用单元内径向掩码避免方形边缘
+            if (pSeed > 0.925) {
+              vec2 pJitter = (p_hash22(pCellId.xz + pCellId.y * 19.3) - 0.5) * 0.52;
+              float pSubDot = 1.0 - smoothstep(0.08, 0.28, length(pCellLocal.xz - pJitter));
+              vec3 pFacetN = normalize(vec3(
+                p_hash31(pCellId + 11.7) - 0.5,
+                0.78 + p_hash31(pCellId + 23.1) * 0.45,
+                p_hash31(pCellId + 41.3) - 0.5
+              ));
+              vec3 pHalfMoon = normalize(pSnowViewDir + normalize(vec3(-0.42, 0.56, -0.71)));
+              vec3 pHalfHead = normalize(pSnowViewDir + vec3(0.0, 0.28, 0.0));
+              float pSpecM = pow(max(1e-4, dot(pFacetN, pHalfMoon)), 38.0);
+              float pSpecH = pow(max(1e-4, dot(pFacetN, pHalfHead)), 46.0);
+              float pTwinkle = 0.72 + 0.28 * sin(uTime * 1.4 + pSeed * 180.0);
+              float pSparkle = max(pSpecM, pSpecH * 1.15) * pSubDot * pTwinkle * pGlintRange * pGlintUp;
+              // 仅在受光区域呈现微闪，避免阴影深处无端发亮
+              float pLitGate = clamp(length(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) * 1.6, 0.0, 1.0);
+              reflectedLight.directSpecular += vec3(0.86, 0.94, 1.0) * (pSparkle * pLitGate * 0.95);
+            }
           }
         }`,
       )
@@ -241,7 +273,7 @@ export function createProceduralSnowMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-snow-v3';
+  mat.customProgramCacheKey = () => 'procedural-snow-v4';
   return mat;
 }
 
@@ -266,6 +298,7 @@ export function createProceduralAsphaltMaterial(
 
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uTime = timeUniform;
+    shader.uniforms.uMobileMode = shaderMobileUniform;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -296,6 +329,7 @@ export function createProceduralAsphaltMaterial(
         '#include <common>',
         `#include <common>
         uniform float uTime;
+        uniform float uMobileMode;
         varying vec2 vRoadUv;
         varying vec3 vRoadWorldPos;
         varying vec3 vRoadWorldNormal;
@@ -309,14 +343,21 @@ export function createProceduralAsphaltMaterial(
         '#include <color_fragment>',
         `#include <color_fragment>
         vec2 pRoadXZ = vRoadWorldPos.xz;
-        vec3 pRoadW = normalize(vRoadWorldNormal);
+        vec3 pRoadW = length(vRoadWorldNormal) > 1e-5 ? normalize(vRoadWorldNormal) : vec3(0.0, 1.0, 0.0);
         float pRoadCamDist = length(cameraPosition - vRoadWorldPos);
         float pRoadU = clamp(vRoadUv.x, 0.0, 1.0);
         float pCenterDist = abs(pRoadU - 0.5) * 2.0;
 
+        float pRoadDetailMax = mix(32.0, 18.0, uMobileMode);
+        float pRoadDetailFade = 1.0 - smoothstep(pRoadDetailMax * 0.55, pRoadDetailMax, pRoadCamDist);
+
         float pMacroN = p_fbm2(pRoadXZ * 0.16);
         float pMedN   = p_fbm2(pRoadXZ * 0.48 + vec2(4.3, -2.9));
-        float pGrain  = p_asphaltGrain(pRoadXZ);
+        float pRawGrain = 0.5;
+        if (pRoadDetailFade > 0.005) {
+          pRawGrain = p_asphaltGrain(pRoadXZ);
+        }
+        float pGrain = mix(0.5, pRawGrain, pRoadDetailFade);
 
         // 双条压实轮胎辙道（u ~ 0.28 与 0.72）
         float pRutJitter = (pMacroN - 0.5) * 0.025;
@@ -372,23 +413,26 @@ export function createProceduralAsphaltMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 沥青骨料细凹凸（在融水洼内大幅平滑以产生逼真倒影）
-        float pRoadBumpFade = (1.0 - smoothstep(30.0, 96.0, pRoadCamDist)) * (1.0 - pWetPuddle * 0.78);
-        if (pRoadBumpFade > 0.01) {
-          float pREps = 0.045;
-          float pGx = p_asphaltGrain(pRoadXZ + vec2(pREps, 0.0));
-          float pGz = p_asphaltGrain(pRoadXZ + vec2(0.0, pREps));
-          vec3 pRGrad = vec3((pGx - pGrain) / pREps, 0.0, (pGz - pGrain) / pREps);
-          pRGrad -= pRoadW * dot(pRGrad, pRoadW);
-          float pRLen = length(pRGrad);
-          if (pRLen > 0.75) pRGrad *= 0.75 / pRLen;
-          vec3 pRViewBump = (viewMatrix * vec4(pRGrad, 0.0)).xyz;
-          normal = normalize(normal - pRViewBump * (0.14 * pRoadBumpFade * (1.0 - pRoadSnowMask * 0.55)));
+        // 沥青骨料细凹凸（移动端 14m / 桌面端 24m 平滑归零并提前退出）
+        float pRoadNormalMax = mix(24.0, 14.0, uMobileMode);
+        if (pRoadCamDist < pRoadNormalMax) {
+          float pRoadBumpFade = (1.0 - smoothstep(pRoadNormalMax * 0.45, pRoadNormalMax, pRoadCamDist)) * (1.0 - pWetPuddle * 0.78);
+          if (pRoadBumpFade > 0.005) {
+            float pREps = 0.045;
+            float pGx = p_asphaltGrain(pRoadXZ + vec2(pREps, 0.0));
+            float pGz = p_asphaltGrain(pRoadXZ + vec2(0.0, pREps));
+            vec3 pRGrad = vec3((pGx - pRawGrain) / pREps, 0.0, (pGz - pRawGrain) / pREps);
+            pRGrad -= pRoadW * dot(pRGrad, pRoadW);
+            float pRLen = length(pRGrad);
+            if (pRLen > 0.75) pRGrad *= 0.75 / pRLen;
+            vec3 pRViewBump = (viewMatrix * vec4(pRGrad, 0.0)).xyz;
+            normal = normalize(normal - pRViewBump * (0.14 * pRoadBumpFade * (1.0 - pRoadSnowMask * 0.55)));
+          }
         }`,
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-asphalt-v1';
+  mat.customProgramCacheKey = () => 'procedural-asphalt-v2';
   return mat;
 }
 
@@ -405,6 +449,8 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
   });
 
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uMobileMode = shaderMobileUniform;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -431,12 +477,13 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uMobileMode;
         varying vec3 vStoneWorldPos;
         varying vec3 vStoneWorldNormal;
         ${GLSL_NOISE_CORE}
 
         // 返回 vec3(石块高度/灰缝遮罩, 单石明度随机值, 岩石细纹)
-        vec3 p_stonePattern(vec2 uv) {
+        vec3 p_stonePattern(vec2 uv, float detailFade) {
           // 轻微手工凿石边界扰动
           vec2 warp = vec2(p_vnoise2(uv * 2.4), p_vnoise2(uv * 2.4 + vec2(13.2, 7.8))) - 0.5;
           vec2 p = uv + warp * 0.085;
@@ -455,7 +502,10 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
           float stoneMask = mortarX * mortarY;
 
           float blockRnd = p_hash21(cellId + vec2(row * 3.7, 5.1));
-          float grain = p_fbm2(uv * 5.2 + cellId * 1.37);
+          float grain = 0.5;
+          if (detailFade > 0.005) {
+            grain = mix(0.5, p_fbm2(uv * 5.2 + cellId * 1.37), detailFade);
+          }
           float height = stoneMask * (0.62 + 0.22 * blockRnd + 0.16 * grain);
           return vec3(height, blockRnd, grain);
         }`,
@@ -463,16 +513,18 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        vec3 pSW = normalize(vStoneWorldNormal);
+        vec3 pSW = length(vStoneWorldNormal) > 1e-5 ? normalize(vStoneWorldNormal) : vec3(0.0, 1.0, 0.0);
         vec3 pSAbs = abs(pSW);
         float pStoneCamDist = length(cameraPosition - vStoneWorldPos);
+        float pStoneDetailMax = mix(32.0, 18.0, uMobileMode);
+        float pStoneDetailFade = 1.0 - smoothstep(pStoneDetailMax * 0.55, pStoneDetailMax, pStoneCamDist);
 
         // 自动适配水平广场石板与垂直墙面/烟囱三平面坐标
         vec2 pStoneUv = pSAbs.y > 0.62
           ? vStoneWorldPos.xz * 0.58
           : (pSAbs.x > pSAbs.z ? vec2(vStoneWorldPos.z, vStoneWorldPos.y) : vec2(vStoneWorldPos.x, vStoneWorldPos.y)) * 0.92;
 
-        vec3 pStoneInfo = p_stonePattern(pStoneUv);
+        vec3 pStoneInfo = p_stonePattern(pStoneUv, pStoneDetailFade);
         float pStoneH = pStoneInfo.x;
         float pBlockVal = pStoneInfo.y;
         float pStoneGrain = pStoneInfo.z;
@@ -506,26 +558,30 @@ export function createProceduralStoneMaterial(colorHex = 0x9aa4b2): THREE.MeshSt
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        float pStoneBumpFade = 1.0 - smoothstep(32.0, 92.0, pStoneCamDist);
-        if (pStoneBumpFade > 0.01) {
-          float pSEps = 0.025;
-          float pSHu = p_stonePattern(pStoneUv + vec2(pSEps, 0.0)).x;
-          float pSHv = p_stonePattern(pStoneUv + vec2(0.0, pSEps)).x;
-          float pDu = (pSHu - pStoneH) / pSEps;
-          float pDv = (pSHv - pStoneH) / pSEps;
-          vec3 pSGrad = pSAbs.y > 0.62
-            ? vec3(pDu, 0.0, pDv)
-            : (pSAbs.x > pSAbs.z ? vec3(0.0, pDv, pDu) : vec3(pDu, pDv, 0.0));
-          pSGrad -= pSW * dot(pSGrad, pSW);
-          float pSLen = length(pSGrad);
-          if (pSLen > 0.75) pSGrad *= 0.75 / pSLen;
-          vec3 pSViewBump = (viewMatrix * vec4(pSGrad, 0.0)).xyz;
-          normal = normalize(normal - pSViewBump * (0.26 * pStoneBumpFade));
+        // 移动端 14m / 桌面端 24m 平滑归零并提前退出
+        float pStoneNormalMax = mix(24.0, 14.0, uMobileMode);
+        if (pStoneCamDist < pStoneNormalMax) {
+          float pStoneBumpFade = 1.0 - smoothstep(pStoneNormalMax * 0.45, pStoneNormalMax, pStoneCamDist);
+          if (pStoneBumpFade > 0.005) {
+            float pSEps = 0.025;
+            float pSHu = p_stonePattern(pStoneUv + vec2(pSEps, 0.0), pStoneDetailFade).x;
+            float pSHv = p_stonePattern(pStoneUv + vec2(0.0, pSEps), pStoneDetailFade).x;
+            float pDu = (pSHu - pStoneH) / pSEps;
+            float pDv = (pSHv - pStoneH) / pSEps;
+            vec3 pSGrad = pSAbs.y > 0.62
+              ? vec3(pDu, 0.0, pDv)
+              : (pSAbs.x > pSAbs.z ? vec3(0.0, pDv, pDu) : vec3(pDu, pDv, 0.0));
+            pSGrad -= pSW * dot(pSGrad, pSW);
+            float pSLen = length(pSGrad);
+            if (pSLen > 0.75) pSGrad *= 0.75 / pSLen;
+            vec3 pSViewBump = (viewMatrix * vec4(pSGrad, 0.0)).xyz;
+            normal = normalize(normal - pSViewBump * (0.26 * pStoneBumpFade));
+          }
         }`,
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-stone-v1';
+  mat.customProgramCacheKey = () => 'procedural-stone-v2';
   return mat;
 }
 
@@ -542,6 +598,8 @@ export function createProceduralBarkMaterial(): THREE.MeshStandardMaterial {
   });
 
   mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uMobileMode = shaderMobileUniform;
+
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
@@ -568,27 +626,33 @@ export function createProceduralBarkMaterial(): THREE.MeshStandardMaterial {
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uMobileMode;
         varying vec3 vBarkWorldPos;
         varying vec3 vBarkWorldNormal;
         ${GLSL_NOISE_CORE}
 
-        // 纵向裂沟 + 鳞片状松皮 3D 高度场（绕圆柱零接缝）
-        float p_barkHeight(vec3 wp) {
+        // 纵向裂沟 + 鳞片状松皮 3D 高度场（绕圆柱零接缝，高频鳞片按距离自适应早退）
+        float p_barkHeight(vec3 wp, float detailFade) {
           vec3 q = vec3(wp.x * 8.2, wp.y * 1.45, wp.z * 8.2);
           float warp = p_vnoise3(q * 0.45) * 1.15;
           float furrowRaw = p_vnoise3(q + vec3(warp, 0.0, -warp));
           float ridge = 1.0 - abs(furrowRaw * 2.0 - 1.0);
           ridge = smoothstep(0.18, 0.88, ridge);
-          float plates = p_vnoise3(vec3(wp.x * 16.5, wp.y * 4.8, wp.z * 16.5));
+          float plates = 0.5;
+          if (detailFade > 0.005) {
+            plates = mix(0.5, p_vnoise3(vec3(wp.x * 16.5, wp.y * 4.8, wp.z * 16.5)), detailFade);
+          }
           return ridge * 0.72 + plates * 0.28;
         }`,
       )
       .replace(
         '#include <color_fragment>',
         `#include <color_fragment>
-        vec3 pBarkW = normalize(vBarkWorldNormal);
+        vec3 pBarkW = length(vBarkWorldNormal) > 1e-5 ? normalize(vBarkWorldNormal) : vec3(0.0, 1.0, 0.0);
         float pBarkCamDist = length(cameraPosition - vBarkWorldPos);
-        float pBarkH = p_barkHeight(vBarkWorldPos);
+        float pBarkDetailMax = mix(32.0, 18.0, uMobileMode);
+        float pBarkDetailFade = 1.0 - smoothstep(pBarkDetailMax * 0.55, pBarkDetailMax, pBarkCamDist);
+        float pBarkH = p_barkHeight(vBarkWorldPos, pBarkDetailFade);
         float pBarkVar = p_vnoise3(vBarkWorldPos * 1.4);
 
         // 欧洲红松深褐裂沟 -> 暖红棕树皮鳞片 -> 干燥银灰外皮
@@ -612,23 +676,27 @@ export function createProceduralBarkMaterial(): THREE.MeshStandardMaterial {
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        float pBarkBumpFade = 1.0 - smoothstep(22.0, 62.0, pBarkCamDist);
-        if (pBarkBumpFade > 0.01) {
-          float pBEps = 0.025;
-          float pBx = p_barkHeight(vBarkWorldPos + vec3(pBEps, 0.0, 0.0));
-          float pBy = p_barkHeight(vBarkWorldPos + vec3(0.0, pBEps, 0.0));
-          float pBz = p_barkHeight(vBarkWorldPos + vec3(0.0, 0.0, pBEps));
-          vec3 pBGrad = vec3(pBx - pBarkH, pBy - pBarkH, pBz - pBarkH) / pBEps;
-          pBGrad -= pBarkW * dot(pBGrad, pBarkW);
-          float pBLen = length(pBGrad);
-          if (pBLen > 0.75) pBGrad *= 0.75 / pBLen;
-          vec3 pBViewBump = (viewMatrix * vec4(pBGrad, 0.0)).xyz;
-          normal = normalize(normal - pBViewBump * (0.28 * pBarkBumpFade));
+        // 移动端 14m / 桌面端 24m 平滑归零并提前退出（大幅削减 3D 噪声片元算力）
+        float pBarkNormalMax = mix(24.0, 14.0, uMobileMode);
+        if (pBarkCamDist < pBarkNormalMax) {
+          float pBarkBumpFade = 1.0 - smoothstep(pBarkNormalMax * 0.45, pBarkNormalMax, pBarkCamDist);
+          if (pBarkBumpFade > 0.005) {
+            float pBEps = 0.025;
+            float pBx = p_barkHeight(vBarkWorldPos + vec3(pBEps, 0.0, 0.0), pBarkDetailFade);
+            float pBy = p_barkHeight(vBarkWorldPos + vec3(0.0, pBEps, 0.0), pBarkDetailFade);
+            float pBz = p_barkHeight(vBarkWorldPos + vec3(0.0, 0.0, pBEps), pBarkDetailFade);
+            vec3 pBGrad = vec3(pBx - pBarkH, pBy - pBarkH, pBz - pBarkH) / pBEps;
+            pBGrad -= pBarkW * dot(pBGrad, pBarkW);
+            float pBLen = length(pBGrad);
+            if (pBLen > 0.75) pBGrad *= 0.75 / pBLen;
+            vec3 pBViewBump = (viewMatrix * vec4(pBGrad, 0.0)).xyz;
+            normal = normalize(normal - pBViewBump * (0.28 * pBarkBumpFade));
+          }
         }`,
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-bark-v1';
+  mat.customProgramCacheKey = () => 'procedural-bark-v2';
   return mat;
 }
 
@@ -651,6 +719,7 @@ export function enhanceFrozenLakeMaterial(
     shader.uniforms.uLakeCenter = { value: new THREE.Vector2(centerX, centerZ) };
     shader.uniforms.uLakeRadius = { value: new THREE.Vector2(radiusX, radiusZ) };
     shader.uniforms.uTime = timeUniform;
+    shader.uniforms.uMobileMode = shaderMobileUniform;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -681,6 +750,7 @@ export function enhanceFrozenLakeMaterial(
         uniform vec2 uLakeCenter;
         uniform vec2 uLakeRadius;
         uniform float uTime;
+        uniform float uMobileMode;
         varying vec3 vLakeWorldPos;
         varying vec3 vLakeWorldNormal;
         ${GLSL_NOISE_CORE}
@@ -749,36 +819,44 @@ export function enhanceFrozenLakeMaterial(
 
         // 1) 有机稀疏大尺度压力冰裂纹（~3x 大晶格 + 双频强域扭曲 + 清晰可读霜银变宽裂纹 + 自然间断收尾，绝无地砖网格！）
         float pCrackFade = (1.0 - smoothstep(38.0, 118.0, pLakeCamDist)) * (1.0 - pShoreFrost * 0.86);
-        vec2 pWarp1 = vec2(
-          p_fbm2(pLakeXZ * 0.044 + vec2(3.1, -5.7)),
-          p_fbm2(pLakeXZ * 0.044 + vec2(-8.4, 4.2))
-        ) - 0.5;
-        vec2 pWarp2 = vec2(
-          p_vnoise2(pLakeXZ * 0.18 + pWarp1 * 1.35),
-          p_vnoise2(pLakeXZ * 0.18 - pWarp1 * 1.35 + vec2(11.3, 6.9))
-        ) - 0.5;
-        vec2 pWarpedCell = pLakeXZ * 0.056 + pWarp1 * 1.45 + pWarp2 * 0.42;
-        vec2 pV1 = p_voronoiIce(pWarpedCell);
+        float pCrackMask = 0.0;
+        float pCrackGlow = 0.0;
+        if (pCrackFade > 0.005) {
+          vec2 pWarp1 = vec2(
+            p_fbm2(pLakeXZ * 0.044 + vec2(3.1, -5.7)),
+            p_fbm2(pLakeXZ * 0.044 + vec2(-8.4, 4.2))
+          ) - 0.5;
+          vec2 pWarp2 = vec2(
+            p_vnoise2(pLakeXZ * 0.18 + pWarp1 * 1.35),
+            p_vnoise2(pLakeXZ * 0.18 - pWarp1 * 1.35 + vec2(11.3, 6.9))
+          ) - 0.5;
+          vec2 pWarpedCell = pLakeXZ * 0.056 + pWarp1 * 1.45 + pWarp2 * 0.42;
+          vec2 pV1 = p_voronoiIce(pWarpedCell);
 
-        // 清晰可见的变宽主应力冰裂 + 柔和间断断裂遮罩（裂纹自然渐隐断开而不围成多边形地砖）
-        float pWidthVar = p_fbm2(pLakeXZ * 0.14 + vec2(5.2, -3.1));
-        float pMajorWidth = mix(0.008, 0.026, pWidthVar);
-        float pIntermittent1 = smoothstep(0.30, 0.62, p_fbm2(pLakeXZ * 0.078 + pWarp1 * 0.65 + vec2(2.7, 9.4)));
-        float pMajorCrack = (1.0 - smoothstep(0.0022, pMajorWidth, pV1.x)) * pIntermittent1;
+          // 清晰可见的变宽主应力冰裂 + 柔和间断断裂遮罩（裂纹自然渐隐断开而不围成多边形地砖）
+          float pWidthVar = p_fbm2(pLakeXZ * 0.14 + vec2(5.2, -3.1));
+          float pMajorWidth = mix(0.008, 0.026, pWidthVar);
+          float pIntermittent1 = smoothstep(0.30, 0.62, p_fbm2(pLakeXZ * 0.078 + pWarp1 * 0.65 + vec2(2.7, 9.4)));
+          float pMajorCrack = (1.0 - smoothstep(0.0022, pMajorWidth, pV1.x)) * pIntermittent1;
 
-        // 次级发丝状应力支裂纹仅在局部活跃主裂近旁自然分叉，增添有机层次
-        vec2 pV2 = p_voronoiIce(pLakeXZ * 0.132 + pWarp1 * 1.2 - pWarp2 * 0.48 + vec2(9.1, 3.7));
-        float pBranchZone = smoothstep(0.42, 0.74, p_fbm2(pLakeXZ * 0.105 + vec2(-4.6, 7.2)))
-                          * (1.0 - smoothstep(0.05, 0.34, pV1.x));
-        float pFineWidth = mix(0.004, 0.012, p_vnoise2(pLakeXZ * 0.28));
-        float pFineCrack = (1.0 - smoothstep(0.0012, pFineWidth, pV2.x)) * pBranchZone * 0.72;
+          // 次级发丝状应力支裂纹仅在局部活跃主裂近旁自然分叉，增添有机层次
+          float pBranchZone = smoothstep(0.42, 0.74, p_fbm2(pLakeXZ * 0.105 + vec2(-4.6, 7.2)))
+                            * (1.0 - smoothstep(0.05, 0.34, pV1.x));
+          float pFineCrack = 0.0;
+          if (pBranchZone > 0.005) {
+            vec2 pV2 = p_voronoiIce(pLakeXZ * 0.132 + pWarp1 * 1.2 - pWarp2 * 0.48 + vec2(9.1, 3.7));
+            float pFineWidth = mix(0.004, 0.012, p_vnoise2(pLakeXZ * 0.28));
+            pFineCrack = (1.0 - smoothstep(0.0012, pFineWidth, pV2.x)) * pBranchZone * 0.72;
+          }
 
-        float pCrackMask = clamp((pMajorCrack + pFineCrack) * pCrackFade, 0.0, 1.0);
-        // 仅沿真实显现裂纹的微弱深邃冰蓝折射边，绝不泛青白网格
-        float pCrackGlow = (1.0 - smoothstep(0.008, 0.052, pV1.x)) * pIntermittent1 * 0.16 * pCrackFade;
+          pCrackMask = clamp((pMajorCrack + pFineCrack) * pCrackFade, 0.0, 1.0);
+          // 仅沿真实显现裂纹的微弱深邃冰蓝折射边，绝不泛青白网格
+          pCrackGlow = (1.0 - smoothstep(0.008, 0.052, pV1.x)) * pIntermittent1 * 0.16 * pCrackFade;
+        }
 
         // 2) 克制双层视角视差冰下冻气泡簇（深黑午夜冰底中零星微弱银蓝气泡，绝不泛青雾）
-        float pBubbleFade = (1.0 - smoothstep(16.0, 48.0, pLakeCamDist)) * (1.0 - pLakeFrostMix * 0.88);
+        float pBubbleMax = mix(36.0, 20.0, uMobileMode);
+        float pBubbleFade = (1.0 - smoothstep(pBubbleMax * 0.45, pBubbleMax, pLakeCamDist)) * (1.0 - pLakeFrostMix * 0.88);
         float pBubbleMask = 0.0;
         if (pBubbleFade > 0.01) {
           float pInvVy = 1.0 / max(0.30, abs(pLakeViewDir.y));
@@ -825,25 +903,28 @@ export function enhanceFrozenLakeMaterial(
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 冰面细微结晶波纹与压力裂纹微倒角法线（无偏有限差分，确保平坦镜面绝不偏斜）
-        float pIceBumpFade = 1.0 - smoothstep(26.0, 88.0, pLakeCamDist);
-        if (pIceBumpFade > 0.01) {
-          float pIEps = 0.06;
-          float pIH0 = p_vnoise2(pLakeXZ * 1.4);
-          float pIHx = p_vnoise2((pLakeXZ + vec2(pIEps, 0.0)) * 1.4);
-          float pIHz = p_vnoise2((pLakeXZ + vec2(0.0, pIEps)) * 1.4);
-          vec3 pIGrad = vec3((pIHx - pIH0) / pIEps, 0.0, (pIHz - pIH0) / pIEps);
-          pIGrad -= pLakeW * dot(pIGrad, pLakeW);
-          float pILen = length(pIGrad);
-          if (pILen > 0.5) pIGrad *= 0.5 / pILen;
-          vec3 pIViewBump = (viewMatrix * vec4(pIGrad, 0.0)).xyz;
-          float pIceBumpAmp = mix(0.038, 0.14, max(pCrackMask, pLakeFrostMix)) * pIceBumpFade;
-          normal = normalize(normal - pIViewBump * pIceBumpAmp);
+        // 冰面细微结晶波纹与压力裂纹微倒角法线（移动端 14m / 桌面端 24m 平滑归零并提前退出）
+        float pIceNormalMax = mix(24.0, 14.0, uMobileMode);
+        if (pLakeCamDist < pIceNormalMax) {
+          float pIceBumpFade = 1.0 - smoothstep(pIceNormalMax * 0.45, pIceNormalMax, pLakeCamDist);
+          if (pIceBumpFade > 0.005) {
+            float pIEps = 0.06;
+            float pIH0 = p_vnoise2(pLakeXZ * 1.4);
+            float pIHx = p_vnoise2((pLakeXZ + vec2(pIEps, 0.0)) * 1.4);
+            float pIHz = p_vnoise2((pLakeXZ + vec2(0.0, pIEps)) * 1.4);
+            vec3 pIGrad = vec3((pIHx - pIH0) / pIEps, 0.0, (pIHz - pIH0) / pIEps);
+            pIGrad -= pLakeW * dot(pIGrad, pLakeW);
+            float pILen = length(pIGrad);
+            if (pILen > 0.5) pIGrad *= 0.5 / pILen;
+            vec3 pIViewBump = (viewMatrix * vec4(pIGrad, 0.0)).xyz;
+            float pIceBumpAmp = mix(0.038, 0.14, max(pCrackMask, pLakeFrostMix)) * pIceBumpFade;
+            normal = normalize(normal - pIViewBump * pIceBumpAmp);
+          }
         }`,
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-frozen-lake-v4';
+  mat.customProgramCacheKey = () => 'procedural-frozen-lake-v5';
 }
 
 /**
@@ -1184,7 +1265,8 @@ export const CinematicGradeShader = {
     }
 
     void main() {
-      vec3 col = clamp(texture2D(tDiffuse, vUv).rgb, 0.0, 1.0);
+      vec2 safeUv = clamp(vUv, 0.0, 1.0);
+      vec3 col = clamp(texture2D(tDiffuse, safeUv).rgb, 0.0, 1.0);
       float grainBoost = 1.0;
       float vigBoost = uVignette;
 

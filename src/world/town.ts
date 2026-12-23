@@ -33,6 +33,9 @@ import {
   enhanceFrozenLakeMaterial,
   enhanceWindFoliageMaterial,
 } from './shaders';
+import type { DynamicLightPool, VirtualPointLight } from './lightPool';
+
+type ManagedPointLight = THREE.PointLight | VirtualPointLight;
 
 export interface HouseDoorDef {
   id: string;
@@ -80,7 +83,7 @@ export const HOUSE_DOORS: HouseDoorDef[] = SQUARE_HOUSES.filter((h) => h.deliver
 });
 
 interface AnimatedFlame {
-  light?: THREE.PointLight;
+  light?: ManagedPointLight;
   baseIntensity?: number;
   sparks?: {
     points: THREE.Points;
@@ -128,7 +131,7 @@ interface HouseVisualHandle {
   baseEmissive: number;
   porchWorldPos: THREE.Vector3;
   giftLit: boolean;
-  porchLight?: THREE.PointLight;
+  porchLight?: ManagedPointLight;
 }
 
 interface FairyBulbEntry {
@@ -615,6 +618,8 @@ export class TownWorld {
   timeUniform = { value: 0 };
 
   private assets: CoreAssets;
+  private lightPool?: DynamicLightPool;
+  private isMobile = false;
   private deferredAttached = false;
   private compileForceVisible = false;
 
@@ -635,8 +640,8 @@ export class TownWorld {
   private cabinDoorPivot!: THREE.Group;
   private cabinDoorOpen = 0;
   private celebrationBoost = 0;
-  private cabinFireLight?: THREE.PointLight;
-  private cabinOilLampLight?: THREE.PointLight;
+  private cabinFireLight?: ManagedPointLight;
+  private cabinOilLampLight?: ManagedPointLight;
   private cabinFrontWinMat?: THREE.MeshStandardMaterial;
   private lakeReflector?: Reflector;
   private lakeIceMat?: THREE.MeshPhysicalMaterial;
@@ -650,9 +655,9 @@ export class TownWorld {
   private treeBulbGlowUniform = { value: 0.35 };
   private treeBulbSpeedUniform = { value: 1.6 };
   private villageFairyGlowUniform = { value: 1.95 };
-  private treeWarmLight?: THREE.PointLight;
+  private treeWarmLight?: ManagedPointLight;
   private treeStarGlow?: THREE.Sprite;
-  private squareLampLights: THREE.PointLight[] = [];
+  private squareLampLights: ManagedPointLight[] = [];
   private squareLampTops: THREE.Vector3[] = [];
   private houseHandles = new Map<string, HouseVisualHandle>();
   private houseHandleList: HouseVisualHandle[] = [];
@@ -695,8 +700,11 @@ export class TownWorld {
     envMapIntensity: 1.35,
   });
 
-  constructor(scene: THREE.Scene, assets: CoreAssets) {
+  constructor(scene: THREE.Scene, assets: CoreAssets, lightPool?: DynamicLightPool, isMobile = false) {
     this.assets = assets;
+    this.lightPool = lightPool;
+    this.isMobile = isMobile;
+    this.reflectorAllowed = !isMobile && (typeof window === 'undefined' || window.innerWidth >= 900);
 
     // 共享程序化世界空间 PBR 材质（零平铺重复，统一全场景雪/石/树皮光感）
     this.snowMat = createProceduralSnowMaterial(this.timeUniform);
@@ -803,6 +811,9 @@ export class TownWorld {
       this.cabinInteriorGroup.add(oilLamp);
       if (this.cabinOilLampLight) {
         this.cabinOilLampLight.intensity = 8.5;
+        if ('enabled' in this.cabinOilLampLight) {
+          this.cabinOilLampLight.enabled = true;
+        }
       }
 
       const mug = deferred.coffeeMug.clone();
@@ -887,7 +898,7 @@ export class TownWorld {
 
   setShadowsEnabled(_enabled: boolean): void {
     // 严格永久保持 cabinFireLight.castShadow = false，杜绝进出木屋触发 6 面立方体阴影重编译卡顿！
-    if (this.cabinFireLight) {
+    if (this.cabinFireLight && 'castShadow' in this.cabinFireLight) {
       this.cabinFireLight.castShadow = false;
     }
   }
@@ -896,7 +907,7 @@ export class TownWorld {
     const isCinematic = q === 'cinematic';
     this.setShadowsEnabled(isCinematic);
     // 移动端 (< 900px，如微信手机浏览器) 永久关闭二次全场景 Reflector 渲染，仅保留深邃黑冰与 PMREM 反射
-    this.reflectorAllowed = isCinematic && (typeof window === 'undefined' || window.innerWidth >= 900);
+    this.reflectorAllowed = !this.isMobile && isCinematic && (typeof window === 'undefined' || window.innerWidth >= 900);
     this.syncLakeReflector(this.lastPlayerPos);
   }
 
@@ -965,6 +976,10 @@ export class TownWorld {
       h.winMat.emissiveIntensity = h.baseEmissive + giftBoost + localWave * 1.1;
       if (h.porchLight) {
         h.porchLight.intensity = h.giftLit ? 12 + localWave * 6 : 0;
+        if ('enabled' in h.porchLight) {
+          h.porchLight.enabled = h.giftLit;
+          h.porchLight.priority = h.giftLit ? 6 : 3;
+        }
       }
     }
 
@@ -974,7 +989,7 @@ export class TownWorld {
   }
 
   private syncLakeReflector(playerPos: THREE.Vector3): void {
-    const desktopEligible = this.reflectorAllowed && (typeof window === 'undefined' || window.innerWidth >= 900);
+    const desktopEligible = !this.isMobile && this.reflectorAllowed && (typeof window === 'undefined' || window.innerWidth >= 900);
     const showReflector =
       desktopEligible &&
       (this.compileForceVisible ||
@@ -1419,97 +1434,99 @@ export class TownWorld {
    * 物理写实深邃午夜黑冰湖面（Fix #3）+ 桌面端实时平面镜面 Reflector + 有机稀疏冰裂与径向白霜岸线
    */
   private buildFrozenLake(): void {
-    const reflRx = LAKE_RX * 0.96;
-    const reflRz = LAKE_RZ * 0.96;
-    const reflectorGeo = new THREE.CircleGeometry(1, 52);
-    reflectorGeo.scale(reflRx, reflRz, 1);
+    if (!this.isMobile) {
+      const reflRx = LAKE_RX * 0.96;
+      const reflRz = LAKE_RZ * 0.96;
+      const reflectorGeo = new THREE.CircleGeometry(1, 52);
+      reflectorGeo.scale(reflRx, reflRz, 1);
 
-    const lakeReflectorShader = {
-      name: 'ArcticLakeReflectorShader',
-      uniforms: {
-        color: { value: null },
-        tDiffuse: { value: null },
-        textureMatrix: { value: null },
-        uSemiAxis: { value: new THREE.Vector2(reflRx, reflRz) },
-      },
-      vertexShader: /* glsl */ `
-        uniform mat4 textureMatrix;
-        uniform vec2 uSemiAxis;
-        varying vec4 vUv;
-        varying vec2 vEllipseNorm;
-        #include <common>
-        #include <logdepthbuf_pars_vertex>
-        void main() {
-          vUv = textureMatrix * vec4(position, 1.0);
-          vEllipseNorm = position.xy / uSemiAxis;
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-          #include <logdepthbuf_vertex>
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform vec3 color;
-        uniform sampler2D tDiffuse;
-        varying vec4 vUv;
-        varying vec2 vEllipseNorm;
-        #include <logdepthbuf_pars_fragment>
-        void main() {
-          #include <logdepthbuf_fragment>
-          if (vUv.w <= 1e-4) discard;
-          float r = length(vEllipseNorm);
-          float edgeMask = 1.0 - smoothstep(0.80, 0.99, r);
-          if (edgeMask < 0.01) discard;
-          vec2 projUv = clamp(vUv.xy / vUv.w, vec2(0.001), vec2(0.999));
-          vec4 base = texture2D(tDiffuse, projUv);
-          vec3 raw = base.rgb;
-          #if __VERSION__ >= 300
-          if (any(isnan(raw)) || any(isinf(raw))) raw = vec3(0.0);
-          #endif
-          vec3 refl = vec3(
-            (raw.r >= 0.0 && raw.r <= 1e4) ? min(raw.r, 4.5) : 0.0,
-            (raw.g >= 0.0 && raw.g <= 1e4) ? min(raw.g, 4.5) : 0.0,
-            (raw.b >= 0.0 && raw.b <= 1e4) ? min(raw.b, 4.5) : 0.0
-          );
-          float peak = max(refl.r, max(refl.g, refl.b));
-          vec3 iceTint = clamp(color * 1.55 + vec3(0.025, 0.036, 0.105), vec3(0.0), vec3(0.54));
-          vec3 tinted = refl * mix(iceTint, vec3(0.88, 0.90, 0.98), smoothstep(0.22, 1.15, peak));
-          tinted.g *= 0.84;
-          tinted += vec3(0.001, 0.0025, 0.0085);
-          gl_FragColor = vec4(tinted, edgeMask);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }
-      `,
-    };
+      const lakeReflectorShader = {
+        name: 'ArcticLakeReflectorShader',
+        uniforms: {
+          color: { value: null },
+          tDiffuse: { value: null },
+          textureMatrix: { value: null },
+          uSemiAxis: { value: new THREE.Vector2(reflRx, reflRz) },
+        },
+        vertexShader: /* glsl */ `
+          uniform mat4 textureMatrix;
+          uniform vec2 uSemiAxis;
+          varying vec4 vUv;
+          varying vec2 vEllipseNorm;
+          #include <common>
+          #include <logdepthbuf_pars_vertex>
+          void main() {
+            vUv = textureMatrix * vec4(position, 1.0);
+            vEllipseNorm = position.xy / uSemiAxis;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            #include <logdepthbuf_vertex>
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform vec3 color;
+          uniform sampler2D tDiffuse;
+          varying vec4 vUv;
+          varying vec2 vEllipseNorm;
+          #include <logdepthbuf_pars_fragment>
+          void main() {
+            #include <logdepthbuf_fragment>
+            if (vUv.w <= 1e-4) discard;
+            float r = length(vEllipseNorm);
+            float edgeMask = 1.0 - smoothstep(0.80, 0.99, r);
+            if (edgeMask < 0.01) discard;
+            vec2 projUv = clamp(vUv.xy / vUv.w, vec2(0.001), vec2(0.999));
+            vec4 base = texture2D(tDiffuse, projUv);
+            vec3 raw = base.rgb;
+            #if __VERSION__ >= 300
+            if (any(isnan(raw)) || any(isinf(raw))) raw = vec3(0.0);
+            #endif
+            vec3 refl = vec3(
+              (raw.r >= 0.0 && raw.r <= 1e4) ? min(raw.r, 4.5) : 0.0,
+              (raw.g >= 0.0 && raw.g <= 1e4) ? min(raw.g, 4.5) : 0.0,
+              (raw.b >= 0.0 && raw.b <= 1e4) ? min(raw.b, 4.5) : 0.0
+            );
+            float peak = max(refl.r, max(refl.g, refl.b));
+            vec3 iceTint = clamp(color * 1.55 + vec3(0.025, 0.036, 0.105), vec3(0.0), vec3(0.54));
+            vec3 tinted = refl * mix(iceTint, vec3(0.88, 0.90, 0.98), smoothstep(0.22, 1.15, peak));
+            tinted.g *= 0.84;
+            tinted += vec3(0.001, 0.0025, 0.0085);
+            gl_FragColor = vec4(tinted, edgeMask);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+          }
+        `,
+      };
 
-    const reflector = new Reflector(reflectorGeo, {
-      color: 0x101829,
-      textureWidth: 384,
-      textureHeight: 384,
-      clipBias: 0.003,
-      multisample: 0,
-      shader: lakeReflectorShader,
-    });
-    reflector.rotation.x = -Math.PI / 2;
-    reflector.position.set(LAKE_CENTER.x, 0.03, LAKE_CENTER.z);
-    reflector.renderOrder = -2;
-    reflector.userData.skipGTAO = true;
-    reflector.visible = false;
+      const reflector = new Reflector(reflectorGeo, {
+        color: 0x101829,
+        textureWidth: 384,
+        textureHeight: 384,
+        clipBias: 0.003,
+        multisample: 0,
+        shader: lakeReflectorShader,
+      });
+      reflector.rotation.x = -Math.PI / 2;
+      reflector.position.set(LAKE_CENTER.x, 0.03, LAKE_CENTER.z);
+      reflector.renderOrder = -2;
+      reflector.userData.skipGTAO = true;
+      reflector.visible = false;
 
-    const reflMat = reflector.material as THREE.ShaderMaterial;
-    reflMat.transparent = true;
-    reflMat.depthWrite = false;
-    reflMat.polygonOffset = true;
-    reflMat.polygonOffsetFactor = -1;
-    reflMat.polygonOffsetUnits = -2;
+      const reflMat = reflector.material as THREE.ShaderMaterial;
+      reflMat.transparent = true;
+      reflMat.depthWrite = false;
+      reflMat.polygonOffset = true;
+      reflMat.polygonOffsetFactor = -1;
+      reflMat.polygonOffsetUnits = -2;
 
-    const baseBeforeRender = reflector.onBeforeRender;
-    reflector.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
-      if (scene.overrideMaterial) return;
-      baseBeforeRender.call(reflector, renderer, scene, camera, geometry, material, group);
-    };
+      const baseBeforeRender = reflector.onBeforeRender;
+      reflector.onBeforeRender = (renderer, scene, camera, geometry, material, group) => {
+        if (scene.overrideMaterial) return;
+        baseBeforeRender.call(reflector, renderer, scene, camera, geometry, material, group);
+      };
 
-    this.lakeReflector = reflector;
-    this.group.add(reflector);
+      this.lakeReflector = reflector;
+      this.group.add(reflector);
+    }
 
     const iceGeo = new THREE.PlaneGeometry(LAKE_RX * 2.18, LAKE_RZ * 2.18, 48, 48);
     iceGeo.rotateX(-Math.PI / 2);
@@ -1694,7 +1711,22 @@ export class TownWorld {
       this.squareLampTops.push(new THREE.Vector3(x, y + 4.52, z));
     }
 
-    if (addRealPointLight) {
+    if (this.lightPool) {
+      const vl = this.lightPool.register({
+        id: isSquareLight
+          ? `town_square_lamp_${this.squareLampLights.length}`
+          : `town_road_lamp_${this.streetLampPositions.length}`,
+        position: new THREE.Vector3(x, y + 4.6, z),
+        color: 0xffbe74,
+        intensity: isSquareLight ? 20 : 22,
+        distance: 24,
+        decay: 1.8,
+        priority: isSquareLight ? 4 : 2,
+      });
+      if (isSquareLight) {
+        this.squareLampLights.push(vl);
+      }
+    } else if (addRealPointLight) {
       const pl = new THREE.PointLight(0xffbe74, isSquareLight ? 20 : 22, 24, 1.8);
       pl.position.set(x, y + 4.6, z);
       pl.castShadow = false;
@@ -1834,11 +1866,23 @@ export class TownWorld {
     treeGroup.add(starGlow);
     this.treeStarGlow = starGlow;
 
-    const treeWarmLight = new THREE.PointLight(0xffba6a, 14, 34, 1.65);
-    treeWarmLight.position.set(0, 6.0, 0);
-    treeWarmLight.castShadow = false;
-    treeGroup.add(treeWarmLight);
-    this.treeWarmLight = treeWarmLight;
+    if (this.lightPool) {
+      this.treeWarmLight = this.lightPool.register({
+        id: 'town_tree_warm',
+        position: new THREE.Vector3(cx, baseY + 6.15, cz),
+        color: 0xffba6a,
+        intensity: 14,
+        distance: 34,
+        decay: 1.65,
+        priority: 8,
+      });
+    } else {
+      const treeWarmLight = new THREE.PointLight(0xffba6a, 14, 34, 1.65);
+      treeWarmLight.position.set(0, 6.0, 0);
+      treeWarmLight.castShadow = false;
+      treeGroup.add(treeWarmLight);
+      this.treeWarmLight = treeWarmLight;
+    }
 
     this.group.add(treeGroup);
     // 碰撞半径留出足够空间，确保玩家能轻松走到 TREE_SWITCH_POS (3.6, 38.4)
@@ -2768,13 +2812,27 @@ export class TownWorld {
       }
 
       const porchWorldPos = new THREE.Vector3(0, 2.65, 3.85).applyMatrix4(houseM);
-      // 为 4 座可派送木屋预先创建 intensity=0 的门廊点光源（保持 NUM_POINT_LIGHTS 恒定，送礼零卡顿！）
-      let porchLight: THREE.PointLight | undefined;
+      // 为 4 座可派送木屋注册门廊节庆暖灯（动态光源池零额外 PointLight，送礼平滑点亮零卡顿！）
+      let porchLight: ManagedPointLight | undefined;
       if (h.deliverable) {
-        porchLight = new THREE.PointLight(0xffc06a, 0, 14, 1.7);
-        porchLight.position.copy(porchWorldPos);
-        porchLight.castShadow = false;
-        this.group.add(porchLight);
+        if (this.lightPool) {
+          porchLight = this.lightPool.register({
+            id: `town_house_porch_${h.id}`,
+            position: porchWorldPos,
+            color: 0xffc06a,
+            intensity: 0,
+            distance: 14,
+            decay: 1.7,
+            priority: 6,
+            enabled: false,
+          });
+        } else {
+          const pl = new THREE.PointLight(0xffc06a, 0, 14, 1.7);
+          pl.position.copy(porchWorldPos);
+          pl.castShadow = false;
+          this.group.add(pl);
+          porchLight = pl;
+        }
       }
 
       const handle: HouseVisualHandle = {
@@ -2855,10 +2913,24 @@ export class TownWorld {
     this.campfireGroup = fireGroup;
 
     // Fix #4: 暖金琥珀色篝火光源（0xffa846, 26, 26），在洁净冬雪上呈现真实温暖金橘火光，绝无粉紫偏色！
-    const fireLight = new THREE.PointLight(0xffa846, 26, 26, 1.65);
-    fireLight.position.set(0, 1.35, 0);
-    fireLight.castShadow = false;
-    fireGroup.add(fireLight);
+    let fireLight: ManagedPointLight;
+    if (this.lightPool) {
+      fireLight = this.lightPool.register({
+        id: 'town_campfire_fire',
+        position: new THREE.Vector3(cx, baseY + 1.35, cz),
+        color: 0xffa846,
+        intensity: 26,
+        distance: 26,
+        decay: 1.65,
+        priority: 9,
+      });
+    } else {
+      const pl = new THREE.PointLight(0xffa846, 26, 26, 1.65);
+      pl.position.set(0, 1.35, 0);
+      pl.castShadow = false;
+      fireGroup.add(pl);
+      fireLight = pl;
+    }
 
     this.addVolumetricFire(fireGroup, new THREE.Vector3(0, 0.22, 0), 1.05, 1.45);
     const sparks = this.createRisingParticles(new THREE.Vector3(cx, baseY + 0.6, cz), 26, 2.0, 0.14, '#ffcf7a');
@@ -2972,10 +3044,22 @@ export class TownWorld {
         this.queueGlowHalo(x, PIER_BOUNDS.deckY + 1.48, z, 1.05, 0.12);
       }
       if (pierIdx === 2) {
-        const pl = new THREE.PointLight(0xffc682, 7, 19, 1.7);
-        pl.position.set(x, PIER_BOUNDS.deckY + 1.7, PIER_BOUNDS.centerZ);
-        pl.castShadow = false;
-        this.group.add(pl);
+        if (this.lightPool) {
+          this.lightPool.register({
+            id: 'town_pier_mid',
+            position: new THREE.Vector3(x, PIER_BOUNDS.deckY + 1.7, PIER_BOUNDS.centerZ),
+            color: 0xffc682,
+            intensity: 7,
+            distance: 19,
+            decay: 1.7,
+            priority: 5,
+          });
+        } else {
+          const pl = new THREE.PointLight(0xffc682, 7, 19, 1.7);
+          pl.position.set(x, PIER_BOUNDS.deckY + 1.7, PIER_BOUNDS.centerZ);
+          pl.castShadow = false;
+          this.group.add(pl);
+        }
       }
     }
 
@@ -2996,10 +3080,22 @@ export class TownWorld {
       this.group.add(postsInst);
     }
 
-    const pierLight = new THREE.PointLight(0xffc682, 9, 22, 1.65);
-    pierLight.position.set(PIER_BOUNDS.maxX - 1.5, PIER_BOUNDS.deckY + 2.0, PIER_BOUNDS.centerZ);
-    pierLight.castShadow = false;
-    this.group.add(pierLight);
+    if (this.lightPool) {
+      this.lightPool.register({
+        id: 'town_pier_end',
+        position: new THREE.Vector3(PIER_BOUNDS.maxX - 1.5, PIER_BOUNDS.deckY + 2.0, PIER_BOUNDS.centerZ),
+        color: 0xffc682,
+        intensity: 9,
+        distance: 22,
+        decay: 1.65,
+        priority: 5,
+      });
+    } else {
+      const pierLight = new THREE.PointLight(0xffc682, 9, 22, 1.65);
+      pierLight.position.set(PIER_BOUNDS.maxX - 1.5, PIER_BOUNDS.deckY + 2.0, PIER_BOUNDS.centerZ);
+      pierLight.castShadow = false;
+      this.group.add(pierLight);
+    }
 
     // 栈桥尽头摇椅容器（Stage 2 自动热挂载）
     const pierProps = new THREE.Group();
@@ -3323,25 +3419,60 @@ export class TownWorld {
     this.queueLanternAt(cx + 1.9, floorY + 1.88, cz - d * 0.5 + 0.48, 1.45);
     this.queueLanternAt(cx + 1.45, floorY + 2.4, cz + d * 0.5 + 0.35, 1.55);
 
-    // 关键反卡顿保证：cabinFireLight.castShadow 永久为 false，绝不触发 6 面阴影与着色器重编译！
-    const cabinFireLight = new THREE.PointLight(0xffa44c, 16, 16, 1.75);
-    cabinFireLight.position.set(-0.92, 1.25, -d * 0.5 + 2.35);
-    cabinFireLight.castShadow = false;
-    cabin.add(cabinFireLight);
-    this.cabinFireLight = cabinFireLight;
-    this.flames.push({ light: cabinFireLight, baseIntensity: 16 });
+    // 关键反卡顿保证：全量接入 DynamicLightPool（零额外 PointLight，零阴影重编译！）
+    if (this.lightPool) {
+      const cabinFireLight = this.lightPool.register({
+        id: 'town_cabin_fire',
+        position: new THREE.Vector3(cx - 0.92, floorY + 1.25, cz - d * 0.5 + 2.35),
+        color: 0xffa44c,
+        intensity: 16,
+        distance: 16,
+        decay: 1.75,
+        priority: 9,
+      });
+      this.cabinFireLight = cabinFireLight;
+      this.flames.push({ light: cabinFireLight, baseIntensity: 16 });
 
-    const porchLight = new THREE.PointLight(0xffbe6a, 18, 20, 1.7);
-    porchLight.position.set(0, 2.75, d * 0.5 + 1.6);
-    porchLight.castShadow = false;
-    cabin.add(porchLight);
+      this.lightPool.register({
+        id: 'town_cabin_porch',
+        position: new THREE.Vector3(cx, floorY + 2.75, cz + d * 0.5 + 1.6),
+        color: 0xffbe6a,
+        intensity: 18,
+        distance: 20,
+        decay: 1.7,
+        priority: 6,
+      });
 
-    // 油灯点光源常驻 cabin（不放入距离剔除组），保持 NUM_POINT_LIGHTS 恒定零重编译！
-    const cabinOilLampLight = new THREE.PointLight(0xffb562, 0, 10, 1.75);
-    cabinOilLampLight.position.set(1.32, 1.15, -1.62);
-    cabinOilLampLight.castShadow = false;
-    cabin.add(cabinOilLampLight);
-    this.cabinOilLampLight = cabinOilLampLight;
+      this.cabinOilLampLight = this.lightPool.register({
+        id: 'town_cabin_oil_lamp',
+        position: new THREE.Vector3(cx + 1.32, floorY + 1.15, cz - 1.62),
+        color: 0xffb562,
+        intensity: 0,
+        distance: 10,
+        decay: 1.75,
+        priority: 5,
+        enabled: false,
+      });
+    } else {
+      const cabinFireLight = new THREE.PointLight(0xffa44c, 16, 16, 1.75);
+      cabinFireLight.position.set(-0.92, 1.25, -d * 0.5 + 2.35);
+      cabinFireLight.castShadow = false;
+      cabin.add(cabinFireLight);
+      this.cabinFireLight = cabinFireLight;
+      this.flames.push({ light: cabinFireLight, baseIntensity: 16 });
+
+      const porchLight = new THREE.PointLight(0xffbe6a, 18, 20, 1.7);
+      porchLight.position.set(0, 2.75, d * 0.5 + 1.6);
+      porchLight.castShadow = false;
+      cabin.add(porchLight);
+
+      // 油灯点光源常驻 cabin（不放入距离剔除组），保持 NUM_POINT_LIGHTS 恒定零重编译！
+      const cabinOilLampLight = new THREE.PointLight(0xffb562, 0, 10, 1.75);
+      cabinOilLampLight.position.set(1.32, 1.15, -1.62);
+      cabinOilLampLight.castShadow = false;
+      cabin.add(cabinOilLampLight);
+      this.cabinOilLampLight = cabinOilLampLight;
+    }
 
     // 室内炉火烟管与立体火苗（Stage 1 即就绪），精细家具由 Stage 2 热挂载进同一 52m 剔除组
     const interiorGroup = new THREE.Group();
@@ -3725,6 +3856,34 @@ export class TownWorld {
       distantRingList.push({ x, y, z, scale: 1.02 + rand() * 0.56, rot: rand() * Math.PI * 2, tint });
     }
 
+    // 移动端外圈冷杉稀疏优化：仅稀疏原点 > 58m 外围冷杉 ~35%（保留村庄内环、路边、湖岸与篝火营地周边 100% 茂密！）
+    const thinOuterForMobile = (list: TreePlacement[], salt: number): TreePlacement[] => {
+      if (!this.isMobile) return list;
+      const kept: TreePlacement[] = [];
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        const distOrigin = Math.hypot(t.x, t.z);
+        if (distOrigin <= 58) {
+          kept.push(t);
+          continue;
+        }
+        // 篝火林间营地周边 18m 保持 100% 郁郁葱葱
+        if (Math.hypot(t.x - CAMPFIRE_POS.x, t.z - CAMPFIRE_POS.z) <= 18) {
+          kept.push(t);
+          continue;
+        }
+        if ((i * 37 + salt) % 100 >= 35) {
+          kept.push(t);
+        }
+      }
+      return kept;
+    };
+
+    const finalTallList = thinOuterForMobile(tallList, 11);
+    const finalBroadList = thinOuterForMobile(broadList, 29);
+    const finalSaplingList = thinOuterForMobile(saplingList, 53);
+    const finalDistantRingList = thinOuterForMobile(distantRingList, 71);
+
     const trunkMat = this.barkMat;
     const foliageMat = new THREE.MeshStandardMaterial({
       map: this.assets.textures.spruceBranch,
@@ -3788,7 +3947,8 @@ export class TownWorld {
         const shadows = shadowGeo ? new THREE.InstancedMesh(shadowGeo, contactMat, chunk.length) : null;
 
         trunks.castShadow = castShadow;
-        crowns.castShadow = castShadow;
+        // 移动端关闭 Alpha-Test 云杉树冠投影，保留实体树干、木屋与车辆投影（省去 ~180k/帧 Alpha-Test 阴影三角形！）
+        crowns.castShadow = this.isMobile ? false : castShadow;
         crowns.receiveShadow = castShadow;
         if (!castShadow) {
           trunks.userData.skipGTAO = true;
@@ -3837,7 +3997,7 @@ export class TownWorld {
 
     // 变体 A：挺拔高山云杉（Fix #1 无宝塔分层 + 内部自遮挡顶点色）
     addVariant(
-      tallList,
+      finalTallList,
       10.0,
       0.35,
       buildPhotorealSpruceCrownGeometry(76, 0.72, 10.3, 2.8, 0.24, 1, 1, 2),
@@ -3849,7 +4009,7 @@ export class TownWorld {
     );
     // 变体 B：丰满覆雪宽冠冷杉
     addVariant(
-      broadList,
+      finalBroadList,
       7.8,
       0.39,
       buildPhotorealSpruceCrownGeometry(80, 0.58, 8.1, 3.4, 0.28, 29, 1, 2),
@@ -3861,7 +4021,7 @@ export class TownWorld {
     );
     // 变体 C：低矮雪松幼苗灌木
     addVariant(
-      saplingList,
+      finalSaplingList,
       2.8,
       0.17,
       buildPhotorealSpruceCrownGeometry(38, 0.18, 3.05, 1.7, 0.24, 57, 1, 2),
@@ -3873,7 +4033,7 @@ export class TownWorld {
     );
     // 变体 D：环山密林带冷杉（dist 82..114m，完整接地树干）
     addVariant(
-      distantRingList,
+      finalDistantRingList,
       9.6,
       0.36,
       buildPhotorealSpruceCrownGeometry(44, 0.62, 10.0, 3.2, 0.24, 93, 1, 1),

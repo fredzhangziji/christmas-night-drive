@@ -12,6 +12,7 @@ import {
   lakeNormalizedDist,
 } from './terrain';
 import { HOUSE_DOORS } from './town';
+import type { DynamicLightPool, VirtualPointLight } from './lightPool';
 import { createContactShadowTexture, createGlowTexture, createSoftMistTexture } from './textures';
 
 const CULL_DIST_SQ = 85 * 85;
@@ -155,7 +156,8 @@ export class LivingWorld {
   private carolersGroup = new THREE.Group();
   private carolerBodyMesh!: THREE.InstancedMesh;
   private carolerCandleMesh!: THREE.InstancedMesh;
-  private carolerFillLight!: THREE.PointLight;
+  private carolerFillLight!: THREE.PointLight | VirtualPointLight;
+  private lightPool?: DynamicLightPool;
   private readonly carolersCenter = new THREE.Vector2(SQUARE_POS.x - 5.2, SQUARE_POS.z - 2.6);
 
   // 4) 环湖巡航冬夜轿车（5 Draw Calls: body + headlights + taillights + halo sprite + road pool）
@@ -180,7 +182,8 @@ export class LivingWorld {
   private readonly softMistTex = createSoftMistTexture();
   private readonly contactShadowTex = createContactShadowTexture();
 
-  constructor(scene: THREE.Scene) {
+  constructor(scene: THREE.Scene, lightPool?: DynamicLightPool) {
+    this.lightPool = lightPool;
     this.buildReindeerHerd();
     this.buildCabinWindowSilhouettes();
     this.buildSquareCarolers();
@@ -884,10 +887,26 @@ export class LivingWorld {
     sharedGlow.scale.set(3.8, 2.6, 1);
     sharedGlow.userData.skipGTAO = true;
 
-    this.carolerFillLight = new THREE.PointLight(0xffbc68, 7.5, 11.5, 1.85);
-    this.carolerFillLight.position.set(arcCenterX + fwdX * 0.55, midY + 1.45, arcCenterZ + fwdZ * 0.55);
-
-    this.carolersGroup.add(this.carolerBodyMesh, this.carolerCandleMesh, sharedGlow, this.carolerFillLight);
+    const fillPos = new THREE.Vector3(arcCenterX + fwdX * 0.55, midY + 1.45, arcCenterZ + fwdZ * 0.55);
+    if (this.lightPool) {
+      this.carolerFillLight = this.lightPool.register({
+        id: 'living_carolers_fill',
+        position: fillPos,
+        color: 0xffbc68,
+        intensity: 7.5,
+        distance: 11.5,
+        decay: 1.85,
+        priority: 6,
+        enabled: true,
+      });
+      this.carolersGroup.add(this.carolerBodyMesh, this.carolerCandleMesh, sharedGlow);
+    } else {
+      const fillLight = new THREE.PointLight(0xffbc68, 7.5, 11.5, 1.85);
+      fillLight.position.copy(fillPos);
+      fillLight.castShadow = false;
+      this.carolerFillLight = fillLight;
+      this.carolersGroup.add(this.carolerBodyMesh, this.carolerCandleMesh, sharedGlow, fillLight);
+    }
     this.group.add(this.carolersGroup);
   }
 
@@ -1267,6 +1286,9 @@ export class LivingWorld {
     const dz = this.carolersCenter.y - playerPos.z;
     const visible = dx * dx + dz * dz <= CULL_DIST_SQ;
     this.carolersGroup.visible = visible;
+    if ('enabled' in this.carolerFillLight) {
+      this.carolerFillLight.enabled = visible;
+    }
     if (!visible) return;
 
     // 随圣诞颂歌柔和摇曳 + 轻柔呼吸起伏

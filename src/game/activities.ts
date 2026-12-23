@@ -1,9 +1,16 @@
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
-import type { ActivityPrompt, PlayMode } from '../types';
+import type {
+  ActiveQuestGuide,
+  ActivityPrompt,
+  LandmarkState,
+  PlayMode,
+  QuestChecklistItem,
+} from '../types';
 import {
   CABIN_POS,
   CAMPFIRE_POS,
+  CAR_SPAWN,
   CollisionWorld,
   GIFT_PICKUP_POS,
   SQUARE_POS,
@@ -14,7 +21,8 @@ import {
   isOnFrozenLake,
   isOnPier,
 } from '../world/terrain';
-import { HOUSE_DOORS } from '../world/town';
+import { HOUSE_DOORS, type HouseDoorDef } from '../world/town';
+import type { DynamicLightPool, VirtualPointLight } from '../world/lightPool';
 import { createGlowTexture, createSoftMistTexture } from '../world/textures';
 import { createJellycatGingerbreadMan, type GingerbreadPlushRig } from '../world/gingerbread';
 
@@ -438,6 +446,42 @@ function buildSnowmanGeometry(): THREE.BufferGeometry {
   return mergeStrict(parts);
 }
 
+/**
+ * 构建极轻量的 3D 暖金菱钻向下指引信标（仅 16 个三角形，全场景共享几何体，零阴影、零 GTAO、零光照着色器开销）
+ */
+function buildGuideChevronGeometry(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  // 上半部切面暖金菱钻（自带顶部香槟金 -> 底部琥珀金顶点色渐变，旋转时立体感强）
+  const diamond = new THREE.OctahedronGeometry(0.18, 0);
+  diamond.scale(0.9, 1.38, 0.9);
+  diamond.translate(0, 0.16, 0);
+  parts.push(
+    toColoredGeo(diamond, 0xffd56b, (_x, y, _z, col) => {
+      const topT = THREE.MathUtils.clamp((y - -0.09) / 0.5, 0, 1);
+      if (topT > 0.55) {
+        col.lerp(new THREE.Color(0xfff7d6), (topT - 0.55) * 1.45);
+      } else {
+        col.lerp(new THREE.Color(0xf29f2c), (0.55 - topT) * 0.9);
+      }
+    }),
+  );
+
+  // 下半部向下尖锥箭头（与菱钻之间留出清爽浮空缝隙，远近皆一眼识别指向目标）
+  const tip = new THREE.ConeGeometry(0.135, 0.26, 4);
+  tip.rotateX(Math.PI);
+  tip.rotateY(Math.PI / 4);
+  tip.translate(0, -0.22, 0);
+  parts.push(
+    toColoredGeo(tip, 0xffc64b, (_x, y, _z, col) => {
+      const t = THREE.MathUtils.clamp((y + 0.35) / 0.26, 0, 1);
+      col.lerp(new THREE.Color(0xfff0b8), t * 0.45);
+    }),
+  );
+
+  return mergeStrict(parts);
+}
+
 interface DoorstepMarker {
   doorId: string;
   doorName: string;
@@ -447,6 +491,7 @@ interface DoorstepMarker {
   rotY: number;
   markerGroup: THREE.Group;
   ringMesh: THREE.Mesh;
+  chevron: THREE.Mesh;
   sparkle: THREE.Sprite;
   deliveredGift: THREE.Mesh | null;
   deliverAnim: number;
@@ -497,6 +542,7 @@ export class ActivitiesSystem {
 
   private readonly collisions: CollisionWorld;
   private readonly callbacks: ActivityCallbacks;
+  private readonly lightPool?: DynamicLightPool;
 
   // A) 零点倒计时状态
   private countdownSecLeft = COUNTDOWN_TOTAL_REAL_SEC;
@@ -514,9 +560,13 @@ export class ActivitiesSystem {
   private surpriseGiftGroup = new THREE.Group();
   private surpriseLidPivot = new THREE.Group();
   private surpriseCushionMesh!: THREE.Mesh;
+  private surpriseBeaconGroup = new THREE.Group();
   private surpriseBeaconRing!: THREE.Mesh;
+  private surpriseBeaconChevron!: THREE.Mesh;
+  private surpriseBeaconChevronMat!: THREE.MeshBasicMaterial;
   private surpriseBeaconSprite!: THREE.Sprite;
-  private surpriseAccentLight!: THREE.PointLight;
+  private surpriseAccentLight: THREE.PointLight | null = null;
+  private surpriseVirtualLight: VirtualPointLight | null = null;
   private gingerbreadRig!: GingerbreadPlushRig;
   private confettiParticles: ConfettiParticle[] = [];
   private confettiPositions!: Float32Array;
@@ -530,6 +580,8 @@ export class ActivitiesSystem {
   private giftsDelivered = 0;
   private readonly deliveredHouseIds = new Set<string>();
   private giftStackGroup = new THREE.Group();
+  private giftBeaconGroup = new THREE.Group();
+  private giftBeaconChevron!: THREE.Mesh;
   private giftBeaconSprite!: THREE.Sprite;
   private giftBeaconRing!: THREE.Mesh;
   private doorstepMarkers: DoorstepMarker[] = [];
@@ -539,10 +591,20 @@ export class ActivitiesSystem {
   private switchLeverPivot = new THREE.Group();
   private switchLampMat!: THREE.MeshStandardMaterial;
   private switchGlowSprite!: THREE.Sprite;
+  private treeSwitchBeaconGroup = new THREE.Group();
+  private treeSwitchBeaconRing!: THREE.Mesh;
+  private treeSwitchBeaconChevron!: THREE.Mesh;
+  private treeSwitchBeaconSprite!: THREE.Sprite;
   private leverAnim = 0;
 
   // E) 篝火烤火坐姿状态
   private sittingCampfire = false;
+  private campfireVisited = false;
+
+  // 引导追踪上下文（由 update / getActiveGuide 实时同步，用于最近目标计算与手动锁定信标联动）
+  private lastPlayerX: number = CAR_SPAWN.x;
+  private lastPlayerZ: number = CAR_SPAWN.z;
+  private lastPinnedTargetId: string | null = null;
 
   // F) 雪地互动：堆雪人 + 雪天使 + 抛物线雪球池
   private snowmenCount = 0;
@@ -560,9 +622,16 @@ export class ActivitiesSystem {
   private powderPoints!: THREE.Points;
   private powderNextCursor = 0;
 
-  // 共享材质与临时向量
+  // 共享材质、信标几何体与临时向量
   private readonly warmGlowTex = createGlowTexture('#ffdf9e', '#ff9b3d');
   private readonly softMistTex = createSoftMistTexture();
+  private readonly guideChevronGeo = buildGuideChevronGeometry();
+  private readonly sharedBeaconChevronMat = new THREE.MeshBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+  });
   private readonly giftMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
     roughness: 0.42,
@@ -575,9 +644,15 @@ export class ActivitiesSystem {
   private readonly tmpQuatB = new THREE.Quaternion();
   private readonly zeroMat = new THREE.Matrix4().makeScale(0, 0, 0);
 
-  constructor(scene: THREE.Scene, collisions: CollisionWorld, callbacks: ActivityCallbacks) {
+  constructor(
+    scene: THREE.Scene,
+    collisions: CollisionWorld,
+    callbacks: ActivityCallbacks,
+    lightPool?: DynamicLightPool,
+  ) {
     this.collisions = collisions;
     this.callbacks = callbacks;
+    this.lightPool = lightPool;
     this.giftsTotal = HOUSE_DOORS.length;
 
     this.buildSurpriseGiftBox();
@@ -587,6 +662,15 @@ export class ActivitiesSystem {
     this.buildSnowPlayPools();
 
     scene.add(this.group);
+  }
+
+  private setSurpriseLight(intensity: number, priority: number): void {
+    if (this.surpriseVirtualLight) {
+      this.surpriseVirtualLight.intensity = intensity;
+      this.surpriseVirtualLight.priority = priority;
+    } else if (this.surpriseAccentLight) {
+      this.surpriseAccentLight.intensity = intensity;
+    }
   }
 
   // ==================== 场景道具构建 ====================
@@ -637,42 +721,80 @@ export class ActivitiesSystem {
     this.gingerbreadRig.group.visible = false;
     this.surpriseGiftGroup.add(this.gingerbreadRig.group);
 
-    // 地面暖金光环提示（skipGTAO）
-    const ringGeo = new THREE.RingGeometry(0.84, 1.18, 32);
+    // 落地即亮的柔和 3D 暖金引导信标组（雪地光环 + 悬空 2.15m 菱钻箭头 + 柔光晕，从出生点 14m 外清晰可见）
+    this.surpriseBeaconGroup.visible = true;
+
+    const ringGeo = new THREE.RingGeometry(0.86, 1.18, 28);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
       color: 0xffd87c,
       transparent: true,
-      opacity: 0.48,
+      opacity: 0.5,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
     this.surpriseBeaconRing = new THREE.Mesh(ringGeo, ringMat);
     this.surpriseBeaconRing.position.y = 0.03;
+    this.surpriseBeaconRing.castShadow = false;
+    this.surpriseBeaconRing.receiveShadow = false;
     this.surpriseBeaconRing.userData.skipGTAO = true;
-    this.surpriseGiftGroup.add(this.surpriseBeaconRing);
+    this.surpriseBeaconGroup.add(this.surpriseBeaconRing);
 
-    // 漂浮金色星光信标（skipGTAO）
+    this.surpriseBeaconChevronMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.94,
+      depthWrite: false,
+    });
+    this.surpriseBeaconChevron = new THREE.Mesh(
+      this.guideChevronGeo,
+      this.surpriseBeaconChevronMat,
+    );
+    this.surpriseBeaconChevron.position.set(0, 2.15, 0);
+    this.surpriseBeaconChevron.scale.setScalar(1.12);
+    this.surpriseBeaconChevron.castShadow = false;
+    this.surpriseBeaconChevron.receiveShadow = false;
+    this.surpriseBeaconChevron.userData.skipGTAO = true;
+    this.surpriseBeaconGroup.add(this.surpriseBeaconChevron);
+
     this.surpriseBeaconSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.warmGlowTex,
         transparent: true,
-        opacity: 0.76,
+        opacity: 0.72,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
-    this.surpriseBeaconSprite.position.set(0, 1.56, 0);
-    this.surpriseBeaconSprite.scale.set(1.55, 1.55, 1);
+    this.surpriseBeaconSprite.position.set(0, 2.15, 0);
+    this.surpriseBeaconSprite.scale.set(1.75, 1.75, 1);
     this.surpriseBeaconSprite.userData.skipGTAO = true;
-    this.surpriseGiftGroup.add(this.surpriseBeaconSprite);
+    this.surpriseBeaconGroup.add(this.surpriseBeaconSprite);
 
-    // 柔和无阴影暖金展示补光（启动预编译一次性就位，绝不切 castShadow，夜色下清晰照亮绒毛细节！）
-    this.surpriseAccentLight = new THREE.PointLight(0xffdea8, 1.6, 5.4, 1.8);
-    this.surpriseAccentLight.castShadow = false;
-    this.surpriseAccentLight.position.set(0.35, 1.52, 1.05);
-    this.surpriseGiftGroup.add(this.surpriseAccentLight);
+    this.surpriseGiftGroup.add(this.surpriseBeaconGroup);
+
+    // 柔和无阴影暖金展示补光：优先注册进动态光源池（场景零新增 PointLight），未传光源池时再回退
+    if (this.lightPool) {
+      const accentWorldPos = new THREE.Vector3(0.35, 1.52, 1.05)
+        .applyAxisAngle(new THREE.Vector3(0, 1, 0), this.surpriseGiftGroup.rotation.y)
+        .add(this.surpriseGiftGroup.position);
+      this.surpriseVirtualLight = this.lightPool.register({
+        id: 'surprise_gift_accent',
+        position: accentWorldPos,
+        color: 0xffdea8,
+        intensity: 1.6,
+        distance: 5.4,
+        decay: 1.8,
+        priority: 11,
+        enabled: true,
+      });
+    } else {
+      this.surpriseAccentLight = new THREE.PointLight(0xffdea8, 1.6, 5.4, 1.8);
+      this.surpriseAccentLight.castShadow = false;
+      this.surpriseAccentLight.position.set(0.35, 1.52, 1.05);
+      this.surpriseGiftGroup.add(this.surpriseAccentLight);
+    }
 
     // 拆盒与打招呼金色星屑彩带粒子池（1 Draw Call，skipGTAO）
     this.confettiPositions = new Float32Array(CONFETTI_PARTICLE_COUNT * 3);
@@ -776,6 +898,9 @@ export class ActivitiesSystem {
     stackMesh.receiveShadow = true;
     this.giftStackGroup.add(stackMesh);
 
+    // 4 份礼物堆引导信标：拆开姜饼人礼盒后再柔和亮起，领取后立刻隐藏
+    this.giftBeaconGroup.visible = false;
+
     const ringGeo = new THREE.RingGeometry(0.88, 1.16, 28);
     ringGeo.rotateX(-Math.PI / 2);
     const ringMat = new THREE.MeshBasicMaterial({
@@ -788,28 +913,39 @@ export class ActivitiesSystem {
     });
     this.giftBeaconRing = new THREE.Mesh(ringGeo, ringMat);
     this.giftBeaconRing.position.y = 0.03;
+    this.giftBeaconRing.castShadow = false;
+    this.giftBeaconRing.receiveShadow = false;
     this.giftBeaconRing.userData.skipGTAO = true;
-    this.giftStackGroup.add(this.giftBeaconRing);
+    this.giftBeaconGroup.add(this.giftBeaconRing);
+
+    this.giftBeaconChevron = new THREE.Mesh(this.guideChevronGeo, this.sharedBeaconChevronMat);
+    this.giftBeaconChevron.position.set(0, 2.05, 0);
+    this.giftBeaconChevron.scale.setScalar(0.96);
+    this.giftBeaconChevron.castShadow = false;
+    this.giftBeaconChevron.receiveShadow = false;
+    this.giftBeaconChevron.userData.skipGTAO = true;
+    this.giftBeaconGroup.add(this.giftBeaconChevron);
 
     this.giftBeaconSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.warmGlowTex,
         transparent: true,
-        opacity: 0.65,
+        opacity: 0.62,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
-    this.giftBeaconSprite.position.set(0, 1.38, 0);
-    this.giftBeaconSprite.scale.set(1.25, 1.25, 1);
+    this.giftBeaconSprite.position.set(0, 2.05, 0);
+    this.giftBeaconSprite.scale.set(1.4, 1.4, 1);
     this.giftBeaconSprite.userData.skipGTAO = true;
-    this.giftStackGroup.add(this.giftBeaconSprite);
+    this.giftBeaconGroup.add(this.giftBeaconSprite);
 
+    this.giftStackGroup.add(this.giftBeaconGroup);
     this.group.add(this.giftStackGroup);
   }
 
   private buildDoorstepMarkers(): void {
-    const ringGeo = new THREE.RingGeometry(0.56, 0.78, 24);
+    const ringGeo = new THREE.RingGeometry(0.66, 0.96, 24);
     ringGeo.rotateX(-Math.PI / 2);
 
     for (let i = 0; i < HOUSE_DOORS.length; i++) {
@@ -830,7 +966,16 @@ export class ActivitiesSystem {
       });
       const ringMesh = new THREE.Mesh(ringGeo, ringMat);
       ringMesh.position.y = 0.03;
+      ringMesh.castShadow = false;
+      ringMesh.receiveShadow = false;
       ringMesh.userData.skipGTAO = true;
+
+      const chevron = new THREE.Mesh(this.guideChevronGeo, this.sharedBeaconChevronMat);
+      chevron.position.set(0, 2.8, 0);
+      chevron.scale.setScalar(1.05);
+      chevron.castShadow = false;
+      chevron.receiveShadow = false;
+      chevron.userData.skipGTAO = true;
 
       const sparkle = new THREE.Sprite(
         new THREE.SpriteMaterial({
@@ -841,11 +986,11 @@ export class ActivitiesSystem {
           depthWrite: false,
         }),
       );
-      sparkle.position.set(0, 0.92, 0);
-      sparkle.scale.set(1.15, 1.15, 1);
+      sparkle.position.set(0, 2.8, 0);
+      sparkle.scale.set(1.48, 1.48, 1);
       sparkle.userData.skipGTAO = true;
 
-      markerGroup.add(ringMesh, sparkle);
+      markerGroup.add(ringMesh, chevron, sparkle);
       this.group.add(markerGroup);
 
       this.doorstepMarkers.push({
@@ -857,6 +1002,7 @@ export class ActivitiesSystem {
         rotY: door.rotY,
         markerGroup,
         ringMesh,
+        chevron,
         sparkle,
         deliveredGift: null,
         deliverAnim: 0,
@@ -937,6 +1083,53 @@ export class ActivitiesSystem {
     this.switchGlowSprite.scale.set(1.1, 1.1, 1);
     this.switchGlowSprite.userData.skipGTAO = true;
     postGroup.add(this.switchGlowSprite);
+
+    // 圣诞树开关引导信标：拆开姜饼人礼盒（或手动锁定）且未点亮时显示，点亮后立刻隐藏
+    this.treeSwitchBeaconGroup.visible = false;
+
+    const switchRingGeo = new THREE.RingGeometry(0.62, 0.88, 24);
+    switchRingGeo.rotateX(-Math.PI / 2);
+    const switchRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffd478,
+      transparent: true,
+      opacity: 0.44,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+    this.treeSwitchBeaconRing = new THREE.Mesh(switchRingGeo, switchRingMat);
+    this.treeSwitchBeaconRing.position.y = 0.03;
+    this.treeSwitchBeaconRing.castShadow = false;
+    this.treeSwitchBeaconRing.receiveShadow = false;
+    this.treeSwitchBeaconRing.userData.skipGTAO = true;
+    this.treeSwitchBeaconGroup.add(this.treeSwitchBeaconRing);
+
+    this.treeSwitchBeaconChevron = new THREE.Mesh(
+      this.guideChevronGeo,
+      this.sharedBeaconChevronMat,
+    );
+    this.treeSwitchBeaconChevron.position.set(0, 2.35, 0);
+    this.treeSwitchBeaconChevron.scale.setScalar(0.92);
+    this.treeSwitchBeaconChevron.castShadow = false;
+    this.treeSwitchBeaconChevron.receiveShadow = false;
+    this.treeSwitchBeaconChevron.userData.skipGTAO = true;
+    this.treeSwitchBeaconGroup.add(this.treeSwitchBeaconChevron);
+
+    this.treeSwitchBeaconSprite = new THREE.Sprite(
+      new THREE.SpriteMaterial({
+        map: this.warmGlowTex,
+        transparent: true,
+        opacity: 0.58,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    this.treeSwitchBeaconSprite.position.set(0, 2.35, 0);
+    this.treeSwitchBeaconSprite.scale.set(1.35, 1.35, 1);
+    this.treeSwitchBeaconSprite.userData.skipGTAO = true;
+    this.treeSwitchBeaconGroup.add(this.treeSwitchBeaconSprite);
+
+    postGroup.add(this.treeSwitchBeaconGroup);
 
     this.group.add(postGroup);
     this.collisions.addCircle(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z, 0.24, true, false);
@@ -1039,6 +1232,7 @@ export class ActivitiesSystem {
     this.clockText = '00:00';
     if (!this.treeLit) {
       this.treeLit = true;
+      this.treeSwitchBeaconGroup.visible = false;
     }
     if (!this.midnightTriggered) {
       this.midnightTriggered = true;
@@ -1311,6 +1505,7 @@ export class ActivitiesSystem {
       this.giftsPickedUp = true;
       this.giftsCarried = this.giftsTotal;
       this.giftStackGroup.visible = false;
+      this.giftBeaconGroup.visible = false;
       for (const m of this.doorstepMarkers) {
         if (!this.deliveredHouseIds.has(m.doorId)) {
           m.markerGroup.visible = true;
@@ -1358,6 +1553,7 @@ export class ActivitiesSystem {
     if (prompt.id === 'light_tree') {
       if (this.treeLit) return false;
       this.treeLit = true;
+      this.treeSwitchBeaconGroup.visible = false;
       this.callbacks.onTreeLit();
       return true;
     }
@@ -1365,11 +1561,390 @@ export class ActivitiesSystem {
     if (prompt.id === 'sit_campfire') {
       if (this.sittingCampfire) return false;
       this.sittingCampfire = true;
+      this.campfireVisited = true;
       this.callbacks.onCampfireSitChanged(true);
       return true;
     }
 
     return false;
+  }
+
+  private findNearestUndeliveredHouse(playerX: number, playerZ: number): HouseDoorDef | null {
+    let best: HouseDoorDef | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < HOUSE_DOORS.length; i++) {
+      const door = HOUSE_DOORS[i];
+      if (this.deliveredHouseIds.has(door.id)) continue;
+      const d = Math.hypot(door.x - playerX, door.z - playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = door;
+      }
+    }
+    return best;
+  }
+
+  private findNearestUndiscoveredLandmark(
+    landmarks: LandmarkState[],
+    playerX: number,
+    playerZ: number,
+  ): LandmarkState | null {
+    let best: LandmarkState | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < landmarks.length; i++) {
+      const lm = landmarks[i];
+      if (lm.discovered) continue;
+      const d = Math.hypot(lm.x - playerX, lm.z - playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        best = lm;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * 6 项圣诞夜全任务清单与实时进度（供 HUD 任务手册与自动清除锁定使用）
+   */
+  getQuestChecklist(
+    landmarks: LandmarkState[],
+    playerX = this.lastPlayerX,
+    playerZ = this.lastPlayerZ,
+  ): QuestChecklistItem[] {
+    let discoveredCount = 0;
+    for (let i = 0; i < landmarks.length; i++) {
+      if (landmarks[i].discovered) discoveredCount++;
+    }
+
+    const giftsDone = this.giftsDelivered >= this.giftsTotal;
+    const nearestHouse = this.giftsCarried > 0 ? this.findNearestUndeliveredHouse(playerX, playerZ) : null;
+    const giftTarget = giftsDone
+      ? SQUARE_POS
+      : this.giftsCarried === 0
+        ? GIFT_PICKUP_POS
+        : nearestHouse ?? SQUARE_POS;
+
+    const nearestLandmark = this.findNearestUndiscoveredLandmark(landmarks, playerX, playerZ);
+    const landmarkTarget = nearestLandmark ?? SQUARE_POS;
+    const totalLandmarks = landmarks.length;
+
+    return [
+      {
+        id: 'open_surprise_gift',
+        icon: '🧸',
+        title: '拆开神秘姜饼人礼盒',
+        subtitle: '圣诞树东侧发光礼盒，靠近即可打开',
+        done: this.gingerbreadUnboxed,
+        progressText: this.gingerbreadUnboxed ? '已拆开' : '等你开启',
+        targetX: SURPRISE_GIFT_POS.x,
+        targetZ: SURPRISE_GIFT_POS.z,
+        isPrimary: !this.gingerbreadUnboxed,
+      },
+      {
+        id: 'deliver_gifts',
+        icon: '🎁',
+        title: `给 ${this.giftsTotal} 户雪夜木屋送礼物`,
+        subtitle:
+          this.giftsCarried === 0 && !giftsDone
+            ? `先去圣诞树西侧领取礼物，再送往 ${this.giftsTotal} 栋木屋门口`
+            : this.giftsCarried > 0
+              ? '前往发光门廊的木屋门口送出礼物'
+              : `${this.giftsTotal} 户木屋已全部点亮暖灯`,
+        done: giftsDone,
+        progressText: `${this.giftsDelivered}/${this.giftsTotal}`,
+        targetX: giftTarget.x,
+        targetZ: giftTarget.z,
+      },
+      {
+        id: 'light_tree',
+        icon: '🎄',
+        title: '点亮广场圣诞巨树',
+        subtitle: '圣诞树底座旁的复古拉杆开关',
+        done: this.treeLit,
+        progressText: this.treeLit ? '已点亮' : '待点亮',
+        targetX: TREE_SWITCH_POS.x,
+        targetZ: TREE_SWITCH_POS.z,
+      },
+      {
+        id: 'visit_landmarks',
+        icon: '🗺️',
+        title: `打卡 ${totalLandmarks || 5} 处雪夜地标`,
+        subtitle: '漫游小镇广场、冰湖栈桥、松林篝火、雪岭与木屋',
+        done: totalLandmarks > 0 && discoveredCount >= totalLandmarks,
+        progressText: `${discoveredCount}/${totalLandmarks}`,
+        targetX: landmarkTarget.x,
+        targetZ: landmarkTarget.z,
+      },
+      {
+        id: 'campfire_sit',
+        icon: '🔥',
+        title: '松林篝火旁坐下听吉他',
+        subtitle: '在松林篝火营地木凳坐下小憩',
+        done: this.campfireVisited,
+        progressText: this.campfireVisited ? '已体验' : '待体验',
+        targetX: CAMPFIRE_POS.x,
+        targetZ: CAMPFIRE_POS.z,
+      },
+      {
+        id: 'midnight_finale',
+        icon: '🕰️',
+        title: '迎接零点圣诞钟声',
+        subtitle: '零点将响起钟声并绽放满天圣诞烟花',
+        done: this.midnightTriggered,
+        progressText: this.midnightTriggered ? '盛典已开启' : this.clockText,
+        targetX: SQUARE_POS.x,
+        targetZ: SQUARE_POS.z,
+      },
+    ];
+  }
+
+  /**
+   * 实时动态主线/手动锁定引导目标计算（含平面实时距离、手动 Pin 与渐进优先级自动切换）
+   */
+  getActiveGuide(
+    playerX: number,
+    playerZ: number,
+    landmarks: LandmarkState[],
+    pinnedTargetId: string | null,
+  ): ActiveQuestGuide | null {
+    this.lastPlayerX = playerX;
+    this.lastPlayerZ = playerZ;
+    this.lastPinnedTargetId = pinnedTargetId;
+
+    const distTo = (tx: number, tz: number) => Math.round(Math.hypot(tx - playerX, tz - playerZ));
+    let discoveredCount = 0;
+    for (let i = 0; i < landmarks.length; i++) {
+      if (landmarks[i].discovered) discoveredCount++;
+    }
+
+    // 1) 优先响应玩家手动锁定的地标或任务目标
+    if (pinnedTargetId) {
+      const pinnedLandmark = landmarks.find((lm) => lm.id === pinnedTargetId);
+      if (pinnedLandmark) {
+        return {
+          id: pinnedLandmark.id,
+          icon: pinnedLandmark.icon,
+          title: pinnedLandmark.discovered
+            ? `前往「${pinnedLandmark.name}」`
+            : `打卡「${pinnedLandmark.name}」`,
+          subtitle: pinnedLandmark.subtitle,
+          targetX: pinnedLandmark.x,
+          targetZ: pinnedLandmark.z,
+          distanceM: distTo(pinnedLandmark.x, pinnedLandmark.z),
+          progressText: `${discoveredCount}/${landmarks.length}`,
+          kind: 'landmark',
+        };
+      }
+
+      if (pinnedTargetId === 'open_surprise_gift' && !this.gingerbreadUnboxed) {
+        return {
+          id: 'open_surprise_gift',
+          icon: '🧸',
+          title: '拆开圣诞树下的姜饼人礼盒',
+          subtitle: '开车或步行靠近发光礼盒即可打开',
+          targetX: SURPRISE_GIFT_POS.x,
+          targetZ: SURPRISE_GIFT_POS.z,
+          distanceM: distTo(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z),
+          kind: 'surprise',
+        };
+      }
+
+      if (pinnedTargetId === 'deliver_gifts' && this.giftsDelivered < this.giftsTotal) {
+        if (this.giftsCarried > 0) {
+          const nearest = this.findNearestUndeliveredHouse(playerX, playerZ);
+          if (nearest) {
+            return {
+              id: 'deliver_gifts',
+              icon: '🎁',
+              title: `送礼物给「${nearest.name}」`,
+              subtitle: '沿罗盘方向前往发光木屋门廊',
+              targetX: nearest.x,
+              targetZ: nearest.z,
+              distanceM: distTo(nearest.x, nearest.z),
+              progressText: `${this.giftsDelivered}/${this.giftsTotal}`,
+              kind: 'house',
+            };
+          }
+        } else {
+          return {
+            id: 'deliver_gifts',
+            icon: '🎁',
+            title: `圣诞树下领取 ${this.giftsTotal} 份礼物`,
+            subtitle: `领取后依次送到 ${this.giftsTotal} 栋木屋门口`,
+            targetX: GIFT_PICKUP_POS.x,
+            targetZ: GIFT_PICKUP_POS.z,
+            distanceM: distTo(GIFT_PICKUP_POS.x, GIFT_PICKUP_POS.z),
+            progressText: `${this.giftsDelivered}/${this.giftsTotal}`,
+            kind: 'gift',
+          };
+        }
+      }
+
+      if (pinnedTargetId === 'light_tree') {
+        return {
+          id: 'light_tree',
+          icon: '🎄',
+          title: this.treeLit ? '前往广场圣诞巨树' : '点亮广场圣诞巨树开关',
+          subtitle: this.treeLit ? '欣赏已经点亮的暖金圣诞巨树' : '在巨树底座旁按下彩灯开关',
+          targetX: TREE_SWITCH_POS.x,
+          targetZ: TREE_SWITCH_POS.z,
+          distanceM: distTo(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z),
+          progressText: this.treeLit ? '已点亮' : '待点亮',
+          kind: 'tree',
+        };
+      }
+
+      if (pinnedTargetId === 'visit_landmarks') {
+        const nearestLm = this.findNearestUndiscoveredLandmark(landmarks, playerX, playerZ);
+        if (nearestLm) {
+          return {
+            id: nearestLm.id,
+            icon: nearestLm.icon,
+            title: `打卡「${nearestLm.name}」`,
+            subtitle: nearestLm.subtitle,
+            targetX: nearestLm.x,
+            targetZ: nearestLm.z,
+            distanceM: distTo(nearestLm.x, nearestLm.z),
+            progressText: `${discoveredCount}/${landmarks.length}`,
+            kind: 'landmark',
+          };
+        }
+      }
+
+      if (pinnedTargetId === 'campfire_sit') {
+        return {
+          id: 'campfire_sit',
+          icon: '🔥',
+          title: '去松林篝火旁坐下听吉他',
+          subtitle: '篝火边可落座烤火并欣赏吉他独奏',
+          targetX: CAMPFIRE_POS.x,
+          targetZ: CAMPFIRE_POS.z,
+          distanceM: distTo(CAMPFIRE_POS.x, CAMPFIRE_POS.z),
+          progressText: this.campfireVisited ? '已体验' : '待体验',
+          kind: 'campfire',
+        };
+      }
+
+      if (pinnedTargetId === 'midnight_finale') {
+        return {
+          id: 'midnight_finale',
+          icon: '🕰️',
+          title: this.midnightTriggered
+            ? '圣诞广场零点烟花盛典'
+            : '自由雪夜漫游 · 静候零点钟声',
+          subtitle: this.midnightTriggered
+            ? '回到广场抬头欣赏满天圣诞烟花与雪橇'
+            : '也可在雪地堆雪人、扔雪球或开启拍照模式',
+          targetX: SQUARE_POS.x,
+          targetZ: SQUARE_POS.z,
+          distanceM: distTo(SQUARE_POS.x, SQUARE_POS.z),
+          progressText: this.midnightTriggered ? '盛典已开启' : this.clockText,
+          kind: 'midnight',
+        };
+      }
+    }
+
+    // 2) 自动渐进引导优先级：姜饼人开箱 > 手持礼物派送 > 点亮巨树 > 领取礼物 > 打卡地标 > 篝火坐下 > 静候零点
+    if (!this.gingerbreadUnboxed) {
+      return {
+        id: 'open_surprise_gift',
+        icon: '🧸',
+        title: '拆开圣诞树下的姜饼人礼盒',
+        subtitle: '开车或步行靠近发光礼盒即可打开',
+        targetX: SURPRISE_GIFT_POS.x,
+        targetZ: SURPRISE_GIFT_POS.z,
+        distanceM: distTo(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z),
+        kind: 'surprise',
+      };
+    }
+
+    if (this.giftsCarried > 0) {
+      const nearestHouse = this.findNearestUndeliveredHouse(playerX, playerZ);
+      if (nearestHouse) {
+        return {
+          id: 'deliver_gifts',
+          icon: '🎁',
+          title: `送礼物给「${nearestHouse.name}」`,
+          subtitle: '沿罗盘方向前往发光木屋门廊',
+          targetX: nearestHouse.x,
+          targetZ: nearestHouse.z,
+          distanceM: distTo(nearestHouse.x, nearestHouse.z),
+          progressText: `${this.giftsDelivered}/${this.giftsTotal}`,
+          kind: 'house',
+        };
+      }
+    }
+
+    if (!this.treeLit) {
+      return {
+        id: 'light_tree',
+        icon: '🎄',
+        title: '点亮广场圣诞巨树开关',
+        subtitle: '在巨树底座旁按下彩灯开关',
+        targetX: TREE_SWITCH_POS.x,
+        targetZ: TREE_SWITCH_POS.z,
+        distanceM: distTo(TREE_SWITCH_POS.x, TREE_SWITCH_POS.z),
+        kind: 'tree',
+      };
+    }
+
+    if (this.giftsDelivered < this.giftsTotal) {
+      return {
+        id: 'deliver_gifts',
+        icon: '🎁',
+        title: `圣诞树下领取 ${this.giftsTotal} 份礼物`,
+        subtitle: `领取后依次送到 ${this.giftsTotal} 栋木屋门口`,
+        targetX: GIFT_PICKUP_POS.x,
+        targetZ: GIFT_PICKUP_POS.z,
+        distanceM: distTo(GIFT_PICKUP_POS.x, GIFT_PICKUP_POS.z),
+        progressText: `${this.giftsDelivered}/${this.giftsTotal}`,
+        kind: 'gift',
+      };
+    }
+
+    const nearestLandmark = this.findNearestUndiscoveredLandmark(landmarks, playerX, playerZ);
+    if (nearestLandmark) {
+      return {
+        id: nearestLandmark.id,
+        icon: nearestLandmark.icon,
+        title: `打卡「${nearestLandmark.name}」`,
+        subtitle: nearestLandmark.subtitle,
+        targetX: nearestLandmark.x,
+        targetZ: nearestLandmark.z,
+        distanceM: distTo(nearestLandmark.x, nearestLandmark.z),
+        progressText: `${discoveredCount}/${landmarks.length}`,
+        kind: 'landmark',
+      };
+    }
+
+    if (!this.campfireVisited) {
+      return {
+        id: 'campfire_sit',
+        icon: '🔥',
+        title: '去松林篝火旁坐下听吉他',
+        subtitle: '篝火边可落座烤火并欣赏吉他独奏',
+        targetX: CAMPFIRE_POS.x,
+        targetZ: CAMPFIRE_POS.z,
+        distanceM: distTo(CAMPFIRE_POS.x, CAMPFIRE_POS.z),
+        kind: 'campfire',
+      };
+    }
+
+    if (!this.midnightTriggered) {
+      return {
+        id: 'midnight_finale',
+        icon: '🕰️',
+        title: '自由雪夜漫游 · 静候零点钟声',
+        subtitle: '也可在雪地堆雪人、扔雪球或开启拍照模式',
+        targetX: SQUARE_POS.x,
+        targetZ: SQUARE_POS.z,
+        distanceM: distTo(SQUARE_POS.x, SQUARE_POS.z),
+        progressText: this.clockText,
+        kind: 'midnight',
+      };
+    }
+
+    return null;
   }
 
   getState(): ActivitiesState {
@@ -1399,7 +1974,10 @@ export class ActivitiesSystem {
     this.snowmanInstanced.setMatrixAt(index, this.tmpObj.matrix);
   }
 
-  update(dt: number, elapsed: number, started: boolean, _playerPos: THREE.Vector3): void {
+  update(dt: number, elapsed: number, started: boolean, playerPos: THREE.Vector3): void {
+    this.lastPlayerX = playerPos.x;
+    this.lastPlayerZ = playerPos.z;
+
     // 1) 零点倒计时推进与时间节点引导提示
     if (started && !this.midnightTriggered) {
       this.countdownSecLeft = Math.max(0, this.countdownSecLeft - dt);
@@ -1430,15 +2008,20 @@ export class ActivitiesSystem {
       this.midnightWaveProgress = Math.min(1, this.midnightWaveProgress + dt * 0.14);
     }
 
-    // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人玩偶互动
+    // 2) 神秘圣诞礼盒开箱动画 & 3D Jellycat 姜饼人玩偶互动 + 暖金悬空信标
     if (!this.gingerbreadUnboxed) {
+      this.surpriseBeaconGroup.visible = true;
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.0);
-      this.surpriseBeaconSprite.position.y = 1.52 + Math.sin(elapsed * 2.4) * 0.14;
-      (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.55 + pulse * 0.34;
-      const rScale = 0.96 + pulse * 0.12;
+      const bob = Math.sin(elapsed * 2.5) * 0.14;
+      this.surpriseBeaconChevron.position.y = 2.15 + bob;
+      this.surpriseBeaconChevron.rotation.y = elapsed * 1.35;
+      this.surpriseBeaconChevronMat.opacity = 0.86 + pulse * 0.12;
+      this.surpriseBeaconSprite.position.y = 2.15 + bob;
+      (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.56 + pulse * 0.3;
+      const rScale = 0.96 + pulse * 0.14;
       this.surpriseBeaconRing.scale.set(rScale, rScale, 1);
-      (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.34 + pulse * 0.28;
-      this.surpriseAccentLight.intensity = 1.45 + pulse * 0.55;
+      (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.38 + pulse * 0.28;
+      this.setSurpriseLight(1.45 + pulse * 0.55, 11);
     } else {
       if (this.unboxProgress < 1) {
         this.unboxProgress = Math.min(1, this.unboxProgress + dt / UNBOX_ANIM_DURATION);
@@ -1464,27 +2047,30 @@ export class ActivitiesSystem {
           THREE.MathUtils.lerp(0.46, 0.72, riseSmooth) + Math.sin(riseRaw * Math.PI) * 0.045;
         this.gingerbreadRig.group.scale.setScalar(scalePop);
 
-        // 淡出拆箱前的漂浮星标，柔和减弱地面光环，点亮温馨展示补光
-        (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = Math.max(
-          0,
-          0.72 * (1 - lidRaw * 1.4),
-        );
-        if (lidRaw >= 0.75) {
-          this.surpriseBeaconSprite.visible = false;
+        // 礼盒刚开启时柔和淡出并隐藏引导信标（悬空菱钻 + 柔光晕 + 地面光环），为姜饼人近景留白
+        const fadeT = THREE.MathUtils.clamp(this.unboxProgress / 0.42, 0, 1);
+        const fadeRemain = 1 - fadeT;
+        if (fadeRemain <= 0.01) {
+          this.surpriseBeaconGroup.visible = false;
+        } else {
+          const liftY = 2.15 + fadeT * 0.45;
+          this.surpriseBeaconChevron.position.y = liftY;
+          this.surpriseBeaconChevron.rotation.y = elapsed * 2.2;
+          this.surpriseBeaconChevronMat.opacity = 0.92 * fadeRemain;
+          this.surpriseBeaconSprite.position.y = liftY;
+          (this.surpriseBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.72 * fadeRemain;
+          (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.48 * fadeRemain;
         }
-        (this.surpriseBeaconRing.material as THREE.MeshBasicMaterial).opacity = THREE.MathUtils.lerp(
-          0.46,
-          0.18,
-          riseSmooth,
-        );
-        this.surpriseAccentLight.intensity = THREE.MathUtils.lerp(1.8, 4.6, riseSmooth);
+        this.setSurpriseLight(THREE.MathUtils.lerp(1.8, 4.6, riseSmooth), 11);
       } else {
         this.surpriseLidPivot.rotation.x = -1.95;
         this.surpriseCushionMesh.position.y = 0.71;
         this.gingerbreadRig.group.position.set(0, 0.71, 0.08);
         this.gingerbreadRig.group.scale.setScalar(0.72);
-        this.surpriseBeaconSprite.visible = false;
-        this.surpriseAccentLight.intensity = 4.5 + Math.sin(elapsed * 2.2) * 0.25;
+        this.surpriseBeaconGroup.visible = false;
+        const exciteRatio = THREE.MathUtils.clamp(this.gingerbreadExcitedTimer / 4.5, 0, 1);
+        const unboxedPriority = THREE.MathUtils.lerp(5, 11, exciteRatio);
+        this.setSurpriseLight(4.5 + Math.sin(elapsed * 2.2) * 0.25, unboxedPriority);
       }
 
       if (this.gingerbreadExcitedTimer > 0) {
@@ -1523,26 +2109,40 @@ export class ActivitiesSystem {
       }
     }
 
-    // 3) 广场礼物堆光环与星光呼吸动画
-    if (this.giftStackGroup.visible) {
+    // 3) 广场礼物堆引导信标（拆开姜饼人礼盒或手动锁定后亮起，领取后立刻隐藏）
+    const showGiftBeacon =
+      this.giftStackGroup.visible &&
+      this.giftsCarried === 0 &&
+      this.giftsDelivered < this.giftsTotal &&
+      (this.gingerbreadUnboxed || this.lastPinnedTargetId === 'deliver_gifts');
+    this.giftBeaconGroup.visible = showGiftBeacon;
+    if (showGiftBeacon) {
       const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.8);
-      this.giftBeaconSprite.position.y = 1.32 + Math.sin(elapsed * 2.2) * 0.12;
-      (this.giftBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.48 + pulse * 0.3;
-      const rScale = 0.96 + pulse * 0.1;
+      const bob = Math.sin(elapsed * 2.3) * 0.12;
+      this.giftBeaconChevron.position.y = 2.05 + bob;
+      this.giftBeaconChevron.rotation.y = elapsed * 1.25;
+      this.giftBeaconSprite.position.y = 2.05 + bob;
+      (this.giftBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.48 + pulse * 0.28;
+      const rScale = 0.96 + pulse * 0.11;
       this.giftBeaconRing.scale.set(rScale, rScale, 1);
-      (this.giftBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.28 + pulse * 0.24;
+      (this.giftBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.3 + pulse * 0.24;
     }
 
-    // 4) 木屋门口派送指示环 + 已送达礼盒弹性弹出动画
+    // 4) 木屋门口派送指示环 + 2.8m 悬空暖金箭头 + 已送达礼盒弹性弹出动画
     for (let i = 0; i < this.doorstepMarkers.length; i++) {
       const m = this.doorstepMarkers[i];
-      if (m.markerGroup.visible) {
-        const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.1 + i * 1.1);
-        m.sparkle.position.y = 0.88 + Math.sin(elapsed * 2.4 + i) * 0.12;
-        (m.sparkle.material as THREE.SpriteMaterial).opacity = 0.42 + pulse * 0.34;
-        const rs = 0.94 + pulse * 0.12;
+      const shouldShow = this.giftsCarried > 0 && !this.deliveredHouseIds.has(m.doorId);
+      m.markerGroup.visible = shouldShow;
+      if (shouldShow) {
+        const pulse = 0.5 + 0.5 * Math.sin(elapsed * 3.0 + i * 1.1);
+        const bob = Math.sin(elapsed * 2.4 + i * 0.9) * 0.14;
+        m.chevron.position.y = 2.8 + bob;
+        m.chevron.rotation.y = elapsed * 1.3 + i * 0.7;
+        m.sparkle.position.y = 2.8 + bob;
+        (m.sparkle.material as THREE.SpriteMaterial).opacity = 0.46 + pulse * 0.32;
+        const rs = 0.94 + pulse * 0.14;
         m.ringMesh.scale.set(rs, rs, 1);
-        (m.ringMesh.material as THREE.MeshBasicMaterial).opacity = 0.3 + pulse * 0.28;
+        (m.ringMesh.material as THREE.MeshBasicMaterial).opacity = 0.34 + pulse * 0.28;
       }
       if (m.deliveredGift && m.deliverAnim < 1) {
         m.deliverAnim = Math.min(1, m.deliverAnim + dt * 3.2);
@@ -1554,7 +2154,7 @@ export class ActivitiesSystem {
       }
     }
 
-    // 5) 圣诞树开关拉闸与指示灯动画
+    // 5) 圣诞树开关拉闸、指示灯与暖金引导信标动画
     const targetLever = this.treeLit ? 1 : 0;
     if (Math.abs(this.leverAnim - targetLever) > 0.001) {
       this.leverAnim = THREE.MathUtils.lerp(this.leverAnim, targetLever, Math.min(1, dt * 8));
@@ -1563,10 +2163,25 @@ export class ActivitiesSystem {
     if (this.treeLit) {
       this.switchLampMat.emissiveIntensity = 2.6;
       (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity = 0.55;
+      this.treeSwitchBeaconGroup.visible = false;
     } else {
       const blink = 0.5 + 0.5 * Math.sin(elapsed * 3.4);
       this.switchLampMat.emissiveIntensity = 1.1 + blink * 1.4;
       (this.switchGlowSprite.material as THREE.SpriteMaterial).opacity = 0.26 + blink * 0.28;
+
+      const showTreeBeacon = this.gingerbreadUnboxed || this.lastPinnedTargetId === 'light_tree';
+      this.treeSwitchBeaconGroup.visible = showTreeBeacon;
+      if (showTreeBeacon) {
+        const pulse = 0.5 + 0.5 * Math.sin(elapsed * 2.9 + 0.7);
+        const bob = Math.sin(elapsed * 2.35 + 0.5) * 0.12;
+        this.treeSwitchBeaconChevron.position.y = 2.35 + bob;
+        this.treeSwitchBeaconChevron.rotation.y = elapsed * 1.25;
+        this.treeSwitchBeaconSprite.position.y = 2.35 + bob;
+        (this.treeSwitchBeaconSprite.material as THREE.SpriteMaterial).opacity = 0.46 + pulse * 0.28;
+        const rs = 0.95 + pulse * 0.12;
+        this.treeSwitchBeaconRing.scale.set(rs, rs, 1);
+        (this.treeSwitchBeaconRing.material as THREE.MeshBasicMaterial).opacity = 0.3 + pulse * 0.26;
+      }
     }
 
     // 6) 新建雪人弹性弹出动画

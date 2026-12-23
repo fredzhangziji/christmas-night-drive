@@ -494,11 +494,52 @@ body,
   background: rgba(247, 201, 126, 0.3);
 }
 
+.compass-mark.active-quest-pin {
+  z-index: 3;
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #211203;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(255, 234, 178, 0.96), rgba(245, 188, 96, 0.94));
+  border: 1px solid rgba(255, 246, 218, 0.88);
+  box-shadow: 0 0 12px rgba(247, 201, 126, 0.62);
+}
+
+.compass-mark.active-quest-pin.is-onboarding {
+  animation: compassPinPulse 2.2s ease-in-out infinite;
+}
+
+.compass-mark.active-quest-pin.edge-left {
+  left: 5px;
+  transform: translateY(-50%);
+  padding: 2px 6px;
+}
+
+.compass-mark.active-quest-pin.edge-right {
+  left: auto;
+  right: 5px;
+  transform: translateY(-50%);
+  padding: 2px 6px;
+}
+
+@keyframes compassPinPulse {
+  0%,
+  100% {
+    box-shadow: 0 0 8px rgba(247, 201, 126, 0.5);
+  }
+  50% {
+    box-shadow: 0 0 16px rgba(255, 224, 148, 0.92);
+  }
+}
+
 .compass-needle {
   position: absolute;
   top: 2px;
   left: 50%;
   transform: translateX(-50%);
+  z-index: 4;
   width: 0;
   height: 0;
   border-left: 4px solid transparent;
@@ -540,7 +581,7 @@ body,
   color: #dce9f7;
 }
 
-/* ========== 顶部居中垂直堆叠层（Fix #8：零重叠） ========== */
+/* ========== 顶部居中垂直堆叠层（零重叠：指引胶囊 → 地标横幅 → 互动按钮 → Toast） ========== */
 .top-center-stack {
   display: flex;
   flex-direction: column;
@@ -548,6 +589,174 @@ body,
   gap: 8px;
   width: 100%;
   pointer-events: none;
+}
+
+/* 紧凑型当前任务指引胶囊 */
+.mission-guide-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: min(92vw, 390px);
+  min-height: 34px;
+  padding: 3px 5px 3px 9px;
+  border-radius: 999px;
+  background: rgba(9, 18, 32, 0.72);
+  border: 1px solid rgba(247, 201, 126, 0.34);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 232, 186, 0.14);
+  pointer-events: auto;
+  transition: border-color 0.25s ease, box-shadow 0.25s ease, background 0.25s ease;
+}
+
+.mission-guide-pill.is-onboarding {
+  border-color: rgba(255, 218, 138, 0.86);
+  background: linear-gradient(135deg, rgba(46, 30, 14, 0.82), rgba(13, 24, 42, 0.8));
+  animation: missionOnboardingGlow 2.4s ease-in-out infinite;
+}
+
+.mission-guide-pill.is-pinned {
+  border-color: rgba(139, 224, 255, 0.64);
+}
+
+@keyframes missionOnboardingGlow {
+  0%,
+  100% {
+    box-shadow:
+      0 6px 20px rgba(0, 0, 0, 0.38),
+      0 0 0 1px rgba(255, 218, 138, 0.24),
+      0 0 14px rgba(247, 201, 126, 0.3);
+  }
+  50% {
+    box-shadow:
+      0 8px 24px rgba(0, 0, 0, 0.42),
+      0 0 0 2px rgba(255, 224, 152, 0.42),
+      0 0 24px rgba(247, 201, 126, 0.56);
+  }
+}
+
+.mission-guide-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 2px 2px 2px 0;
+  text-align: left;
+}
+
+.mission-guide-icon {
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.mission-guide-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #fff5e0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.mission-guide-progress {
+  font-size: 10.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(247, 201, 126, 0.2);
+  border: 1px solid rgba(247, 201, 126, 0.36);
+  color: var(--amber-bright);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mission-guide-dist {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--amber);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.mission-unpin-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(139, 224, 255, 0.48);
+  background: rgba(139, 224, 255, 0.16);
+  color: #dff5ff;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mission-open-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(247, 201, 126, 0.34);
+  background: rgba(247, 201, 126, 0.14);
+  color: var(--amber-bright);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mission-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbdcf0;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mission-guide-pill.is-collapsed {
+  align-self: flex-end;
+  padding: 3px;
+  gap: 0;
+  min-height: 28px;
+}
+
+.mission-guide-pill.is-collapsed .mission-guide-main,
+.mission-guide-pill.is-collapsed .mission-unpin-btn,
+.mission-guide-pill.is-collapsed .mission-open-btn {
+  display: none !important;
+}
+
+.mission-guide-pill.is-collapsed .mission-collapse-btn {
+  width: auto;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: rgba(247, 201, 126, 0.18);
+  border-color: rgba(247, 201, 126, 0.45);
+  color: var(--amber-bright);
 }
 
 .location-banner {
@@ -638,7 +847,7 @@ body,
   position: absolute;
   left: max(14px, env(safe-area-inset-left));
   right: max(14px, env(safe-area-inset-right));
-  bottom: max(16px, env(safe-area-inset-bottom));
+  bottom: max(28px, env(safe-area-inset-bottom));
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
@@ -1176,6 +1385,39 @@ body,
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.62);
 }
 
+.modal-card,
+.guide-list,
+.intro-card {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(247, 201, 126, 0.34) rgba(255, 255, 255, 0.04);
+}
+
+.modal-card::-webkit-scrollbar,
+.guide-list::-webkit-scrollbar,
+.intro-card::-webkit-scrollbar {
+  width: 6px;
+}
+
+.modal-card::-webkit-scrollbar-track,
+.guide-list::-webkit-scrollbar-track,
+.intro-card::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.04);
+  border-radius: 999px;
+}
+
+.modal-card::-webkit-scrollbar-thumb,
+.guide-list::-webkit-scrollbar-thumb,
+.intro-card::-webkit-scrollbar-thumb {
+  background: rgba(247, 201, 126, 0.32);
+  border-radius: 999px;
+}
+
+.modal-card::-webkit-scrollbar-thumb:hover,
+.guide-list::-webkit-scrollbar-thumb:hover,
+.intro-card::-webkit-scrollbar-thumb:hover {
+  background: rgba(247, 201, 126, 0.52);
+}
+
 .modal-card.compact {
   width: min(430px, 100%);
 }
@@ -1209,81 +1451,182 @@ body,
   margin-bottom: 14px;
 }
 
-.landmarks-list {
+.guide-modal-card {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  overflow: hidden;
+  max-height: 84vh;
 }
 
-.landmark-item {
+.guide-modal-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
+
+.guide-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.guide-tab-btn.active {
+  background: rgba(247, 201, 126, 0.22);
+  border-color: rgba(247, 201, 126, 0.5);
+  color: var(--amber-bright);
+}
+
+.guide-tab-count {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.28);
+  color: inherit;
+}
+
+.guide-modal-desc {
+  margin-bottom: 10px;
+  flex-shrink: 0;
+}
+
+.guide-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  flex: 1;
+  min-height: 0;
+  padding-right: 2px;
+}
+
+.guide-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px;
+  padding: 11px 12px;
   border-radius: 14px;
   border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.04);
-  text-align: left;
-  cursor: pointer;
-  width: 100%;
+  background: rgba(255, 255, 255, 0.045);
   color: var(--text-main);
 }
 
-.landmark-item.discovered {
+.guide-card.is-done {
   border-color: rgba(111, 242, 197, 0.34);
   background: rgba(111, 242, 197, 0.07);
 }
 
-.landmark-item.pinned {
-  border-color: rgba(247, 201, 126, 0.6);
+.guide-card.is-primary {
+  border-color: rgba(255, 214, 132, 0.56);
+  background: rgba(247, 201, 126, 0.1);
 }
 
-.landmark-meta {
+.guide-card.is-pinned {
+  border-color: rgba(139, 224, 255, 0.65);
+  box-shadow: 0 0 0 1px rgba(139, 224, 255, 0.22);
+}
+
+.guide-card-meta {
   flex: 1;
+  min-width: 0;
 }
 
-.landmark-name {
-  font-size: 14px;
+.guide-card-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.guide-card-title {
+  font-size: 13.5px;
   font-weight: 600;
-  color: #fff2d8;
+  color: #fff3db;
 }
 
-.landmark-sub {
+.guide-status-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.guide-status-badge.pending {
+  background: rgba(247, 201, 126, 0.16);
+  border: 1px solid rgba(247, 201, 126, 0.36);
+  color: var(--amber-bright);
+}
+
+.guide-status-badge.done {
+  background: rgba(111, 242, 197, 0.16);
+  border: 1px solid rgba(111, 242, 197, 0.38);
+  color: var(--emerald);
+}
+
+.guide-card-sub {
   font-size: 12px;
   color: var(--text-sub);
-  margin-top: 3px;
+  margin-top: 4px;
   line-height: 1.45;
 }
 
-.landmark-actions {
+.guide-card-actions {
   display: flex;
   flex-direction: column;
   gap: 6px;
   flex-shrink: 0;
 }
 
-.landmark-action-btn {
+.guide-action-btn {
   font-size: 11.5px;
-  padding: 5px 10px;
+  font-weight: 600;
+  padding: 6px 10px;
   border-radius: 999px;
   border: 1px solid rgba(247, 201, 126, 0.34);
   background: rgba(247, 201, 126, 0.14);
   color: var(--amber-bright);
   cursor: pointer;
   white-space: nowrap;
+  transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
 }
 
-.landmark-action-btn.go-btn {
+.guide-action-btn:active {
+  transform: scale(0.96);
+}
+
+.guide-action-btn.is-pinned {
+  border-color: rgba(139, 224, 255, 0.72);
+  background: rgba(139, 224, 255, 0.24);
+  color: #e2f8ff;
+}
+
+.guide-action-btn.go-btn {
   border-color: rgba(139, 224, 255, 0.38);
   background: rgba(139, 224, 255, 0.14);
   color: #d6f4ff;
-}
-
-.landmark-item.discovered .landmark-action-btn.pin-btn {
-  border-color: rgba(111, 242, 197, 0.38);
-  background: rgba(111, 242, 197, 0.16);
-  color: var(--emerald);
 }
 
 .setting-row {
@@ -1420,43 +1763,6 @@ body,
   margin-bottom: 8px;
 }
 
-/* Jellycat 姜饼人惊喜礼盒庆祝弹窗 */
-.gingerbread-card {
-  position: relative;
-  text-align: center;
-  background: linear-gradient(165deg, rgba(24, 17, 14, 0.94) 0%, rgba(12, 20, 34, 0.94) 100%);
-  border-color: rgba(255, 205, 134, 0.48);
-  box-shadow:
-    0 24px 64px rgba(0, 0, 0, 0.66),
-    0 0 36px rgba(245, 168, 72, 0.18),
-    inset 0 1px 0 rgba(255, 232, 186, 0.22);
-}
-
-.gingerbread-close {
-  position: absolute;
-  top: 14px;
-  right: 14px;
-}
-
-.gingerbread-icon {
-  font-size: 40px;
-  margin-bottom: 10px;
-  letter-spacing: 0.08em;
-}
-
-.gingerbread-title {
-  font-size: 20px;
-  font-weight: 700;
-  color: var(--amber-bright);
-  margin-bottom: 10px;
-}
-
-.gingerbread-subtitle {
-  color: #e6dccf;
-  line-height: 1.65;
-  margin-bottom: 16px;
-}
-
 /* ========== 手机竖屏精细排版优化 ========== */
 @media (max-width: 720px) {
   .desktop-hint {
@@ -1516,8 +1822,77 @@ body,
     height: 28px;
   }
 
+  .compass-mark.active-quest-pin {
+    font-size: 10.5px;
+    padding: 1px 6px;
+  }
+
   .top-center-stack {
     gap: 6px;
+  }
+
+  .mission-guide-pill {
+    min-height: 31px;
+    padding: 2px 4px 2px 8px;
+    gap: 3px;
+    max-width: min(94vw, 390px);
+  }
+
+  .mission-guide-icon {
+    font-size: 13px;
+  }
+
+  .mission-guide-title {
+    font-size: 11.5px;
+  }
+
+  .mission-guide-progress {
+    font-size: 10px;
+    padding: 1px 5px;
+  }
+
+  .mission-guide-dist {
+    font-size: 11px;
+  }
+
+  .mission-open-btn {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .mission-collapse-btn {
+    width: 21px;
+    height: 21px;
+    font-size: 11px;
+  }
+
+  .guide-modal-card {
+    padding: 15px 14px;
+    max-height: 82vh;
+  }
+
+  .guide-tab-btn {
+    font-size: 12px;
+    padding: 7px 6px;
+    gap: 4px;
+  }
+
+  .guide-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+    padding: 10px 11px;
+  }
+
+  .guide-card-actions {
+    flex-direction: row;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .guide-action-btn {
+    padding: 6px 12px;
   }
 
   .location-banner {
@@ -1535,6 +1910,7 @@ body,
   }
 
   .controls-layer {
+    bottom: max(16px, env(safe-area-inset-bottom));
     flex-wrap: wrap;
     row-gap: 8px;
   }
@@ -1571,7 +1947,7 @@ body,
 
   .debug-perf-hud {
     top: auto;
-    bottom: max(188px, calc(env(safe-area-inset-bottom) + 188px));
+    bottom: max(248px, calc(env(safe-area-inset-bottom) + 248px));
     left: max(10px, env(safe-area-inset-left));
     font-size: 9.5px;
     padding: 5px 8px;
@@ -1582,17 +1958,22 @@ body,
 }
 
 @media (max-width: 420px) {
+  .hud-status-pills {
+    gap: 3px;
+  }
+
   .pill-btn,
   .status-pill {
     height: 28px;
-    padding: 0 6px;
-    font-size: 11px;
+    padding: 0 5px;
+    font-size: 10.5px;
+    gap: 2px;
   }
 
   .icon-btn {
-    width: 28px;
-    height: 28px;
-    font-size: 12.5px;
+    width: 27px;
+    height: 27px;
+    font-size: 12px;
   }
 }
 

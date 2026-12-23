@@ -100,9 +100,10 @@
           <header class="hud-top">
             <div class="hud-top-left">
               <div class="hud-status-pills">
-                <button id="landmarks-btn" class="pill-btn" type="button" title="查看雪夜打卡点">
+                <button id="landmarks-btn" class="pill-btn" type="button" title="查看雪夜任务与地标手册">
                   <span class="pill-icon">✨</span>
-                  <span id="landmark-progress">0 / 5</span>
+                  <span class="pill-label">任务</span>
+                  <span id="landmark-progress">0/6</span>
                 </button>
                 <div id="clock-pill" class="status-pill clock-pill" title="圣诞夜零点倒计时">
                   <span id="clock-icon">🕰️</span>
@@ -113,7 +114,7 @@
                   <span id="gift-progress">0/4</span>
                 </div>
               </div>
-              <div class="compass-bar" aria-label="方位罗盘">
+              <div id="compass-bar" class="compass-bar" aria-label="方位罗盘">
                 <div id="compass-track" class="compass-track"></div>
                 <div class="compass-needle"></div>
               </div>
@@ -146,8 +147,54 @@
             </div>
           </header>
 
-          <!-- 顶部居中垂直弹性栈：地点横幅 → 互动按钮 → 轻量 Toast（零重叠） -->
+          <!-- 顶部居中垂直弹性栈：任务指引胶囊 → 地点横幅 → 互动按钮 → 轻量 Toast（零重叠） -->
           <div id="top-center-stack" class="top-center-stack">
+            <div
+              id="mission-guide-pill"
+              class="mission-guide-pill hidden"
+              role="region"
+              aria-label="当前任务指引"
+            >
+              <button
+                id="mission-guide-main"
+                class="mission-guide-main"
+                type="button"
+                title="查看当前雪夜任务详情"
+              >
+                <span id="mission-guide-icon" class="mission-guide-icon">🧸</span>
+                <span id="mission-guide-title" class="mission-guide-title">拆开圣诞树下的姜饼人礼盒</span>
+                <span id="mission-guide-progress" class="mission-guide-progress hidden"></span>
+                <span id="mission-guide-dist" class="mission-guide-dist">· 14m</span>
+              </button>
+              <button
+                id="mission-unpin-btn"
+                class="mission-unpin-btn hidden"
+                type="button"
+                title="取消手动指引，恢复自动指引"
+                aria-label="取消固定指引"
+              >
+                ×
+              </button>
+              <button
+                id="mission-open-btn"
+                class="mission-open-btn"
+                type="button"
+                title="打开雪夜任务与地标手册"
+              >
+                任务 ▸
+              </button>
+              <button
+                id="mission-collapse-btn"
+                class="mission-collapse-btn"
+                type="button"
+                title="收起任务指引"
+                aria-label="收起任务指引"
+                aria-expanded="true"
+              >
+                −
+              </button>
+            </div>
+
             <div id="location-banner" class="location-banner hidden">
               <div id="location-title" class="location-title"></div>
               <div id="location-sub" class="location-sub"></div>
@@ -293,17 +340,42 @@
       <!-- ?debug=1 真机性能监控条 -->
       <div id="debug-perf-hud" class="debug-perf-hud hidden" aria-label="实时性能统计"></div>
 
-      <!-- 打卡清单弹窗 -->
+      <!-- 雪夜任务与地标手册弹窗 -->
       <div id="landmarks-modal" class="modal-backdrop hidden">
-        <div class="modal-card">
+        <div class="modal-card guide-modal-card">
           <div class="modal-header">
-            <h2>✨ 圣诞雪夜打卡手册</h2>
+            <h2>✨ 雪夜任务与地标手册</h2>
             <button id="close-landmarks" class="close-x" type="button" aria-label="关闭">✕</button>
           </div>
-          <p class="modal-desc">
-            点亮全部 5 处雪夜地标，将触发整座山谷的盛大圣诞烟花秀与极光演出。点击任意地点可设为罗盘优先指引。
+          <div id="guide-modal-tabs" class="guide-modal-tabs" role="tablist" aria-label="手册分类">
+            <button
+              id="tab-quests"
+              class="guide-tab-btn active"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              data-tab="quests"
+            >
+              <span>🎄 圣诞夜任务</span>
+              <span id="tab-quests-count" class="guide-tab-count">0/6</span>
+            </button>
+            <button
+              id="tab-landmarks"
+              class="guide-tab-btn"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              data-tab="landmarks"
+            >
+              <span>🗺️ 5 处雪夜地标</span>
+              <span id="tab-landmarks-count" class="guide-tab-count">0/5</span>
+            </button>
+          </div>
+          <p id="guide-modal-desc" class="modal-desc guide-modal-desc">
+            跟随温柔的雪夜指引完成圣诞奇遇：点击「🧭 指引」锁定顶部罗盘方向，或点「🚗 前往」直达目标附近。
           </p>
-          <div id="landmarks-list" class="landmarks-list"></div>
+          <div id="quests-list" class="guide-list" role="tabpanel" aria-labelledby="tab-quests"></div>
+          <div id="landmarks-list" class="guide-list hidden" role="tabpanel" aria-labelledby="tab-landmarks"></div>
         </div>
       </div>
 
@@ -441,26 +513,6 @@
             </button>
             <button id="retake-postcard-btn" class="secondary-btn" type="button">
               继续逛风景
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 拆开神秘圣诞礼物：Jellycat 姜饼人玩偶庆祝弹窗 -->
-      <div id="gingerbread-modal" class="modal-backdrop hidden">
-        <div class="modal-card compact gingerbread-card">
-          <button id="close-gingerbread" class="close-x gingerbread-close" type="button" aria-label="关闭">✕</button>
-          <div class="gingerbread-icon">🎁🧸🎀</div>
-          <h2 class="gingerbread-title">🎁 圣诞惊喜拆开啦！</h2>
-          <p class="modal-desc gingerbread-subtitle">
-            一只软绵绵、系着红蝴蝶结的 Jellycat 姜饼人玩偶从礼盒里跳了出来，正在圣诞树下向你招手——并且也在法拉利中控台为你安放了一只迷你同款，陪你雪夜兜风！
-          </p>
-          <div class="postcard-actions">
-            <button id="gingerbread-photo-btn" class="primary-btn small" type="button">
-              📸 和姜饼人合影
-            </button>
-            <button id="gingerbread-continue-btn" class="secondary-btn" type="button">
-              ✨ 继续逛圣诞夜
             </button>
           </div>
         </div>

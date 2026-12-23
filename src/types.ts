@@ -36,16 +36,42 @@ export interface ActivityPrompt {
 
 export interface DebugPerfStats {
   fps: number;
+  minFps?: number;
   avgFrameMs: number;
   sampleCount?: number;
   calls: number;
   triangles: number;
   geometries: number;
   textures: number;
+  pointLightCount?: number;
   pixelRatio: number;
   msaaSamples: number;
   gtaoEnabled: boolean;
   quality: QualityMode;
+}
+
+export interface ActiveQuestGuide {
+  id: string;
+  icon: string;
+  title: string;
+  subtitle: string;
+  targetX: number;
+  targetZ: number;
+  distanceM: number;
+  progressText?: string;
+  kind: 'surprise' | 'gift' | 'house' | 'tree' | 'campfire' | 'landmark' | 'midnight';
+}
+
+export interface QuestChecklistItem {
+  id: string;
+  icon: string;
+  title: string;
+  subtitle: string;
+  done: boolean;
+  progressText: string;
+  targetX?: number;
+  targetZ?: number;
+  isPrimary?: boolean;
 }
 
 export interface LandmarkDef {
@@ -107,5 +133,8 @@ export interface HudSnapshot {
   snowmenCount: number;
   gingerbreadUnboxed: boolean;
   activePrompt: ActivityPrompt | null;
+  activeGuide: ActiveQuestGuide | null;
+  quests: QuestChecklistItem[];
+  pinnedTargetId: string | null;
   debugStats: DebugPerfStats | null;
 }

@@ -42,6 +42,15 @@ const clockTextEl = $<HTMLSpanElement>('clock-text');
 const giftPillEl = $<HTMLDivElement>('gift-pill');
 const giftProgressEl = $<HTMLSpanElement>('gift-progress');
 const compassTrackEl = $<HTMLDivElement>('compass-track');
+const missionGuidePillEl = $<HTMLDivElement>('mission-guide-pill');
+const missionGuideMainEl = $<HTMLButtonElement>('mission-guide-main');
+const missionGuideIconEl = $<HTMLSpanElement>('mission-guide-icon');
+const missionGuideTitleEl = $<HTMLSpanElement>('mission-guide-title');
+const missionGuideProgressEl = $<HTMLSpanElement>('mission-guide-progress');
+const missionGuideDistEl = $<HTMLSpanElement>('mission-guide-dist');
+const missionUnpinBtn = $<HTMLButtonElement>('mission-unpin-btn');
+const missionOpenBtn = $<HTMLButtonElement>('mission-open-btn');
+const missionCollapseBtn = $<HTMLButtonElement>('mission-collapse-btn');
 const locationBannerEl = $<HTMLDivElement>('location-banner');
 const locationTitleEl = $<HTMLDivElement>('location-title');
 const locationSubEl = $<HTMLDivElement>('location-sub');
@@ -100,6 +109,13 @@ const debugPerfHudEl = $<HTMLDivElement>('debug-perf-hud');
 const landmarksBtn = $<HTMLButtonElement>('landmarks-btn');
 const landmarksModal = $<HTMLDivElement>('landmarks-modal');
 const closeLandmarksBtn = $<HTMLButtonElement>('close-landmarks');
+const guideModalTabsEl = $<HTMLDivElement>('guide-modal-tabs');
+const tabQuestsBtn = $<HTMLButtonElement>('tab-quests');
+const tabLandmarksBtn = $<HTMLButtonElement>('tab-landmarks');
+const tabQuestsCountEl = $<HTMLSpanElement>('tab-quests-count');
+const tabLandmarksCountEl = $<HTMLSpanElement>('tab-landmarks-count');
+const guideModalDescEl = $<HTMLParagraphElement>('guide-modal-desc');
+const questsListEl = $<HTMLDivElement>('quests-list');
 const landmarksListEl = $<HTMLDivElement>('landmarks-list');
 
 const settingsModal = $<HTMLDivElement>('settings-modal');
@@ -130,18 +146,12 @@ const finalePostcardBtn = $<HTMLButtonElement>('finale-postcard-btn');
 const finaleShareBtn = $<HTMLButtonElement>('finale-share-btn');
 const closeFinaleBtn = $<HTMLButtonElement>('close-finale');
 
-const gingerbreadModal = $<HTMLDivElement>('gingerbread-modal');
-const closeGingerbreadBtn = $<HTMLButtonElement>('close-gingerbread');
-const gingerbreadPhotoBtn = $<HTMLButtonElement>('gingerbread-photo-btn');
-const gingerbreadContinueBtn = $<HTMLButtonElement>('gingerbread-continue-btn');
-
 const ALL_MODALS = [
   landmarksModal,
   settingsModal,
   shareModal,
   postcardModal,
   finaleModal,
-  gingerbreadModal,
 ];
 
 // 读取本地保存的昵称
@@ -200,7 +210,7 @@ const joyState = {
 };
 let touchSprintOn = false;
 let latestHud: HudSnapshot | null = null;
-let gingerbreadModalShown = false;
+let missionGuideCollapsed = false;
 
 const engine = new ChristmasNightEngine(sceneCanvas, windshieldOverlay, {
   onHudUpdate: (hud) => renderHud(hud),
@@ -213,15 +223,6 @@ const engine = new ChristmasNightEngine(sceneCanvas, windshieldOverlay, {
     }
   },
   onToast: (msg) => showToast(msg),
-  onGingerbreadUnboxed: () => {
-    if (gingerbreadModalShown) return;
-    gingerbreadModalShown = true;
-    window.setTimeout(() => {
-      if (!latestHud?.photoMode) {
-        gingerbreadModal.classList.remove('hidden');
-      }
-    }, 1000);
-  },
 });
 
 if (initialShareBlessing) {
@@ -294,15 +295,32 @@ function renderHud(hud: HudSnapshot): void {
     const s = hud.debugStats;
     debugPerfHudEl.classList.remove('hidden', 'fps-good', 'fps-warn', 'fps-low');
     debugPerfHudEl.classList.add(s.fps >= 45 ? 'fps-good' : s.fps >= 25 ? 'fps-warn' : 'fps-low');
-    const trisLabel = s.triangles >= 1000 ? `${(s.triangles / 1000).toFixed(1)}k` : String(s.triangles);
+    const trisLabel =
+      s.triangles >= 100000
+        ? `${Math.round(s.triangles / 1000)}k`
+        : s.triangles >= 1000
+          ? `${(s.triangles / 1000).toFixed(1)}k`
+          : String(s.triangles);
+    const minFpsVal =
+      typeof s.minFps === 'number' && s.minFps > 0 ? Math.round(s.minFps) : Math.round(s.fps);
+    const lightsVal = typeof s.pointLightCount === 'number' ? s.pointLightCount : '--';
+    const qualityLabel = s.quality === 'cinematic' ? 'Cinematic' : 'Smooth';
     debugPerfHudEl.textContent =
-      `FPS ${s.fps} | ${s.avgFrameMs.toFixed(1)}ms | Calls ${s.calls} | Tris ${trisLabel}\n` +
-      `DPR ${s.pixelRatio.toFixed(2)} | MSAA ${s.msaaSamples}x | GTAO ${s.gtaoEnabled ? 'ON' : 'OFF'} | ${s.quality === 'cinematic' ? 'CIN' : 'SMH'}`;
+      `FPS ${Math.round(s.fps)} (min ${minFpsVal}) · ${s.avgFrameMs.toFixed(1)}ms · Calls ${s.calls}\n` +
+      `Tris ${trisLabel} · Lights ${lightsVal} · DPR ${s.pixelRatio.toFixed(2)} · ${qualityLabel}`;
   } else {
     debugPerfHudEl.classList.add('hidden');
   }
 
-  landmarkProgressEl.textContent = `${hud.discoveredCount} / ${hud.totalLandmarks}`;
+  if (hud.quests && hud.quests.length > 0) {
+    const completedQuests = hud.quests.filter((q) => q.done).length;
+    landmarkProgressEl.textContent = `${completedQuests}/${hud.quests.length}`;
+  } else {
+    landmarkProgressEl.textContent = `${hud.discoveredCount}/${hud.totalLandmarks}`;
+  }
+
+  // 当前任务指引胶囊（位于 #top-center-stack 首项，零重叠）
+  renderMissionGuidePill(hud);
 
   // 零点倒计时与跨年时钟徽章
   if (hud.midnightTriggered) {
@@ -394,7 +412,43 @@ function renderHud(hud: HudSnapshot): void {
     interactWrapEl.classList.add('hidden');
   }
 
-  renderCompass(hud);
+  updateCompass(hud);
+}
+
+function renderMissionGuidePill(hud: HudSnapshot): void {
+  const guide = hud.activeGuide;
+  if (!guide || hud.photoMode) {
+    missionGuidePillEl.classList.add('hidden');
+    return;
+  }
+
+  missionGuidePillEl.classList.remove('hidden');
+  missionGuideIconEl.textContent = guide.icon;
+  missionGuideTitleEl.textContent = guide.title;
+  missionGuideMainEl.title = guide.subtitle;
+  missionGuidePillEl.title = guide.subtitle;
+
+  if (guide.progressText) {
+    missionGuideProgressEl.textContent = guide.progressText;
+    missionGuideProgressEl.classList.remove('hidden');
+  } else {
+    missionGuideProgressEl.classList.add('hidden');
+  }
+
+  const distM = Math.max(0, Math.round(guide.distanceM));
+  missionGuideDistEl.textContent = `· ${distM}m`;
+
+  missionGuidePillEl.classList.toggle('is-onboarding', guide.kind === 'surprise');
+
+  const isPinned = hud.pinnedTargetId !== null;
+  missionGuidePillEl.classList.toggle('is-pinned', isPinned);
+  missionUnpinBtn.classList.toggle('hidden', !isPinned);
+
+  missionGuidePillEl.classList.toggle('is-collapsed', missionGuideCollapsed);
+  missionCollapseBtn.textContent = missionGuideCollapsed ? `📌 ${guide.icon}` : '−';
+  missionCollapseBtn.title = missionGuideCollapsed ? '展开任务指引' : '收起任务指引';
+  missionCollapseBtn.setAttribute('aria-label', missionGuideCollapsed ? '展开任务指引' : '收起任务指引');
+  missionCollapseBtn.setAttribute('aria-expanded', missionGuideCollapsed ? 'false' : 'true');
 }
 
 function normalizeAngle(rad: number): number {
@@ -404,13 +458,46 @@ function normalizeAngle(rad: number): number {
   return a;
 }
 
-function renderCompass(hud: HudSnapshot): void {
+function updateCompass(hud: HudSnapshot): void {
   const halfSpan = Math.PI * 0.56; // 罗盘可视视场角约 200 度
+  const guideFov = (75 * Math.PI) / 180; // 当前任务指引居中显示阈值 ±75°
   const fragments: string[] = [];
   const placedPcts: number[] = [];
+  const minGapPct = window.innerWidth <= 720 ? 22 : 18;
 
-  // 1) 优先排列 5 处打卡点：已钉选 > 未点亮 > 距离最近，并按最小横向间隔防重叠
+  // 0) 当前激活任务指引标记（最高优先级）
+  const guide = hud.activeGuide;
+  const activeGuideLandmarkId = guide && guide.kind === 'landmark' ? guide.id : null;
+  if (guide) {
+    const gdx = guide.targetX - hud.playerX;
+    const gdz = guide.targetZ - hud.playerZ;
+    const gDist = Math.max(0, Math.round(guide.distanceM ?? Math.hypot(gdx, gdz)));
+    const gBearing = Math.atan2(gdx, -gdz);
+    const gDiff = normalizeAngle(gBearing - hud.headingRad);
+    const onboardCls = guide.kind === 'surprise' ? ' is-onboarding' : '';
+
+    if (Math.abs(gDiff) <= guideFov) {
+      const pct = Math.max(14, Math.min(86, 50 + (gDiff / halfSpan) * 44));
+      placedPcts.push(pct);
+      fragments.push(
+        `<span class="compass-mark active-quest-pin${onboardCls}" style="left:${pct.toFixed(1)}%">${guide.icon} ${gDist}m</span>`,
+      );
+    } else if (gDiff < 0) {
+      placedPcts.push(9);
+      fragments.push(
+        `<span class="compass-mark active-quest-pin edge-left${onboardCls}">◀ ${guide.icon}</span>`,
+      );
+    } else {
+      placedPcts.push(91);
+      fragments.push(
+        `<span class="compass-mark active-quest-pin edge-right${onboardCls}">${guide.icon} ▶</span>`,
+      );
+    }
+  }
+
+  // 1) 5 处雪夜地标：已钉选 > 未点亮 > 距离最近，并按最小横向间隔防重叠
   const candidates = engine.landmarks
+    .filter((lm) => lm.id !== activeGuideLandmarkId)
     .map((lm) => {
       const dx = lm.x - hud.playerX;
       const dz = lm.z - hud.playerZ;
@@ -418,26 +505,23 @@ function renderCompass(hud: HudSnapshot): void {
       const bearing = Math.atan2(dx, -dz);
       const diff = normalizeAngle(bearing - hud.headingRad);
       const pct = 50 + (diff / halfSpan) * 44;
-      const priority =
-        (engine.pinnedLandmarkId === lm.id ? 1000 : 0) +
-        (lm.discovered ? 0 : 400) -
-        dist;
-      return { lm, dist, diff, pct, priority };
+      const isPinned = hud.pinnedTargetId === lm.id;
+      const priority = (isPinned ? 1000 : 0) + (lm.discovered ? 0 : 400) - dist;
+      return { lm, dist, diff, pct, isPinned, priority };
     })
     .filter((item) => Math.abs(item.diff) <= halfSpan)
     .sort((a, b) => b.priority - a.priority);
 
-  const minGapPct = window.innerWidth <= 720 ? 22 : 18;
   for (const item of candidates) {
     if (placedPcts.some((p) => Math.abs(p - item.pct) < minGapPct)) continue;
     placedPcts.push(item.pct);
-    const cls = `compass-mark landmark${item.lm.discovered ? ' done' : ''}${engine.pinnedLandmarkId === item.lm.id ? ' pinned' : ''}`;
+    const cls = `compass-mark landmark${item.lm.discovered ? ' done' : ''}${item.isPinned ? ' pinned' : ''}`;
     fragments.push(
       `<span class="${cls}" style="left:${item.pct.toFixed(1)}%">${item.lm.icon}${item.dist}m</span>`,
     );
   }
 
-  // 2) 四个主方位（仅在不与地标重叠时显示）
+  // 2) 四个主方位（仅在不与任务/地标重叠时显示）
   const cardinals: [string, number][] = [
     ['N', 0],
     ['E', Math.PI * 0.5],
@@ -456,38 +540,158 @@ function renderCompass(hud: HudSnapshot): void {
   compassTrackEl.innerHTML = fragments.join('');
 }
 
-// ===== 打卡手册列表 =====
-function renderLandmarksModal(): void {
-  const pos = engine.getCurrentPlayerPos();
-  landmarksListEl.innerHTML = '';
+// ===== 雪夜任务与地标手册弹窗 =====
+function setActiveGuideTab(tab: 'quests' | 'landmarks'): void {
+  const isQuests = tab === 'quests';
+  tabQuestsBtn.classList.toggle('active', isQuests);
+  tabQuestsBtn.setAttribute('aria-selected', isQuests ? 'true' : 'false');
+  tabLandmarksBtn.classList.toggle('active', !isQuests);
+  tabLandmarksBtn.setAttribute('aria-selected', isQuests ? 'false' : 'true');
 
+  questsListEl.classList.toggle('hidden', !isQuests);
+  landmarksListEl.classList.toggle('hidden', isQuests);
+
+  guideModalDescEl.textContent = isQuests
+    ? '跟随温柔的雪夜指引完成圣诞奇遇：点「🧭 指引」锁定顶部罗盘方向，或点「🚗 前往」直达目标附近。'
+    : '点亮全部 5 处雪夜地标，将触发整座山谷的盛大圣诞烟花秀与极光演出。支持罗盘指引或一键前往。';
+}
+
+function renderGuideModal(): void {
+  const snap = engine.getHudSnapshot();
+  const pos = engine.getCurrentPlayerPos();
+  const quests = snap.quests ?? [];
+  const doneQuests = quests.filter((q) => q.done).length;
+
+  tabQuestsCountEl.textContent = `${doneQuests}/${quests.length}`;
+  tabLandmarksCountEl.textContent = `${snap.discoveredCount}/${snap.totalLandmarks}`;
+
+  // Tab 1: 圣诞夜任务列表
+  questsListEl.innerHTML = '';
+  for (const q of quests) {
+    const isPinned = snap.pinnedTargetId === q.id;
+    const hasCoords = q.targetX != null && q.targetZ != null;
+    const distSuffix =
+      hasCoords && !q.done
+        ? ` · 距你 ${Math.max(0, Math.round(Math.hypot(q.targetX! - pos.x, q.targetZ! - pos.z)))}m`
+        : '';
+
+    const card = document.createElement('div');
+    card.className = `guide-card${q.done ? ' is-done' : ''}${q.isPrimary && !q.done ? ' is-primary' : ''}${isPinned ? ' is-pinned' : ''}`;
+
+    const meta = document.createElement('div');
+    meta.className = 'guide-card-meta';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'guide-card-top';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'guide-card-title';
+    titleEl.textContent = `${q.icon} ${q.title}`;
+
+    const badgeEl = document.createElement('span');
+    badgeEl.className = `guide-status-badge ${q.done ? 'done' : 'pending'}`;
+    badgeEl.textContent = q.done ? '✓ 已完成' : q.progressText;
+
+    topRow.append(titleEl, badgeEl);
+
+    const subEl = document.createElement('div');
+    subEl.className = 'guide-card-sub';
+    subEl.textContent = `${q.subtitle}${distSuffix}`;
+
+    meta.append(topRow, subEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'guide-card-actions';
+
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = `guide-action-btn${isPinned ? ' is-pinned' : ''}`;
+    pinBtn.textContent = isPinned ? '🧭 指引中' : '🧭 指引';
+    pinBtn.addEventListener('click', () => {
+      engine.setPinnedTarget(q.id);
+      landmarksModal.classList.add('hidden');
+    });
+    actions.appendChild(pinBtn);
+
+    if (hasCoords) {
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = 'guide-action-btn go-btn';
+      goBtn.textContent = '🚗 前往';
+      goBtn.addEventListener('click', () => {
+        engine.teleportToPoint(q.targetX!, q.targetZ!, q.title);
+        landmarksModal.classList.add('hidden');
+      });
+      actions.appendChild(goBtn);
+    }
+
+    card.append(meta, actions);
+    questsListEl.appendChild(card);
+  }
+
+  // Tab 2: 5 处雪夜地标列表
+  landmarksListEl.innerHTML = '';
   for (const lm of engine.landmarks) {
     const dist = Math.round(Math.hypot(lm.x - pos.x, lm.z - pos.z));
-    const row = document.createElement('div');
-    row.className = `landmark-item${lm.discovered ? ' discovered' : ''}${engine.pinnedLandmarkId === lm.id ? ' pinned' : ''}`;
-    row.innerHTML = `
-      <div class="landmark-meta">
-        <div class="landmark-name">${lm.icon} ${lm.name}</div>
-        <div class="landmark-sub">${lm.discovered ? lm.blessing : lm.subtitle}${lm.walkPreferred ? '（推荐下车步行）' : ''}</div>
-      </div>
-      <div class="landmark-actions">
-        <button type="button" class="landmark-action-btn pin-btn">${lm.discovered ? '已点亮 ✓' : `${dist}m · 指引`}</button>
-        <button type="button" class="landmark-action-btn go-btn" data-go-landmark="${lm.id}">🚗 直达</button>
-      </div>
-    `;
-    const pinBtn = row.querySelector('.pin-btn') as HTMLButtonElement;
-    const goBtn = row.querySelector('.go-btn') as HTMLButtonElement;
+    const isPinned = snap.pinnedTargetId === lm.id;
 
+    const card = document.createElement('div');
+    card.className = `guide-card${lm.discovered ? ' is-done' : ''}${isPinned ? ' is-pinned' : ''}`;
+
+    const meta = document.createElement('div');
+    meta.className = 'guide-card-meta';
+
+    const topRow = document.createElement('div');
+    topRow.className = 'guide-card-top';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'guide-card-title';
+    titleEl.textContent = `${lm.icon} ${lm.name}`;
+
+    const badgeEl = document.createElement('span');
+    badgeEl.className = `guide-status-badge ${lm.discovered ? 'done' : 'pending'}`;
+    badgeEl.textContent = lm.discovered ? '✓ 已点亮' : `${dist}m`;
+
+    topRow.append(titleEl, badgeEl);
+
+    const subEl = document.createElement('div');
+    subEl.className = 'guide-card-sub';
+    subEl.textContent = `${lm.discovered ? lm.blessing : lm.subtitle}${lm.walkPreferred ? '（推荐下车步行）' : ''}`;
+
+    meta.append(topRow, subEl);
+
+    const actions = document.createElement('div');
+    actions.className = 'guide-card-actions';
+
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = `guide-action-btn${isPinned ? ' is-pinned' : ''}`;
+    pinBtn.textContent = isPinned ? '🧭 指引中' : '🧭 指引';
     pinBtn.addEventListener('click', () => {
-      engine.pinLandmark(lm.id);
+      engine.setPinnedTarget(lm.id);
       landmarksModal.classList.add('hidden');
     });
+
+    const goBtn = document.createElement('button');
+    goBtn.type = 'button';
+    goBtn.className = 'guide-action-btn go-btn';
+    goBtn.dataset.goLandmark = lm.id;
+    goBtn.textContent = '🚗 前往';
     goBtn.addEventListener('click', () => {
-      engine.fastTravelToLandmark(lm.id);
+      engine.teleportToLandmark(lm.id);
       landmarksModal.classList.add('hidden');
     });
-    landmarksListEl.appendChild(row);
+
+    actions.append(pinBtn, goBtn);
+    card.append(meta, actions);
+    landmarksListEl.appendChild(card);
   }
+}
+
+function openGuideModal(tab: 'quests' | 'landmarks' = 'quests'): void {
+  setActiveGuideTab(tab);
+  renderGuideModal();
+  landmarksModal.classList.remove('hidden');
 }
 
 // ===== 专属祝福分享弹窗 =====
@@ -817,10 +1021,32 @@ photoZoomInBtn.addEventListener('click', () => engine.adjustPhotoZoom(-1));
 photoShutterBtn.addEventListener('click', () => void captureLivePostcard(true));
 photoExitBtn.addEventListener('click', () => engine.exitPhotoMode());
 
-landmarksBtn.addEventListener('click', () => {
-  renderLandmarksModal();
-  landmarksModal.classList.remove('hidden');
+landmarksBtn.addEventListener('click', () => openGuideModal('quests'));
+missionGuideMainEl.addEventListener('click', () => openGuideModal('quests'));
+missionOpenBtn.addEventListener('click', () => openGuideModal('quests'));
+missionUnpinBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  engine.setPinnedTarget(null);
 });
+missionCollapseBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  missionGuideCollapsed = !missionGuideCollapsed;
+  if (latestHud) {
+    renderMissionGuidePill(latestHud);
+  } else {
+    missionGuidePillEl.classList.toggle('is-collapsed', missionGuideCollapsed);
+  }
+});
+
+guideModalTabsEl.addEventListener('click', (e) => {
+  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-tab]');
+  if (!btn) return;
+  const tab = btn.dataset.tab;
+  if (tab === 'quests' || tab === 'landmarks') {
+    setActiveGuideTab(tab);
+  }
+});
+
 closeLandmarksBtn.addEventListener('click', () => landmarksModal.classList.add('hidden'));
 
 settingsBtn.addEventListener('click', () => {
@@ -897,14 +1123,6 @@ finalePostcardBtn.addEventListener('click', () => {
 finaleShareBtn.addEventListener('click', () => {
   finaleModal.classList.add('hidden');
   openShareModal();
-});
-
-closeGingerbreadBtn.addEventListener('click', () => gingerbreadModal.classList.add('hidden'));
-gingerbreadContinueBtn.addEventListener('click', () => gingerbreadModal.classList.add('hidden'));
-gingerbreadPhotoBtn.addEventListener('click', () => {
-  gingerbreadModal.classList.add('hidden');
-  resetTouchControls();
-  engine.enterPhotoModeAtGingerbread();
 });
 
 // 点击遮罩空白关闭弹窗
