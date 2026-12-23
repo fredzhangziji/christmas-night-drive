@@ -27,9 +27,6 @@
       <!-- 挡风玻璃霜雪屏幕空间叠加层（仅车内视角生效） -->
       <canvas id="windshield-overlay" aria-hidden="true"></canvas>
 
-      <!-- 快门闪光反馈层 -->
-      <div id="shutter-flash" class="shutter-flash hidden" aria-hidden="true"></div>
-
       <!-- 程序化电影世界启动加载屏（实时渲染构建进度提示） -->
       <div id="loading-overlay" class="overlay-screen loading-screen">
         <div class="loading-card">
@@ -68,19 +65,8 @@
             <span>🚗 第一视角驾驶舱</span>
             <span>🎁 派送圣诞礼物</span>
             <span>⛄ 雪地堆雪人</span>
-            <span>📸 滤镜拍照明信片</span>
+            <span>🛷 驯鹿雪橇极光</span>
           </div>
-
-          <label class="nickname-field">
-            <span>明信片署名（选填）</span>
-            <input
-              id="nickname-input"
-              type="text"
-              maxlength="14"
-              placeholder="例如：阿远 / 晚风"
-              autocomplete="off"
-            />
-          </label>
 
           <button id="start-btn" class="primary-btn" type="button">
             <span class="btn-glow"></span>
@@ -136,10 +122,6 @@
               <button id="firework-btn" class="icon-btn" type="button" title="放烟花 (F)">
                 <span>🎇</span>
                 <span class="icon-label">烟花</span>
-              </button>
-              <button id="postcard-btn" class="icon-btn" type="button" title="进入实时拍照模式 (P)">
-                <span>📸</span>
-                <span class="icon-label">拍照</span>
               </button>
               <button id="share-btn" class="icon-btn share-accent-btn" type="button" title="定制专属祝福链接送好友">
                 <span>💌</span>
@@ -306,42 +288,7 @@
 
         <!-- 桌面键盘快捷提示 -->
         <div id="desktop-hint" class="desktop-hint">
-          WASD 驾驶/散步 · 拖拽环顾 · Space 互动 · E 上下车 · B 堆雪人 · G 雪球 · F 烟花 · P 拍照
-        </div>
-      </div>
-
-      <!-- 实时拍照模式纯净取景器 UI -->
-      <div id="photo-mode-ui" class="photo-mode-ui hidden" aria-label="实时拍照模式">
-        <div class="photo-viewfinder-frame" aria-hidden="true">
-          <span class="vf-corner tl"></span>
-          <span class="vf-corner tr"></span>
-          <span class="vf-corner bl"></span>
-          <span class="vf-corner br"></span>
-        </div>
-
-        <div class="photo-top-bar">
-          <span class="photo-mode-badge">📸 实景取景器 · 拖拽环绕构图 · 滚轮缩放</span>
-          <button id="photo-exit-btn" class="photo-exit-btn" type="button">✕ 退出拍照</button>
-        </div>
-
-        <div class="photo-bottom-bar">
-          <div id="photo-filter-chips" class="photo-filter-chips" role="radiogroup" aria-label="实时滤镜">
-            <button data-filter="none" class="filter-chip active" type="button">原色</button>
-            <button data-filter="warm_film" class="filter-chip" type="button">暖胶片</button>
-            <button data-filter="nordic_cold" class="filter-chip" type="button">北欧冷蓝</button>
-            <button data-filter="vintage_gold" class="filter-chip" type="button">复古金</button>
-          </div>
-
-          <div class="photo-controls-row">
-            <div class="photo-zoom-group" aria-label="镜头缩放">
-              <button id="photo-zoom-out" class="photo-zoom-btn" type="button" aria-label="拉远镜头">−</button>
-              <span class="photo-zoom-label">变焦</span>
-              <button id="photo-zoom-in" class="photo-zoom-btn" type="button" aria-label="拉近镜头">+</button>
-            </div>
-            <button id="photo-shutter-btn" class="photo-shutter-btn" type="button">
-              📸 拍摄生成明信片
-            </button>
-          </div>
+          WASD 驾驶/散步 · 拖拽环顾 · Space 互动 · E 上下车 · B 堆雪人 · G 雪球 · F 烟花
         </div>
       </div>
 
@@ -397,7 +344,7 @@
           <div class="setting-row">
             <div>
               <div class="setting-name">画质模式</div>
-              <div class="setting-sub">微信中低端手机建议选「流畅」省电稳帧</div>
+              <div class="setting-sub">流畅：省电满帧 · 电影：更细腻光影与胶片暗角氛围</div>
             </div>
             <div class="segmented" id="quality-segmented">
               <button data-quality="smooth" type="button">流畅</button>
@@ -436,7 +383,7 @@
           </div>
           <div class="controls-guide">
             <div><strong>手机操控：</strong>开车点左右转向+油门，中上部划屏看窗外；下车用左下摇杆散步、右下按钮堆雪人/雪天使/丢雪球，右侧划屏转头。</div>
-            <div><strong>电脑操控：</strong>WASD/方向键移动，鼠标拖拽环顾，Space/Enter 互动，E 上下车，B 堆雪人，G 丢雪球，L 车灯，R 雨刮，V 舱内视角，M 电台，F 烟花，P 拍照模式。</div>
+            <div><strong>电脑操控：</strong>WASD/方向键移动，鼠标拖拽环顾，Space/Enter 互动，E 上下车，B 堆雪人，G 丢雪球，L 车灯，R 雨刮，V 舱内视角，M 电台，F 烟花。</div>
           </div>
         </div>
       </div>
@@ -493,34 +440,9 @@
               />
             </div>
           </div>
-          <div class="postcard-actions">
+          <div class="modal-actions">
             <button id="copy-share-url-btn" class="primary-btn small" type="button">
               📋 复制专属祝福链接
-            </button>
-            <button id="preview-share-postcard-btn" class="secondary-btn share-preview-btn" type="button">
-              ✨ 预览带此祝福的明信片
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 圣诞明信片弹窗 -->
-      <div id="postcard-modal" class="modal-backdrop hidden">
-        <div class="modal-card postcard-modal-card">
-          <div class="modal-header">
-            <h2>📸 圣诞雪夜明信片</h2>
-            <button id="close-postcard" class="close-x" type="button" aria-label="关闭">✕</button>
-          </div>
-          <div class="postcard-preview-wrap">
-            <img id="postcard-img" alt="圣诞雪夜明信片" />
-          </div>
-          <p class="postcard-hint">微信中可长按上方明信片直接保存或转发给好友</p>
-          <div class="postcard-actions">
-            <button id="download-postcard-btn" class="primary-btn small" type="button">
-              ⬇️ 下载高清明信片
-            </button>
-            <button id="retake-postcard-btn" class="secondary-btn" type="button">
-              继续逛风景
             </button>
           </div>
         </div>
@@ -534,11 +456,8 @@
           <p class="modal-desc">
             极光正在雪谷上空盛放，驯鹿雪橇掠过星夜，愿今晚的雪与灯光，温暖你一整年的旅途。
           </p>
-          <div class="postcard-actions">
-            <button id="finale-postcard-btn" class="primary-btn small" type="button">
-              📸 定格此刻明信片
-            </button>
-            <button id="finale-share-btn" class="secondary-btn share-preview-btn" type="button">
+          <div class="modal-actions">
+            <button id="finale-share-btn" class="primary-btn small" type="button">
               💌 送祝福给好友
             </button>
             <button id="close-finale" class="secondary-btn" type="button">

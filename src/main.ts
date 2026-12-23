@@ -1,14 +1,12 @@
 import './style.css';
 import type {
   HudSnapshot,
-  PhotoFilter,
   QualityMode,
   ShareBlessing,
   WorldButtonProjection,
 } from './types';
 import { ChristmasNightEngine } from './game/engine';
 import { RADIO_LABELS } from './audio/soundEngine';
-import { generateChristmasPostcard } from './ui/postcard';
 import {
   buildShareBlessingUrl,
   copyTextToClipboard,
@@ -25,7 +23,6 @@ const $ = <T extends HTMLElement>(id: string): T => {
 
 const sceneCanvas = $<HTMLCanvasElement>('scene-canvas');
 const windshieldOverlay = $<HTMLCanvasElement>('windshield-overlay');
-const shutterFlashEl = $<HTMLDivElement>('shutter-flash');
 
 const loadingOverlay = $<HTMLDivElement>('loading-overlay');
 const loadingBarFill = $<HTMLDivElement>('loading-bar-fill');
@@ -37,7 +34,6 @@ const introBlessingCardEl = $<HTMLDivElement>('intro-blessing-card');
 const introBlessingMainEl = $<HTMLDivElement>('intro-blessing-main');
 const introBlessingFromEl = $<HTMLDivElement>('intro-blessing-from');
 const introTipEl = $<HTMLParagraphElement>('intro-tip');
-const nicknameInput = $<HTMLInputElement>('nickname-input');
 const startBtn = $<HTMLButtonElement>('start-btn');
 
 const hudEl = $<HTMLDivElement>('hud');
@@ -77,7 +73,6 @@ const weatherBtn = $<HTMLButtonElement>('weather-btn');
 const weatherIconEl = $<HTMLSpanElement>('weather-icon');
 const weatherLabelEl = $<HTMLSpanElement>('weather-label');
 const fireworkBtn = $<HTMLButtonElement>('firework-btn');
-const postcardBtn = $<HTMLButtonElement>('postcard-btn');
 const shareBtn = $<HTMLButtonElement>('share-btn');
 const radioBtn = $<HTMLButtonElement>('radio-btn');
 const radioLabelEl = $<HTMLSpanElement>('radio-label');
@@ -104,13 +99,6 @@ const brakeBtn = $<HTMLButtonElement>('brake-btn');
 
 const joystickZone = $<HTMLDivElement>('joystick-zone');
 const joystickKnob = $<HTMLDivElement>('joystick-knob');
-
-const photoModeUi = $<HTMLDivElement>('photo-mode-ui');
-const photoExitBtn = $<HTMLButtonElement>('photo-exit-btn');
-const photoFilterChips = $<HTMLDivElement>('photo-filter-chips');
-const photoZoomOutBtn = $<HTMLButtonElement>('photo-zoom-out');
-const photoZoomInBtn = $<HTMLButtonElement>('photo-zoom-in');
-const photoShutterBtn = $<HTMLButtonElement>('photo-shutter-btn');
 
 const debugPerfHudEl = $<HTMLDivElement>('debug-perf-hud');
 
@@ -141,16 +129,8 @@ const shareMsgInput = $<HTMLInputElement>('share-msg-input');
 const shareFromInput = $<HTMLInputElement>('share-from-input');
 const shareUrlPreview = $<HTMLInputElement>('share-url-preview');
 const copyShareUrlBtn = $<HTMLButtonElement>('copy-share-url-btn');
-const previewSharePostcardBtn = $<HTMLButtonElement>('preview-share-postcard-btn');
-
-const postcardModal = $<HTMLDivElement>('postcard-modal');
-const closePostcardBtn = $<HTMLButtonElement>('close-postcard');
-const postcardImg = $<HTMLImageElement>('postcard-img');
-const downloadPostcardBtn = $<HTMLButtonElement>('download-postcard-btn');
-const retakePostcardBtn = $<HTMLButtonElement>('retake-postcard-btn');
 
 const finaleModal = $<HTMLDivElement>('finale-modal');
-const finalePostcardBtn = $<HTMLButtonElement>('finale-postcard-btn');
 const finaleShareBtn = $<HTMLButtonElement>('finale-share-btn');
 const closeFinaleBtn = $<HTMLButtonElement>('close-finale');
 
@@ -158,13 +138,8 @@ const ALL_MODALS = [
   landmarksModal,
   settingsModal,
   shareModal,
-  postcardModal,
   finaleModal,
 ];
-
-// 读取本地保存的昵称
-const savedNick = localStorage.getItem('xmas_drive_nickname') || '';
-nicknameInput.value = savedNick;
 
 // 解析 URL 中的专属圣诞祝福 (?to=...&msg=...&from=...)
 const initialShareBlessing = parseShareBlessingFromUrl();
@@ -293,7 +268,7 @@ function updateGiftSafeBounds(): void {
 }
 
 function syncInteractPrompt(hud: HudSnapshot | null): void {
-  if (!hud || !hud.activePrompt || hud.photoMode) {
+  if (!hud || !hud.activePrompt) {
     interactWrapEl.classList.add('hidden');
     return;
   }
@@ -313,11 +288,11 @@ function syncInteractPrompt(hud: HudSnapshot | null): void {
 
 function updateWorldGiftButton(proj: WorldButtonProjection | null, immediate = false): void {
   latestGiftOverlay = proj;
-  const modalOrPhoto = isAnyModalOpen() || Boolean(latestHud?.photoMode);
-  const shouldShow = Boolean(proj && proj.visible) && engine.started && !modalOrPhoto;
+  const modalOpen = isAnyModalOpen();
+  const shouldShow = Boolean(proj && proj.visible) && engine.started && !modalOpen;
 
   if (!shouldShow || !proj) {
-    const hideImmediate = immediate || modalOrPhoto || !engine.started;
+    const hideImmediate = immediate || modalOpen || !engine.started;
 
     if (worldGiftShowRaf) {
       cancelAnimationFrame(worldGiftShowRaf);
@@ -502,29 +477,7 @@ if (initialShareBlessing) {
   engine.setShareBlessing(initialShareBlessing);
 }
 
-function resetTouchControls(): void {
-  touchDriveState.gas = false;
-  touchDriveState.brake = false;
-  touchDriveState.left = false;
-  touchDriveState.right = false;
-  joyState.x = 0;
-  joyState.y = 0;
-  joystickKnob.style.transform = 'translate(-50%, -50%)';
-  [steerLeftBtn, steerRightBtn, gasBtn, brakeBtn].forEach((b) => b.classList.remove('pressed'));
-  syncEngineInputs();
-}
-
 function syncEngineInputs(): void {
-  if (latestHud?.photoMode) {
-    engine.input.gas = 0;
-    engine.input.brake = 0;
-    engine.input.steer = 0;
-    engine.input.moveForward = 0;
-    engine.input.moveRight = 0;
-    engine.input.sprint = false;
-    return;
-  }
-
   engine.input.gas = keyState.up || touchDriveState.gas ? 1 : 0;
   engine.input.brake = keyState.down || touchDriveState.brake ? 1 : 0;
   const steerDir =
@@ -539,29 +492,12 @@ function syncEngineInputs(): void {
   engine.input.sprint = keyState.shift || touchSprintOn;
 }
 
-function syncFilterChips(filter: PhotoFilter): void {
-  photoFilterChips.querySelectorAll<HTMLButtonElement>('button[data-filter]').forEach((btn) => {
-    const active = btn.dataset.filter === filter;
-    btn.classList.toggle('active', active);
-    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-  });
-}
-
 // ===== HUD 与罗盘渲染 =====
 function renderHud(hud: HudSnapshot): void {
   latestHud = hud;
 
-  // 实时拍照模式：隐藏常规驾驶/步行 HUD，仅保留纯净取景器
-  if (hud.photoMode) {
-    hudEl.classList.add('hidden');
-    photoModeUi.classList.remove('hidden');
-    syncFilterChips(hud.photoFilter);
-  } else {
-    photoModeUi.classList.add('hidden');
-    if (engine.started) {
-      hudEl.classList.remove('hidden');
-    }
-  }
+  // 同步电影画质零开销 CSS 暗角类
+  document.body.classList.toggle('quality-cinematic', hud.quality === 'cinematic');
 
   // ?debug=1 性能监控条
   if (engine.started && hud.debugStats) {
@@ -627,8 +563,7 @@ function renderHud(hud: HudSnapshot): void {
   walkControlsEl.classList.toggle('hidden', isDrive);
 
   // 步行模式：雪地互动按钮 + 篝火烤火退出按钮
-  const canSnowPlay =
-    !isDrive && hud.surface === 'snow' && !hud.inCabin && !hud.sittingCampfire && !hud.photoMode;
+  const canSnowPlay = !isDrive && hud.surface === 'snow' && !hud.inCabin && !hud.sittingCampfire;
   snowPlayBarEl.classList.toggle('hidden', !canSnowPlay);
   exitCampfireBtn.classList.toggle('hidden', isDrive || !hud.sittingCampfire);
   if (walkActionRowEl) {
@@ -696,7 +631,7 @@ function renderHud(hud: HudSnapshot): void {
 
   updateCompass(hud);
   updateGiftSafeBounds();
-  if (hud.photoMode || isAnyModalOpen()) {
+  if (isAnyModalOpen()) {
     updateWorldGiftButton(null, true);
   } else if (latestGiftOverlay === null && hud.giftOverlay) {
     updateWorldGiftButton(hud.giftOverlay);
@@ -705,7 +640,7 @@ function renderHud(hud: HudSnapshot): void {
 
 function renderMissionGuidePill(hud: HudSnapshot): void {
   const guide = hud.activeGuide;
-  if (!guide || hud.photoMode) {
+  if (!guide) {
     missionGuidePillEl.classList.add('hidden');
     return;
   }
@@ -1006,9 +941,6 @@ function openShareModal(): void {
       shareFromInput.value = activeShareBlessing.from;
     }
   }
-  if (!shareFromInput.value.trim() && nicknameInput.value.trim()) {
-    shareFromInput.value = nicknameInput.value.trim();
-  }
   updateShareUrlPreview();
   shareModal.classList.remove('hidden');
 }
@@ -1042,93 +974,6 @@ copyShareUrlBtn.addEventListener('click', () => {
     }
   })();
 });
-
-previewSharePostcardBtn.addEventListener('click', () => {
-  const blessing = readShareFormBlessing();
-  const url = buildShareBlessingUrl(blessing);
-  activeShareBlessing = blessing;
-  engine.setShareBlessing(blessing);
-  shareModal.classList.add('hidden');
-  void captureLivePostcard(false, blessing, url);
-});
-
-// ===== 拍照模式与明信片生成 =====
-function nextAnimationFrame(): Promise<void> {
-  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
-}
-
-let shutterFlashTimer = 0;
-function triggerShutterFlash(): void {
-  window.clearTimeout(shutterFlashTimer);
-  shutterFlashEl.classList.remove('hidden');
-  void shutterFlashEl.offsetWidth;
-  shutterFlashEl.classList.add('active');
-  shutterFlashTimer = window.setTimeout(() => {
-    shutterFlashEl.classList.remove('active');
-    shutterFlashTimer = window.setTimeout(() => {
-      shutterFlashEl.classList.add('hidden');
-    }, 250);
-  }, 90);
-}
-
-let latestPostcardUrl = '';
-let isCapturingPostcard = false;
-
-async function captureLivePostcard(
-  fromPhotoMode: boolean,
-  overrideBlessing?: ShareBlessing | null,
-  overrideShareUrl?: string,
-): Promise<void> {
-  if (isCapturingPostcard) return;
-  isCapturingPostcard = true;
-
-  const zone = engine.getActiveZoneMeta();
-  const snap = engine.getHudSnapshot();
-  const blessingToUse = overrideBlessing !== undefined ? overrideBlessing : activeShareBlessing;
-  const shareUrlToUse =
-    overrideShareUrl || (blessingToUse ? buildShareBlessingUrl(blessingToUse) : undefined);
-
-  if (fromPhotoMode) {
-    engine.playPhotoShutter();
-    photoModeUi.classList.add('capturing');
-    debugPerfHudEl.classList.add('capturing');
-    await nextAnimationFrame();
-  } else {
-    showToast('📸 正在冲印你的圣诞夜明信片…');
-  }
-
-  try {
-    // preserveDrawingBuffer: false 下必须在同步绘制 sceneCanvas 前立即渲染一帧，避免 WebGL 缓冲区被清空
-    engine.renderSyncForCapture();
-    latestPostcardUrl = await generateChristmasPostcard({
-      sceneCanvas,
-      locationTitle: zone.title,
-      blessing: zone.blessing,
-      nickname: nicknameInput.value || '',
-      discoveredCount: snap.discoveredCount,
-      totalLandmarks: snap.totalLandmarks,
-      shareUrl: shareUrlToUse,
-      clockText: snap.clockText,
-      customBlessing: blessingToUse,
-    });
-    if (fromPhotoMode) {
-      triggerShutterFlash();
-    }
-    postcardImg.src = latestPostcardUrl;
-    postcardModal.classList.remove('hidden');
-  } catch {
-    showToast('明信片生成失败，请重试一次');
-  } finally {
-    photoModeUi.classList.remove('capturing');
-    debugPerfHudEl.classList.remove('capturing');
-    isCapturingPostcard = false;
-  }
-}
-
-function enterPhotoModeFromUi(): void {
-  resetTouchControls();
-  engine.enterPhotoMode();
-}
 
 // ===== 事件绑定：触控驾驶踏板（支持多指同时踩油门+转向） =====
 function bindHoldButton(btn: HTMLButtonElement, onChange: (active: boolean) => void): void {
@@ -1205,7 +1050,7 @@ function updateJoystick(clientX: number, clientY: number): void {
   syncEngineInputs();
 }
 
-// ===== 画布滑动/拖拽自由环顾视角 + 拍照模式环绕构图与滚轮变焦 =====
+// ===== 画布滑动/拖拽自由环顾视角 =====
 let lookPointerId: number | null = null;
 let lastLookX = 0;
 let lastLookY = 0;
@@ -1217,9 +1062,7 @@ sceneCanvas.addEventListener('pointerdown', (e) => {
   lastLookX = e.clientX;
   lastLookY = e.clientY;
   sceneCanvas.setPointerCapture(e.pointerId);
-  if (!latestHud?.photoMode) {
-    engine.beginLookDrag();
-  }
+  engine.beginLookDrag();
 });
 
 sceneCanvas.addEventListener('pointermove', (e) => {
@@ -1228,36 +1071,19 @@ sceneCanvas.addEventListener('pointermove', (e) => {
   const dy = e.clientY - lastLookY;
   lastLookX = e.clientX;
   lastLookY = e.clientY;
-  if (latestHud?.photoMode) {
-    engine.adjustPhotoOrbit(dx, dy);
-  } else {
-    engine.applyLookDelta(dx, dy);
-  }
+  engine.applyLookDelta(dx, dy);
 });
 
 const endLook = (e: PointerEvent) => {
   if (e.pointerId !== lookPointerId) return;
   lookPointerId = null;
-  if (!latestHud?.photoMode) {
-    engine.endLookDrag();
-  }
+  engine.endLookDrag();
 };
 sceneCanvas.addEventListener('pointerup', endLook);
 sceneCanvas.addEventListener('pointercancel', endLook);
 
-sceneCanvas.addEventListener(
-  'wheel',
-  (e) => {
-    if (!engine.started || !latestHud?.photoMode) return;
-    e.preventDefault();
-    engine.adjustPhotoZoom(e.deltaY > 0 ? 1 : -1);
-  },
-  { passive: false },
-);
-
 // ===== 按钮交互绑定 =====
 startBtn.addEventListener('click', () => {
-  localStorage.setItem('xmas_drive_nickname', nicknameInput.value.trim());
   introOverlay.classList.add('hidden');
   hudEl.classList.remove('hidden');
   engine.enterGame();
@@ -1266,7 +1092,6 @@ startBtn.addEventListener('click', () => {
 
 weatherBtn.addEventListener('click', () => engine.cycleWeather());
 fireworkBtn.addEventListener('click', () => engine.launchFirework());
-postcardBtn.addEventListener('click', () => enterPhotoModeFromUi());
 shareBtn.addEventListener('click', () => openShareModal());
 radioBtn.addEventListener('click', () => engine.cycleRadio());
 
@@ -1306,22 +1131,6 @@ window.addEventListener('resize', () => {
   updateGiftSafeBounds();
 });
 
-// 拍照模式控件
-photoFilterChips.addEventListener('click', (e) => {
-  const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-filter]');
-  if (!btn) return;
-  const f = btn.dataset.filter as PhotoFilter;
-  if (f === 'none' || f === 'warm_film' || f === 'nordic_cold' || f === 'vintage_gold') {
-    engine.setPhotoFilter(f);
-    syncFilterChips(f);
-  }
-});
-
-photoZoomOutBtn.addEventListener('click', () => engine.adjustPhotoZoom(1));
-photoZoomInBtn.addEventListener('click', () => engine.adjustPhotoZoom(-1));
-photoShutterBtn.addEventListener('click', () => void captureLivePostcard(true));
-photoExitBtn.addEventListener('click', () => engine.exitPhotoMode());
-
 landmarksBtn.addEventListener('click', () => openGuideModal('quests'));
 missionGuideMainEl.addEventListener('click', () => openGuideModal('quests'));
 missionOpenBtn.addEventListener('click', () => openGuideModal('quests'));
@@ -1360,6 +1169,7 @@ closeSettingsBtn.addEventListener('click', () => settingsModal.classList.add('hi
 closeShareBtn.addEventListener('click', () => shareModal.classList.add('hidden'));
 
 function syncQualityButtons(q: QualityMode): void {
+  document.body.classList.toggle('quality-cinematic', q === 'cinematic');
   qualitySegmented.querySelectorAll('button').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.quality === q);
   });
@@ -1375,7 +1185,7 @@ qualitySegmented.addEventListener('click', (e) => {
     showToast(
       q === 'smooth'
         ? '⚡ 已切换至流畅模式（省电稳帧）'
-        : '🎬 已切换至电影画质（HDR 辉光与实时阴影）',
+        : '🎬 已切换至电影画质（更细腻光影与胶片暗角氛围）',
     );
   }
 });
@@ -1402,26 +1212,7 @@ triggerMidnightBtn.addEventListener('click', () => {
   settingsModal.classList.add('hidden');
 });
 
-closePostcardBtn.addEventListener('click', () => postcardModal.classList.add('hidden'));
-retakePostcardBtn.addEventListener('click', () => {
-  postcardModal.classList.add('hidden');
-  if (latestHud?.photoMode) {
-    engine.exitPhotoMode();
-  }
-});
-downloadPostcardBtn.addEventListener('click', () => {
-  if (!latestPostcardUrl) return;
-  const a = document.createElement('a');
-  a.href = latestPostcardUrl;
-  a.download = `christmas-night-drive-${Date.now()}.png`;
-  a.click();
-});
-
 closeFinaleBtn.addEventListener('click', () => finaleModal.classList.add('hidden'));
-finalePostcardBtn.addEventListener('click', () => {
-  finaleModal.classList.add('hidden');
-  void captureLivePostcard(false);
-});
 finaleShareBtn.addEventListener('click', () => {
   finaleModal.classList.add('hidden');
   openShareModal();
@@ -1450,10 +1241,6 @@ window.addEventListener('keydown', (e) => {
       ALL_MODALS.forEach((m) => m.classList.add('hidden'));
       return;
     }
-    if (latestHud?.photoMode) {
-      engine.exitPhotoMode();
-      return;
-    }
     if (latestHud?.sittingCampfire) {
       engine.exitCampfireSit();
       return;
@@ -1471,20 +1258,6 @@ window.addEventListener('keydown', (e) => {
 
   if (!engine.started) return;
   if (e.repeat) return;
-
-  if (latestHud?.photoMode) {
-    if (code === 'KeyP') {
-      engine.exitPhotoMode();
-    } else if (code === 'Space' || code === 'Enter') {
-      e.preventDefault();
-      void captureLivePostcard(true);
-    } else if (code === 'Equal' || code === 'NumpadAdd') {
-      engine.adjustPhotoZoom(-1);
-    } else if (code === 'Minus' || code === 'NumpadSubtract') {
-      engine.adjustPhotoZoom(1);
-    }
-    return;
-  }
 
   if (code === 'KeyE') {
     if (engine.mode === 'drive') engine.exitCar();
@@ -1505,8 +1278,6 @@ window.addEventListener('keydown', (e) => {
     if (engine.mode === 'walk') engine.throwSnowballNow();
   } else if (code === 'KeyB') {
     if (engine.mode === 'walk') engine.buildSnowmanNow();
-  } else if (code === 'KeyP') {
-    enterPhotoModeFromUi();
   } else if (code === 'Space' || code === 'Enter') {
     const canTriggerPrompt =
       !interactWrapEl.classList.contains('hidden') ||
@@ -1540,6 +1311,7 @@ void (async () => {
       loadingPercentEl.textContent = `${percent}%`;
     });
     engine.startLoop();
+    syncQualityButtons(engine.quality);
     introTipEl.textContent = `电影级 PBR 场景已就绪（构建耗时 ${(ms / 1000).toFixed(2)}s） · 手机横竖屏自适应 · 电脑支持 WASD + 鼠标环顾`;
     introOverlay.classList.remove('hidden');
     loadingOverlay.classList.add('fade-out');

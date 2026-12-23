@@ -82,6 +82,43 @@ float p_fbm2(vec2 p) {
   }
   return sum;
 }
+
+// C2 连续无方格 2D Simplex 噪声 + 解析梯度（vec3(value, d/dx, d/dy)，彻底消除方格晶格接缝与有限差分截断块感）
+vec2 p_simplexGrad2(vec2 id) {
+  float ang = p_hash21(id) * 6.2831853;
+  return vec2(cos(ang), sin(ang));
+}
+
+vec3 p_snoise2d(vec2 p) {
+  const float K1 = 0.366025404; // (sqrt(3) - 1) / 2
+  const float K2 = 0.211324865; // (3 - sqrt(3)) / 6
+  vec2 i = floor(p + (p.x + p.y) * K1);
+  vec2 a = p - i + (i.x + i.y) * K2;
+  float m = step(a.y, a.x);
+  vec2 o = vec2(m, 1.0 - m);
+  vec2 b = a - o + K2;
+  vec2 c = a - 1.0 + 2.0 * K2;
+
+  vec3 h = max(0.5 - vec3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
+  vec3 h2 = h * h;
+  vec3 h3 = h2 * h;
+  vec3 h4 = h2 * h2;
+
+  vec2 ga = p_simplexGrad2(i);
+  vec2 gb = p_simplexGrad2(i + o);
+  vec2 gc = p_simplexGrad2(i + 1.0);
+
+  float va = dot(ga, a);
+  float vb = dot(gb, b);
+  float vc = dot(gc, c);
+
+  float val = dot(h4, vec3(va, vb, vc));
+  vec2 grad =
+    (h4.x * ga - 8.0 * h3.x * va * a) +
+    (h4.y * gb - 8.0 * h3.y * vb * b) +
+    (h4.z * gc - 8.0 * h3.z * vc * c);
+  return vec3(val, grad) * 70.0;
+}
 `;
 
 /**
@@ -132,43 +169,6 @@ export function createProceduralSnowMaterial(
         varying vec3 vSnowWorldPos;
         varying vec3 vSnowWorldNormal;
         ${GLSL_NOISE_CORE}
-
-        // C2 连续无方格 2D Simplex 噪声 + 解析梯度（vec3(value, d/dx, d/dy)，彻底消除方格晶格接缝与有限差分截断块感）
-        vec2 p_simplexGrad2(vec2 id) {
-          float ang = p_hash21(id) * 6.2831853;
-          return vec2(cos(ang), sin(ang));
-        }
-
-        vec3 p_snoise2d(vec2 p) {
-          const float K1 = 0.366025404; // (sqrt(3) - 1) / 2
-          const float K2 = 0.211324865; // (3 - sqrt(3)) / 6
-          vec2 i = floor(p + (p.x + p.y) * K1);
-          vec2 a = p - i + (i.x + i.y) * K2;
-          float m = step(a.y, a.x);
-          vec2 o = vec2(m, 1.0 - m);
-          vec2 b = a - o + K2;
-          vec2 c = a - 1.0 + 2.0 * K2;
-
-          vec3 h = max(0.5 - vec3(dot(a, a), dot(b, b), dot(c, c)), 0.0);
-          vec3 h2 = h * h;
-          vec3 h3 = h2 * h;
-          vec3 h4 = h2 * h2;
-
-          vec2 ga = p_simplexGrad2(i);
-          vec2 gb = p_simplexGrad2(i + o);
-          vec2 gc = p_simplexGrad2(i + 1.0);
-
-          float va = dot(ga, a);
-          float vb = dot(gb, b);
-          float vc = dot(gc, c);
-
-          float val = dot(h4, vec3(va, vb, vc));
-          vec2 grad =
-            (h4.x * ga - 8.0 * h3.x * va * a) +
-            (h4.y * gb - 8.0 * h3.y * vb * b) +
-            (h4.z * gc - 8.0 * h3.z * vc * c);
-          return vec3(val, grad) * 70.0;
-        }
 
         // 风蚀雪丘（Sastrugi）与柔粉雪解析高度/梯度场（返回 vec3(height, dHdx, dHdz)，全三角 Simplex 无方格、无硬截断）
         vec3 p_snowField(vec2 xz, float detailFade) {
@@ -233,22 +233,23 @@ export function createProceduralSnowMaterial(
 
         // 陡立/垂直屋檐雪唇门控（pSnowW.y < 0.35 时完全平滑，彻底杜绝 2D XZ 噪声在立面拉出竖条纹！）
         float pSnowUpGate = smoothstep(0.35, 0.80, pSnowW.y);
-        float pSnowMacro = p_fbm2(pSnowXZ * 0.042);
+        // 100% C2 连续 2D Simplex 宏观雪丘起伏（零方格晶格，且比 3-octave value FBM 更快！）
+        float pSnowMacro = clamp(0.5 + p_snoise2d(pSnowXZ * 0.032 + vec2(-6.1, 4.3)).x * 0.55, 0.0, 1.0);
         vec3 pSnowField = p_snowField(pSnowXZ, pSnowDetailFade);
         float pSnowH0 = pSnowField.x;
         float pSnow3DSoft = 0.5;
         if (pSnowUpGate < 0.99 && pSnowCamDist < pSnowDetailMax) {
           pSnow3DSoft = mix(0.5, p_vnoise3(vSnowWorldPos * 2.4), pSnowDetailFade);
         }
-        float pSnowMixVal = mix(0.62 + (pSnow3DSoft - 0.5) * 0.14, clamp(pSnowH0 * 0.80 + pSnowMacro * 0.24, 0.0, 1.0), pSnowUpGate);
+        float pSnowMixVal = mix(0.64 + (pSnow3DSoft - 0.5) * 0.12, clamp(pSnowH0 * 0.78 + pSnowMacro * 0.26, 0.0, 1.0), pSnowUpGate);
 
-        // 中性纯净冬雪反照率（均值 ~vec3(0.80, 0.84, 0.89)，月光下洁净清白，车灯与篝火下呈纯净暖白/琥珀金，杜绝偏粉偏紫！）
-        vec3 pSnowValley = vec3(0.76, 0.80, 0.86);
-        vec3 pSnowCrest  = vec3(0.86, 0.89, 0.93);
+        // 中性纯净冬雪反照率（均值 ~vec3(0.81, 0.85, 0.90)，月光下洁净清白，车灯与篝火下呈纯净暖白/琥珀金，杜绝偏粉偏紫与脏灰！）
+        vec3 pSnowValley = vec3(0.77, 0.82, 0.89);
+        vec3 pSnowCrest  = vec3(0.87, 0.90, 0.94);
         vec3 pSnowAlbedo = mix(pSnowValley, pSnowCrest, clamp(pSnowMixVal, 0.0, 1.0));
-        // 轻微坡度明暗微变，增强大雪原起伏层次同时保证垂直雪檐洁净饱满
-        float pSlopeBright = smoothstep(0.25, 0.94, pSnowW.y);
-        pSnowAlbedo *= mix(0.95, 1.02, pSlopeBright);
+        // 柔滑坡度明暗微变，消除多边形明暗交界硬带，保证雪丘与屋檐雪唇过渡丝滑饱满
+        float pSlopeBright = smoothstep(0.18, 0.92, pSnowW.y);
+        pSnowAlbedo *= mix(0.96, 1.02, pSlopeBright);
         diffuseColor.rgb *= pSnowAlbedo;`,
       )
       .replace(
@@ -291,34 +292,53 @@ export function createProceduralSnowMaterial(
       .replace(
         '#include <lights_fragment_end>',
         `#include <lights_fragment_end>
-        // 视角相关极细雪面冰晶微闪（移动端 18m / 桌面端 32m 平滑归零并提前退出）
-        if (pSnowCamDist > 1.0 && pSnowCamDist < pSnowDetailMax && pSnowW.y > 0.52) {
-          float pGlintRange = smoothstep(1.0, 3.6, pSnowCamDist) * (1.0 - smoothstep(pSnowDetailMax * 0.55, pSnowDetailMax, pSnowCamDist));
-          float pGlintUp = smoothstep(0.52, 0.92, pSnowW.y);
+        // 1) 物理多散射雪面次表面散射（阴影洼地/背坡柔和天蓝补光 #9bbbe2 杜绝死灰 + 炉火/路灯下温润暖金柔散射 + 掠射天光丝绒包边消除硬明暗带）
+        float pDirectLuma = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+        float pShadowFill = 1.0 - smoothstep(0.02, 0.38, pDirectLuma);
+        float pHollowMask = clamp((1.0 - clamp(pSnowH0, 0.0, 1.0)) * 0.52 + (1.0 - clamp(pSnowW.y, 0.0, 1.0)) * 0.48, 0.0, 1.0);
+        vec3 pAzureSubsurface = vec3(0.608, 0.733, 0.886); // #9bbbe2
+        reflectedLight.indirectDiffuse += pAzureSubsurface * diffuseColor.rgb * (0.042 + 0.044 * pHollowMask) * pShadowFill;
+
+        // 篝火/街灯暖色直射光下的丝绒感次表面暖金回弹
+        vec3 pWarmDir = max(reflectedLight.directDiffuse - vec3(0.015), vec3(0.0));
+        float pWarmBias = clamp((pWarmDir.r - pWarmDir.b) * 1.45, 0.0, 1.0);
+        reflectedLight.indirectDiffuse += vec3(1.0, 0.80, 0.52) * diffuseColor.rgb * (pWarmBias * 0.068);
+
+        // 柔和掠射天光包边，令风蚀雪丘轮廓丝滑过渡，绝无硬多边形明暗阶梯
+        float pSnowNdotV = clamp(dot(pSnowW, pSnowViewDir), 0.0, 1.0);
+        float pSnowRim = pow(max(1e-4, 1.0 - pSnowNdotV), 3.1) * smoothstep(0.15, 0.85, pSnowW.y);
+        reflectedLight.indirectDiffuse += vec3(0.66, 0.79, 0.94) * diffuseColor.rgb * (pSnowRim * 0.052);
+
+        // 2) 视角相关极细钻石冰晶微闪（移动端 18m / 桌面端 32m 平滑归零并提前退出；受光区随月光/暖灯自然偏色）
+        if (pSnowCamDist > 1.0 && pSnowCamDist < pSnowDetailMax && pSnowW.y > 0.48) {
+          float pGlintRange = smoothstep(1.0, 3.4, pSnowCamDist) * (1.0 - smoothstep(pSnowDetailMax * 0.55, pSnowDetailMax, pSnowCamDist));
+          float pGlintUp = smoothstep(0.48, 0.90, pSnowW.y);
           if (pGlintRange * pGlintUp > 0.005) {
             vec2 pRotXZ = mat2(0.8, -0.6, 0.6, 0.8) * vSnowWorldPos.xz;
-            vec3 pCellCoord = vec3(pRotXZ.x, vSnowWorldPos.y, pRotXZ.y) * 28.0 + pSnowViewDir * 0.35;
+            vec3 pCellCoord = vec3(pRotXZ.x, vSnowWorldPos.y, pRotXZ.y) * 31.0 + pSnowViewDir * 0.42;
             vec3 pCellId = floor(pCellCoord);
             vec3 pCellLocal = fract(pCellCoord) - 0.5;
             float pSeed = p_hash31(pCellId);
-            // 仅稀疏冰晶单元产生微闪，并用单元内径向掩码避免方形边缘
-            if (pSeed > 0.925) {
-              vec2 pJitter = (p_hash22(pCellId.xz + pCellId.y * 19.3) - 0.5) * 0.52;
-              float pSubDot = 1.0 - smoothstep(0.08, 0.28, length(pCellLocal.xz - pJitter));
+            // 仅稀疏冰晶单元产生极细钻石微闪，并用圆径向掩码杜绝任何方形边界
+            if (pSeed > 0.920) {
+              vec2 pJitter = (p_hash22(pCellId.xz + pCellId.y * 19.3) - 0.5) * 0.50;
+              float pSubDot = 1.0 - smoothstep(0.05, 0.22, length(pCellLocal.xz - pJitter));
               vec3 pFacetN = normalize(vec3(
                 p_hash31(pCellId + 11.7) - 0.5,
-                0.78 + p_hash31(pCellId + 23.1) * 0.45,
+                0.76 + p_hash31(pCellId + 23.1) * 0.48,
                 p_hash31(pCellId + 41.3) - 0.5
               ));
               vec3 pHalfMoon = normalize(pSnowViewDir + normalize(vec3(-0.42, 0.56, -0.71)));
-              vec3 pHalfHead = normalize(pSnowViewDir + vec3(0.0, 0.28, 0.0));
-              float pSpecM = pow(max(1e-4, dot(pFacetN, pHalfMoon)), 38.0);
-              float pSpecH = pow(max(1e-4, dot(pFacetN, pHalfHead)), 46.0);
-              float pTwinkle = 0.72 + 0.28 * sin(uTime * 1.4 + pSeed * 180.0);
-              float pSparkle = max(pSpecM, pSpecH * 1.15) * pSubDot * pTwinkle * pGlintRange * pGlintUp;
-              // 仅在受光区域呈现微闪，避免阴影深处无端发亮
-              float pLitGate = clamp(length(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) * 1.6, 0.0, 1.0);
-              reflectedLight.directSpecular += vec3(0.86, 0.94, 1.0) * (pSparkle * pLitGate * 0.95);
+              vec3 pHalfHead = normalize(pSnowViewDir + vec3(0.0, 0.30, 0.0));
+              float pSpecM = pow(max(1e-4, dot(pFacetN, pHalfMoon)), 40.0);
+              float pSpecH = pow(max(1e-4, dot(pFacetN, pHalfHead)), 48.0);
+              float pTwinkle = 0.70 + 0.30 * sin(uTime * 1.6 + pSeed * 180.0);
+              float pGlanceBoost = mix(0.88, 1.32, pow(max(1e-4, 1.0 - pSnowNdotV), 1.6));
+              float pSparkle = max(pSpecM, pSpecH * 1.18) * pSubDot * pTwinkle * pGlanceBoost * pGlintRange * pGlintUp;
+              // 仅在受光区域呈现钻石冰晶微闪，避免阴影深处无端发亮
+              float pLitGate = clamp(length(reflectedLight.directDiffuse + reflectedLight.indirectDiffuse) * 1.65, 0.0, 1.0);
+              vec3 pGlintTint = mix(vec3(0.86, 0.94, 1.0), vec3(1.0, 0.92, 0.76), pWarmBias * 0.85);
+              reflectedLight.directSpecular += pGlintTint * (pSparkle * pLitGate * 1.12);
             }
           }
         }`,
@@ -333,7 +353,7 @@ export function createProceduralSnowMaterial(
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-snow-v7';
+  mat.customProgramCacheKey = () => 'procedural-snow-v9';
   return mat;
 }
 
@@ -347,9 +367,9 @@ export function createProceduralAsphaltMaterial(
 ): THREE.MeshStandardMaterial {
   const mat = new THREE.MeshStandardMaterial({
     color: 0xffffff,
-    roughness: 0.74,
-    metalness: 0.05,
-    envMapIntensity: 1.18,
+    roughness: 0.78,
+    metalness: 0.03,
+    envMapIntensity: 0.60,
     transparent: true,
     polygonOffset: true,
     polygonOffsetFactor: -2,
@@ -395,8 +415,20 @@ export function createProceduralAsphaltMaterial(
         varying vec3 vRoadWorldNormal;
         ${GLSL_NOISE_CORE}
 
-        float p_asphaltGrain(vec2 xz) {
-          return p_vnoise2(xz * 8.5) * 0.58 + p_vnoise2(xz * 23.0) * 0.42;
+        // C2 连续无方格 2D Simplex 沥青颗粒高度与解析梯度（彻底消除湿滑高光中的方格棋盘闪烁与有限差分块感）
+        vec3 p_asphaltGrainField(vec2 xz) {
+          mat2 rotA = mat2(0.8, -0.6, 0.6, 0.8);
+          vec3 n1 = p_snoise2d(rotA * xz * 5.4 + vec2(2.7, -6.1));
+          vec2 g1 = (n1.yz * 5.4) * rotA;
+          if (uMobileMode > 0.5) {
+            float v = clamp(0.5 + n1.x * 0.52, 0.0, 1.0);
+            return vec3(v, g1 * 0.045);
+          }
+          mat2 rotB = mat2(0.5403, -0.8415, 0.8415, 0.5403);
+          vec3 n2 = p_snoise2d(rotB * xz * 13.6 + vec2(-9.3, 4.8));
+          vec2 g2 = (n2.yz * 13.6) * rotB;
+          float v = clamp(0.5 + (n1.x * 0.62 + n2.x * 0.38) * 0.54, 0.0, 1.0);
+          return vec3(v, (g1 * 0.62 + g2 * 0.38) * 0.038);
         }`,
       )
       .replace(
@@ -408,91 +440,99 @@ export function createProceduralAsphaltMaterial(
         float pRoadU = clamp(vRoadUv.x, 0.0, 1.0);
         float pCenterDist = abs(pRoadU - 0.5) * 2.0;
 
-        float pRoadDetailMax = mix(32.0, 18.0, uMobileMode);
-        float pRoadDetailFade = 1.0 - smoothstep(pRoadDetailMax * 0.55, pRoadDetailMax, pRoadCamDist);
+        float pRoadDetailMax = mix(30.0, 16.0, uMobileMode);
+        float pRoadDetailFade = 1.0 - smoothstep(pRoadDetailMax * 0.52, pRoadDetailMax, pRoadCamDist);
 
-        float pMacroN = p_fbm2(pRoadXZ * 0.16);
-        float pMedN   = p_fbm2(pRoadXZ * 0.48 + vec2(4.3, -2.9));
-        float pRawGrain = 0.5;
+        // 100% C2 连续 2D Simplex 宏观/中频雪缘与潮湿分布，绝无方格晶格
+        float pMacroN = clamp(0.5 + p_snoise2d(pRoadXZ * 0.11 + vec2(1.9, -3.4)).x * 0.58, 0.0, 1.0);
+        float pMedN   = clamp(0.5 + p_snoise2d(pRoadXZ * 0.32 + vec2(4.3, -2.9)).x * 0.58, 0.0, 1.0);
+        vec3 pGrainField = vec3(0.5, 0.0, 0.0);
         if (pRoadDetailFade > 0.005) {
-          pRawGrain = p_asphaltGrain(pRoadXZ);
+          pGrainField = p_asphaltGrainField(pRoadXZ);
         }
-        float pGrain = mix(0.5, pRawGrain, pRoadDetailFade);
+        float pGrain = mix(0.5, pGrainField.x, pRoadDetailFade);
 
         // 双条压实轮胎辙道（u ~ 0.28 与 0.72）
-        float pRutJitter = (pMacroN - 0.5) * 0.025;
-        float pRutDL = (pRoadU - (0.28 + pRutJitter)) / 0.105;
-        float pRutDR = (pRoadU - (0.72 + pRutJitter)) / 0.105;
+        float pRutJitter = (pMacroN - 0.5) * 0.024;
+        float pRutDL = (pRoadU - (0.28 + pRutJitter)) / 0.115;
+        float pRutDR = (pRoadU - (0.72 + pRutJitter)) / 0.115;
         float pRutL = exp(-pRutDL * pRutDL);
         float pRutR = exp(-pRutDR * pRutDR);
         float pTireTrack = clamp(pRutL + pRutR, 0.0, 1.0);
 
-        // 路肩积雪侵入与路中薄雪脊（车辙内雪被压实清除）
-        float pEdgeWobble = (pMedN - 0.5) * 0.18 + (pMacroN - 0.5) * 0.10;
-        float pShoulderSnow = smoothstep(0.56, 0.90, pCenterDist + pEdgeWobble);
-        float pMidD = (pRoadU - 0.5) / 0.088;
-        float pCenterRidge = exp(-pMidD * pMidD) * smoothstep(0.28, 0.78, pMedN + 0.15) * 0.68;
-        float pWindSnow = smoothstep(0.58, 0.86, pMacroN * 0.65 + pMedN * 0.35) * 0.42;
-        float pRoadSnowMask = clamp(max(pShoulderSnow, (pCenterRidge + pWindSnow) * (1.0 - pTireTrack * 0.88)), 0.0, 1.0);
+        // 柔顺自然路肩积雪过渡 + 淡雅路中薄霜带（杜绝突兀孤立白斑）
+        float pEdgeWobble = (pMedN - 0.5) * 0.16 + (pMacroN - 0.5) * 0.11;
+        float pShoulderSnow = smoothstep(0.46, 0.92, pCenterDist + pEdgeWobble);
+        float pMidD = (pRoadU - 0.5) / 0.11;
+        float pCenterRidge = exp(-pMidD * pMidD) * smoothstep(0.30, 0.84, pMedN * 0.65 + pMacroN * 0.35) * 0.44;
+        float pWindSnow = smoothstep(0.54, 0.92, pMacroN * 0.68 + pMedN * 0.32) * 0.22;
+        float pRoadSnowMask = clamp(max(pShoulderSnow, (pCenterRidge + pWindSnow) * (1.0 - pTireTrack * 0.90)), 0.0, 1.0);
 
-        // 车辙及低洼融水湿滑斑块（低粗糙度拉伸大灯与路灯高光）
-        float pWetNoise = p_fbm2(pRoadXZ * 0.21 + vec2(9.4, -5.2));
-        float pWetPuddle = smoothstep(0.38, 0.64, pWetNoise + pTireTrack * 0.26) * (1.0 - smoothstep(0.14, 0.52, pRoadSnowMask));
+        // 车辙内克制的冬夜潮湿微暗路面（杜绝青绿色极光过曝镜面水洼）
+        float pWetNoise = clamp(0.5 + p_snoise2d(pRoadXZ * 0.14 + vec2(9.4, -5.2)).x * 0.58, 0.0, 1.0);
+        float pWetPuddle = smoothstep(0.42, 0.72, pWetNoise + pTireTrack * 0.24) * (1.0 - smoothstep(0.10, 0.48, pRoadSnowMask));
 
-        // 干沥青颗粒色 -> 湿润深暗融水沥青 -> 洁净冬雪路肩
-        vec3 pDryAsphalt = mix(vec3(0.068, 0.076, 0.090), vec3(0.118, 0.128, 0.146), pGrain);
-        pDryAsphalt *= mix(1.0, 0.76, pTireTrack * 0.65);
-        vec3 pWetAsphalt = vec3(0.026, 0.032, 0.042) + vec3(0.014, 0.017, 0.022) * pGrain;
+        // 写实北欧冬夜深炭沥青 -> 潮湿深灰沥青 -> 洁净冬雪路肩
+        vec3 pDryAsphalt = mix(vec3(0.064, 0.070, 0.080), vec3(0.110, 0.116, 0.128), pGrain);
+        pDryAsphalt *= mix(1.0, 0.78, pTireTrack * 0.60);
+        vec3 pWetAsphalt = vec3(0.036, 0.041, 0.048) + vec3(0.015, 0.017, 0.020) * pGrain;
         vec3 pRoadSurface = mix(pDryAsphalt, pWetAsphalt, pWetPuddle);
-        vec3 pSnowShoulderCol = mix(vec3(0.75, 0.79, 0.85), vec3(0.85, 0.88, 0.92), pMedN);
+        vec3 pSnowShoulderCol = mix(vec3(0.77, 0.82, 0.89), vec3(0.87, 0.90, 0.94), pMedN);
 
         diffuseColor.rgb *= mix(pRoadSurface, pSnowShoulderCol, pRoadSnowMask);`,
       )
       .replace(
         '#include <alphamap_fragment>',
         `#include <alphamap_fragment>
-        // 横向边界自然羽化融入两侧雪坡（叠加轻微雪缘起伏打破机械直线）
-        float pEdgeNoiseA = (pMedN - 0.5) * 0.055;
-        float pEdgeFade = smoothstep(0.0, 0.15, pRoadU + pEdgeNoiseA) * smoothstep(1.0, 0.85, pRoadU + pEdgeNoiseA);
+        // 横向边界自然羽化融入两侧雪坡（叠加柔和雪缘起伏打破机械直线）
+        float pEdgeNoiseA = (pMedN - 0.5) * 0.068;
+        float pEdgeFade = smoothstep(0.0, 0.21, pRoadU + pEdgeNoiseA) * smoothstep(1.0, 0.79, pRoadU + pEdgeNoiseA);
         diffuseColor.a *= pEdgeFade;
         if (diffuseColor.a < 0.015) discard;`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        // 湿润融水区极低粗糙度 (~0.15-0.20) 呈现油润冬夜反光，干沥青 ~0.72，积雪 ~0.88
-        float pBaseRough = mix(0.74, 0.155, pWetPuddle);
-        roughnessFactor = mix(pBaseRough, 0.88, pRoadSnowMask);`,
+        // 潮湿冬夜路面克制粗糙度 (~0.38-0.42) 呈现温润暗光而非青绿镜面，干沥青 ~0.78，积雪 ~0.89
+        float pBaseRough = mix(0.78, 0.38, pWetPuddle);
+        roughnessFactor = mix(pBaseRough, 0.89, pRoadSnowMask);`,
       )
       .replace(
         '#include <metalnessmap_fragment>',
         `#include <metalnessmap_fragment>
-        // 湿水膜略提镜面感，积雪区回落为非金属
-        metalnessFactor = mix(mix(0.04, 0.12, pWetPuddle), 0.02, pRoadSnowMask);`,
+        // 保持自然非金属沥青与积雪质感，避免环境贴图青色反射过强
+        metalnessFactor = mix(mix(0.03, 0.055, pWetPuddle), 0.02, pRoadSnowMask);`,
       )
       .replace(
         '#include <normal_fragment_maps>',
         `#include <normal_fragment_maps>
-        // 沥青骨料细凹凸（移动端 11m / 桌面端 24m 平滑归零并提前退出）
-        float pRoadNormalMax = mix(24.0, 11.0, uMobileMode);
+        // 解析 2D Simplex 沥青颗粒细法线（零方格棋盘闪烁、零有限差分，移动端 11m / 桌面端 22m 平滑归零）
+        float pRoadNormalMax = mix(22.0, 11.0, uMobileMode);
         if (pRoadCamDist < pRoadNormalMax) {
-          float pRoadBumpFade = (1.0 - smoothstep(pRoadNormalMax * 0.45, pRoadNormalMax, pRoadCamDist)) * (1.0 - pWetPuddle * 0.78);
+          float pRoadBumpFade = (1.0 - smoothstep(pRoadNormalMax * 0.45, pRoadNormalMax, pRoadCamDist)) * (1.0 - pWetPuddle * 0.62);
           if (pRoadBumpFade > 0.005) {
-            float pREps = 0.045;
-            float pGx = p_asphaltGrain(pRoadXZ + vec2(pREps, 0.0));
-            float pGz = p_asphaltGrain(pRoadXZ + vec2(0.0, pREps));
-            vec3 pRGrad = vec3((pGx - pRawGrain) / pREps, 0.0, (pGz - pRawGrain) / pREps);
+            vec3 pRGrad = vec3(pGrainField.y, 0.0, pGrainField.z);
             pRGrad -= pRoadW * dot(pRGrad, pRoadW);
             float pRLen = length(pRGrad);
-            if (pRLen > 0.75) pRGrad *= 0.75 / pRLen;
+            pRGrad /= (1.0 + pRLen * 1.4);
             vec3 pRViewBump = (viewMatrix * vec4(pRGrad, 0.0)).xyz;
-            normal = normalize(normal - pRViewBump * (0.14 * pRoadBumpFade * (1.0 - pRoadSnowMask * 0.55)));
+            normal = normalize(normal - pRViewBump * (0.11 * pRoadBumpFade * (1.0 - pRoadSnowMask * 0.65)));
           }
+        }`,
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        // 路肩积雪同步享受柔和冷蓝次表面阴影补光，与地形雪无缝融合
+        if (pRoadSnowMask > 0.02) {
+          float pRdLuma = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+          float pRdShadow = 1.0 - smoothstep(0.02, 0.36, pRdLuma);
+          reflectedLight.indirectDiffuse += vec3(0.608, 0.733, 0.886) * diffuseColor.rgb * (0.045 * pRoadSnowMask * pRdShadow);
         }`,
       );
   };
 
-  mat.customProgramCacheKey = () => 'procedural-asphalt-v3';
+  mat.customProgramCacheKey = () => 'procedural-asphalt-v5';
   return mat;
 }
 
@@ -1035,22 +1075,31 @@ export function addSnowDustingToMaterial(
         float pDustUp = clamp(normalize(vDustWorldNormal).y, 0.0, 1.0);
         float pDustNoise = p_vnoise2(vDustWorldPos.xz * 2.1 + vDustWorldPos.y * 0.9) * 0.65
                          + p_vnoise2(vDustWorldPos.xz * 6.4) * 0.35;
-        float pSnowDustMask = smoothstep(0.44, 0.76, pDustUp + (pDustNoise - 0.5) * 0.26) * uSnowDustStrength;
-        vec3 pDustSnowCol = mix(vec3(0.75, 0.79, 0.85), vec3(0.85, 0.88, 0.92), pDustNoise);
+        float pSnowDustMask = smoothstep(0.38, 0.74, pDustUp + (pDustNoise - 0.5) * 0.28) * uSnowDustStrength;
+        vec3 pDustSnowCol = mix(vec3(0.77, 0.82, 0.89), vec3(0.87, 0.90, 0.94), pDustNoise);
         diffuseColor.rgb = mix(diffuseColor.rgb, pDustSnowCol, pSnowDustMask);`,
       )
       .replace(
         '#include <roughnessmap_fragment>',
         `#include <roughnessmap_fragment>
-        roughnessFactor = mix(roughnessFactor, 0.90, pSnowDustMask * 0.88);`,
+        roughnessFactor = mix(roughnessFactor, 0.89, pSnowDustMask * 0.88);`,
       )
       .replace(
         '#include <metalnessmap_fragment>',
         `#include <metalnessmap_fragment>
         metalnessFactor *= (1.0 - pSnowDustMask * 0.85);`,
+      )
+      .replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        if (pSnowDustMask > 0.02) {
+          float pDustLuma = dot(reflectedLight.directDiffuse, vec3(0.299, 0.587, 0.114));
+          float pDustShadow = 1.0 - smoothstep(0.02, 0.36, pDustLuma);
+          reflectedLight.indirectDiffuse += vec3(0.608, 0.733, 0.886) * diffuseColor.rgb * (0.042 * pSnowDustMask * pDustShadow);
+        }`,
       );
   };
-  mat.customProgramCacheKey = () => `procedural-snow-dust-v3-${strength.toFixed(2)}`;
+  mat.customProgramCacheKey = () => `procedural-snow-dust-v4-${strength.toFixed(2)}`;
 }
 
 /**

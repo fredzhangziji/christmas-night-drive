@@ -10,8 +10,6 @@ export type RadioChannel = 0 | 1 | 2 | 3; // 0: 八音盒, 1: 雪夜 Lo-Fi, 2: �
 
 export type SurfaceType = 'road' | 'snow' | 'ice' | 'wood';
 
-export type PhotoFilter = 'none' | 'warm_film' | 'nordic_cold' | 'vintage_gold';
-
 export interface ShareBlessing {
   to: string;
   msg: string;
@@ -122,6 +120,7 @@ export interface HudSnapshot {
   headlight: HeadlightMode;
   wiperOn: boolean;
   cockpitView: boolean;
+  quality: QualityMode;
   weather: WeatherMode;
   radioChannel: RadioChannel;
   nearbyLandmark: LandmarkState | null;
@@ -138,8 +137,6 @@ export interface HudSnapshot {
   giftsTotal: number;
   treeLit: boolean;
   sittingCampfire: boolean;
-  photoMode: boolean;
-  photoFilter: PhotoFilter;
   snowmenCount: number;
   gingerbreadUnboxed: boolean;
   activePrompt: ActivityPrompt | null;

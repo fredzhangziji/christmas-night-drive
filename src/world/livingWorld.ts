@@ -16,6 +16,143 @@ import type { DynamicLightPool, VirtualPointLight } from './lightPool';
 import { createContactShadowTexture, createGlowTexture, createSoftMistTexture } from './textures';
 
 const CULL_DIST_SQ = 85 * 85;
+const PASSING_CAR_WHEEL_RADIUS = 0.37;
+const PASSING_CAR_LANE_OFFSET = 1.85;
+
+/**
+ * 将几何体规范化为非索引、无 UV 的纯 BufferGeometry（用于纯色/发光合并网格）
+ */
+function toPlainGeo(raw: THREE.BufferGeometry): THREE.BufferGeometry {
+  const g = raw.index ? raw.toNonIndexed() : raw.clone();
+  raw.dispose();
+  if (g.attributes.uv) g.deleteAttribute('uv');
+  if (g.attributes.uv2) g.deleteAttribute('uv2');
+  if (g.attributes.color) g.deleteAttribute('color');
+  if (!g.attributes.normal) g.computeVertexNormals();
+  return g;
+}
+
+/**
+ * 沿平滑 3D 样条曲线生成自然变径、无扭转的有机雕塑管体（用于驯鹿躯干四肢、脖颈与分叉鹿角）
+ * 支持可选横纵椭圆压扁（scaleN / scaleB）与首尾自动封闭收口。
+ */
+function createSculptedTube(
+  points: [number, number, number][],
+  radii: number[],
+  tubularSegs: number,
+  radialSegs: number,
+  options?: {
+    capStart?: boolean;
+    capEnd?: boolean;
+    ovalX?: number;
+    ovalY?: number;
+  },
+): THREE.BufferGeometry {
+  const vecs = points.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  const curve = new THREE.CatmullRomCurve3(vecs, false, 'centripetal', 0.5);
+  const capStart = options?.capStart ?? true;
+  const capEnd = options?.capEnd ?? true;
+  const ovalX = options?.ovalX ?? 1.0;
+  const ovalY = options?.ovalY ?? 1.0;
+
+  const sampleRadius = (t: number): number => {
+    if (radii.length === 1) return radii[0];
+    const scaled = THREE.MathUtils.clamp(t, 0, 1) * (radii.length - 1);
+    const i0 = Math.floor(scaled);
+    const i1 = Math.min(radii.length - 1, i0 + 1);
+    const frac = scaled - i0;
+    const s = frac * frac * (3 - 2 * frac);
+    return THREE.MathUtils.lerp(radii[i0], radii[i1], s);
+  };
+
+  const centers: THREE.Vector3[] = [];
+  const tangents: THREE.Vector3[] = [];
+  const normals: THREE.Vector3[] = [];
+  const binormals: THREE.Vector3[] = [];
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    centers.push(curve.getPointAt(t));
+    tangents.push(curve.getTangentAt(t).normalize());
+  }
+
+  // 初始参考法向：优先对齐世界 +X（横向）与正交纵向，确保椭圆截面朝向稳定且零翻转
+  const initRef = Math.abs(tangents[0].x) < 0.88 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 0, 1);
+  const n0 = new THREE.Vector3().copy(initRef).addScaledVector(tangents[0], -initRef.dot(tangents[0])).normalize();
+  const b0 = new THREE.Vector3().crossVectors(tangents[0], n0).normalize();
+  normals.push(n0);
+  binormals.push(b0);
+
+  const stepQuat = new THREE.Quaternion();
+  for (let i = 1; i <= tubularSegs; i++) {
+    stepQuat.setFromUnitVectors(tangents[i - 1], tangents[i]);
+    const ni = normals[i - 1].clone().applyQuaternion(stepQuat);
+    ni.addScaledVector(tangents[i], -ni.dot(tangents[i])).normalize();
+    const bi = new THREE.Vector3().crossVectors(tangents[i], ni).normalize();
+    normals.push(ni);
+    binormals.push(bi);
+  }
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const ringStride = radialSegs + 1;
+
+  for (let i = 0; i <= tubularSegs; i++) {
+    const t = i / tubularSegs;
+    const r = Math.max(0.001, sampleRadius(t));
+    const c = centers[i];
+    const n = normals[i];
+    const b = binormals[i];
+    for (let j = 0; j <= radialSegs; j++) {
+      const ang = (j / radialSegs) * Math.PI * 2;
+      const ca = Math.cos(ang) * r * ovalX;
+      const sa = Math.sin(ang) * r * ovalY;
+      positions.push(c.x + n.x * ca + b.x * sa, c.y + n.y * ca + b.y * sa, c.z + n.z * ca + b.z * sa);
+    }
+  }
+
+  for (let i = 0; i < tubularSegs; i++) {
+    const row0 = i * ringStride;
+    const row1 = (i + 1) * ringStride;
+    for (let j = 0; j < radialSegs; j++) {
+      const a = row0 + j;
+      const b = row0 + j + 1;
+      const c = row1 + j + 1;
+      const d = row1 + j;
+      // (b - a) x (d - a) = (+dAngle) x (+T) = +N（严格朝外法向）
+      indices.push(a, b, d, b, c, d);
+    }
+  }
+
+  if (capStart) {
+    const centerIdx = positions.length / 3;
+    const c0 = centers[0];
+    const t0 = tangents[0];
+    const capBulge = Math.min(0.015, radii[0] * 0.35);
+    positions.push(c0.x - t0.x * capBulge, c0.y - t0.y * capBulge, c0.z - t0.z * capBulge);
+    for (let j = 0; j < radialSegs; j++) {
+      indices.push(centerIdx, j + 1, j);
+    }
+  }
+
+  if (capEnd) {
+    const centerIdx = positions.length / 3;
+    const cN = centers[tubularSegs];
+    const tN = tangents[tubularSegs];
+    const lastRow = tubularSegs * ringStride;
+    const capBulge = Math.min(0.014, radii[radii.length - 1] * 0.4);
+    positions.push(cN.x + tN.x * capBulge, cN.y + tN.y * capBulge, cN.z + tN.z * capBulge);
+    for (let j = 0; j < radialSegs; j++) {
+      indices.push(centerIdx, lastRow + j, lastRow + j + 1);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
 
 /**
  * 将几何体规范化为非索引、无 UV、带顶点色的 BufferGeometry，确保 mergeGeometries 零属性冲突
@@ -160,9 +297,11 @@ export class LivingWorld {
   private lightPool?: DynamicLightPool;
   private readonly carolersCenter = new THREE.Vector2(SQUARE_POS.x - 5.2, SQUARE_POS.z - 2.6);
 
-  // 4) 环湖巡航冬夜轿车（5 Draw Calls: body + headlights + taillights + halo sprite + road pool）
+  // 4) 环湖巡航北欧冬季豪华旅行 SUV（Volvo V90 Cross Country 雕塑体 + 车顶滑雪箱 + 4 旋转多辐轮毂 + 近距防眩光晕）
   private passingCarGroup = new THREE.Group();
   private passingCarTaillightMat!: THREE.MeshStandardMaterial;
+  private passingCarHlGlow!: THREE.Sprite;
+  private passingCarWheels: THREE.Mesh[] = [];
   private mainLoop!: THREE.CatmullRomCurve3;
   private mainLoopLength = 520;
   private carCurveT = 0.52;
@@ -196,237 +335,478 @@ export class LivingWorld {
 
   private buildReindeerBodyGeometry(): THREE.BufferGeometry {
     const parts: THREE.BufferGeometry[] = [];
-    const coatHex = 0x73523b;
-    const creamHex = 0xd2c5b2;
-    const lowerLegHex = 0x563d2c;
-    const hoofHex = 0x221b17;
+    const sableBackHex = 0x523928;
+    const tawnyFlankHex = 0x7e5b42;
+    const warmCreamHex = 0xd7cbb8;
+    const lowerLegHex = 0x463123;
+    const hoofHex = 0x1a1513;
+    const tmpSable = new THREE.Color(sableBackHex);
+    const tmpCream = new THREE.Color(warmCreamHex);
+    const tmpTawny = new THREE.Color(tawnyFlankHex);
+    const tmpDarkLeg = new THREE.Color(lowerLegHex);
 
-    const shadeBody = (_x: number, y: number, z: number, col: THREE.Color) => {
-      // 柔和的腹部浅奶白渐变与背部暖栗色过渡
-      const bellyT = THREE.MathUtils.smoothstep(0.95 - y, 0.0, 0.22);
-      const rumpCream = THREE.MathUtils.smoothstep(-0.56 - z, 0.0, 0.16);
-      const creamBlend = Math.max(bellyT * 0.78, rumpCream * 0.65);
-      col.lerp(new THREE.Color(creamHex), creamBlend);
+    const shadeCoat = (x: number, y: number, z: number, col: THREE.Color) => {
+      // 柔和自然冬毛色带：脊背深貂栗 -> 体侧暖棕 -> 胸领/腹下/臀缘羽化奶灰白（绝无生硬色块边界）
+      const backRidge =
+        THREE.MathUtils.smoothstep(y, 1.06, 1.28) *
+        (1 - THREE.MathUtils.smoothstep(Math.abs(x), 0.1, 0.24));
+      col.lerp(tmpSable, backRidge * 0.65);
+
+      const bellyT = THREE.MathUtils.smoothstep(0.92 - y, 0.0, 0.24);
+      // 柔和羽化的北欧驯鹿冬季胸领与浅颈肩毛带
+      const chestManeT =
+        THREE.MathUtils.smoothstep(z, 0.16, 0.56) *
+        THREE.MathUtils.smoothstep(1.24 - y, 0.0, 0.44);
+      const rumpPatchT =
+        THREE.MathUtils.smoothstep(-0.48 - z, 0.0, 0.18) *
+        THREE.MathUtils.smoothstep(1.16 - y, 0.0, 0.26) *
+        (1 - THREE.MathUtils.smoothstep(Math.abs(x), 0.08, 0.21));
+      const creamBlend = Math.min(0.92, Math.max(bellyT * 0.72, chestManeT * 0.78, rumpPatchT * 0.85));
+      col.lerp(tmpCream, creamBlend);
+
+      const furNoise = Math.sin(x * 24 + z * 13) * Math.cos(y * 20 - z * 15) * 0.028;
+      col.offsetHSL(0, 0, furNoise);
     };
 
-    // 胸廓（略宽厚）
-    const chest = new THREE.SphereGeometry(0.28, 12, 10);
-    chest.scale(0.86, 1.0, 1.24);
-    chest.translate(0, 1.02, 0.32);
-    parts.push(toColoredGeo(chest, coatHex, shadeBody));
-
-    // 躯干中段（修长柔顺）
-    const mid = new THREE.SphereGeometry(0.26, 12, 10);
-    mid.scale(0.84, 0.94, 1.85);
-    mid.translate(0, 1.0, -0.02);
-    parts.push(toColoredGeo(mid, coatHex, shadeBody));
-
-    // 后臀圆润收束
-    const rump = new THREE.SphereGeometry(0.26, 12, 10);
-    rump.scale(0.88, 0.98, 1.28);
-    rump.translate(0, 1.03, -0.39);
-    parts.push(toColoredGeo(rump, coatHex, shadeBody));
-
-    // 蓬松短白尾
-    const tail = new THREE.ConeGeometry(0.068, 0.2, 8);
-    tail.rotateX(-Math.PI * 0.68);
-    tail.translate(0, 1.03, -0.71);
-    parts.push(toColoredGeo(tail, 0xe0d8cc));
-
-    // 颈根冬毛围领（与活动颈部衔接自然，低头抬头都不穿帮）
-    const collar = new THREE.SphereGeometry(0.18, 10, 8);
-    collar.scale(0.92, 1.05, 1.02);
-    collar.translate(0, 1.07, 0.46);
-    parts.push(toColoredGeo(collar, creamHex));
-
-    // 四条修长优雅的鹿腿（自然错落站姿 + 上腿/下腿/深色偶蹄）
-    const legs: { x: number; z: number; upperTilt: number; lowerTilt: number }[] = [
-      { x: -0.145, z: 0.37, upperTilt: 0.06, lowerTilt: -0.04 },
-      { x: 0.145, z: 0.32, upperTilt: -0.07, lowerTilt: 0.05 },
-      { x: -0.155, z: -0.43, upperTilt: -0.14, lowerTilt: 0.1 },
-      { x: 0.155, z: -0.38, upperTilt: -0.08, lowerTilt: 0.06 },
+    // 1) 高精度一体化有机雕塑驯鹿躯干（30 站平滑样条插值 + 24 径向段，修长优雅北欧鹿体态）
+    const rawSpine: [number, number][] = [
+      [0.004, -0.66],
+      [0.088, -0.61],
+      [0.175, -0.53],
+      [0.228, -0.42], // 圆润后臀
+      [0.232, -0.28],
+      [0.208, -0.13], // 优雅收束侧腰
+      [0.218, 0.04],
+      [0.238, 0.2],   // 匀称胸廓
+      [0.244, 0.34],  // 肩胛与冬季绒毛胸领
+      [0.21, 0.47],   // 优雅收束胸前（告别过圆鸽胸）
+      [0.138, 0.56],
+      [0.004, 0.61],
     ];
+    const spineCurve = new THREE.SplineCurve(rawSpine.map(([r, z]) => new THREE.Vector2(r, z)));
+    const lathePts = spineCurve.getPoints(30);
+    for (const p of lathePts) {
+      if (p.x < 0.002) p.x = 0.002;
+    }
+    const torso = new THREE.LatheGeometry(lathePts, 24);
+    torso.rotateX(Math.PI / 2);
 
-    for (const lg of legs) {
-      const upper = new THREE.CylinderGeometry(0.072, 0.042, 0.5, 8);
-      upper.rotateX(lg.upperTilt);
-      upper.translate(lg.x, 0.75, lg.z);
-      parts.push(toColoredGeo(upper, 0x684934));
+    const tPos = torso.attributes.position;
+    for (let i = 0; i < tPos.count; i++) {
+      let x = tPos.getX(i);
+      let y = tPos.getY(i);
+      const z = tPos.getZ(i);
 
-      const knee = new THREE.SphereGeometry(0.044, 7, 6);
-      knee.translate(lg.x, 0.5, lg.z + lg.upperTilt * 0.18);
-      parts.push(toColoredGeo(knee, lowerLegHex));
+      // 鹿科胸腔竖深、下胸骨柔和收束的卵圆解剖截面
+      x *= 0.8;
+      const lowerNarrow = y < 0 ? 1 - THREE.MathUtils.smoothstep(-y, 0.04, 0.26) * 0.18 : 1.0;
+      x *= lowerNarrow;
+      y *= 1.08;
 
-      const lower = new THREE.CylinderGeometry(0.039, 0.028, 0.44, 7);
-      lower.rotateX(lg.lowerTilt);
-      lower.translate(lg.x, 0.28, lg.z + lg.upperTilt * 0.14);
-      parts.push(toColoredGeo(lower, lowerLegHex));
+      const dWithers = (z - 0.29) / 0.25;
+      const dFlank = (z + 0.17) / 0.22;
+      const dCroup = (z + 0.41) / 0.22;
+      const dBrisket = (z - 0.3) / 0.24;
+      const withers = Math.exp(-dWithers * dWithers);
+      const flankTuck = Math.exp(-dFlank * dFlank);
+      const croup = Math.exp(-dCroup * dCroup);
+      const brisket = Math.exp(-dBrisket * dBrisket);
 
-      const hoof = new THREE.CylinderGeometry(0.032, 0.044, 0.085, 7);
-      hoof.translate(lg.x, 0.04, lg.z + lg.upperTilt * 0.12);
-      parts.push(toColoredGeo(hoof, hoofHex));
+      if (y > 0) {
+        y += withers * 0.042 + croup * 0.02;
+      } else {
+        y += flankTuck * 0.068 - brisket * 0.032;
+      }
+      x *= 1 + withers * 0.04 + croup * 0.075 - flankTuck * 0.045;
+
+      tPos.setXYZ(i, x, y + 1.0, z);
+    }
+    tPos.needsUpdate = true;
+    torso.computeVertexNormals();
+    parts.push(toColoredGeo(torso, tawnyFlankHex, shadeCoat));
+
+    // 2) 自然融入肩颈交界的柔和冬季胸领过渡（低头啃雪与抬头张望脊线皆浑然顺滑！）
+    const shoulderBlend = new THREE.SphereGeometry(0.195, 16, 12);
+    shoulderBlend.scale(0.84, 1.04, 1.08);
+    shoulderBlend.translate(0, 1.06, 0.39);
+    parts.push(toColoredGeo(shoulderBlend, tawnyFlankHex, shadeCoat));
+
+    // 3) 蓬松短白鹿尾（微垂带背部暗栗毛带）
+    const tail = createSculptedTube(
+      [
+        [0, 1.04, -0.61],
+        [0, 0.98, -0.7],
+        [0, 0.89, -0.74],
+      ],
+      [0.064, 0.054, 0.016],
+      8,
+      10,
+      { ovalX: 0.86, ovalY: 1.0 },
+    );
+    parts.push(
+      toColoredGeo(tail, 0xe4ddd1, (_x, y, _z, col) => {
+        const topStreak = THREE.MathUtils.smoothstep(y, 0.99, 1.07);
+        col.lerp(tmpSable, topStreak * 0.55);
+      }),
+    );
+
+    // 4) 四条优雅流线解剖学雕塑鹿腿（肩肌/大腿自然无缝融入躯干，柔和鹿科飞节折角 + 宽阔雪地偶蹄）
+    const buildHoofAndDewclaw = (hx: number, hz: number, yawBias: number) => {
+      for (const toe of [-1, 1]) {
+        const claw = new THREE.CylinderGeometry(0.019, 0.026, 0.072, 8);
+        claw.scale(0.84, 1.0, 1.38);
+        claw.rotateX(0.14);
+        claw.rotateY(yawBias + toe * 0.1);
+        claw.translate(hx + toe * 0.016, 0.036, hz + 0.012);
+        parts.push(toColoredGeo(claw, hoofHex));
+      }
+      const coronet = new THREE.CylinderGeometry(0.024, 0.031, 0.038, 10);
+      coronet.translate(hx, 0.076, hz - 0.002);
+      parts.push(toColoredGeo(coronet, 0xd0c5b3));
+      const dew = new THREE.SphereGeometry(0.013, 6, 5);
+      dew.scale(1.1, 0.85, 1.2);
+      dew.translate(hx, 0.102, hz - 0.026);
+      parts.push(toColoredGeo(dew, hoofHex));
+    };
+
+    const shadeLeg = (x: number, y: number, z: number, col: THREE.Color) => {
+      const upperBlend = THREE.MathUtils.smoothstep(y, 0.52, 0.94);
+      col.copy(tmpDarkLeg).lerp(tmpTawny, upperBlend);
+      // 大腿与肩根顶缘与躯干侧腹色自然衔接
+      const shinDark = THREE.MathUtils.smoothstep(0.42 - y, 0.0, 0.28);
+      col.multiplyScalar(1 - shinDark * 0.14);
+      const innerCream =
+        THREE.MathUtils.smoothstep(0.12 - Math.abs(x), 0, 0.08) *
+        THREE.MathUtils.smoothstep(y, 0.62, 0.92);
+      col.lerp(tmpCream, innerCream * 0.35);
+      const frontCream =
+        THREE.MathUtils.smoothstep(z, 0.32, 0.45) *
+        THREE.MathUtils.smoothstep(y, 0.78, 0.98);
+      col.lerp(tmpCream, frontCream * 0.28);
+    };
+
+    // 前左/前右腿（肩根收束深嵌胸廓零端盖外露，柔和自然错步站姿）
+    const frontLegs: { x: number; zShift: number; stride: number }[] = [
+      { x: -0.136, zShift: 0.025, stride: 0.045 },
+      { x: 0.136, zShift: -0.025, stride: -0.035 },
+    ];
+    for (const fl of frontLegs) {
+      const s = fl.x < 0 ? -1 : 1;
+      const zBase = 0.3 + fl.zShift;
+      const footZ = zBase + 0.03 + fl.stride;
+      const legGeo = createSculptedTube(
+        [
+          [fl.x * 0.62, 1.04, zBase - 0.01],                     // 顶端收细深嵌胸廓内侧，绝不露端盖
+          [fl.x * 0.88, 0.9, zBase - 0.015],                     // 饱满肩臂肌
+          [fl.x * 0.98, 0.72, zBase - 0.035],                    // 肘部微收
+          [fl.x * 0.98, 0.46, zBase + 0.005 + fl.stride * 0.45], // 腕关节（前膝）
+          [fl.x * 0.96, 0.14, footZ - 0.024],                    // 球节
+          [fl.x * 0.96, 0.068, footZ],                           // 蹄冠
+        ],
+        [0.062, 0.088, 0.056, 0.035, 0.024, 0.026],
+        20,
+        12,
+        { ovalX: 0.85, ovalY: 1.08, capStart: true, capEnd: false },
+      );
+      parts.push(toColoredGeo(legGeo, tawnyFlankHex, shadeLeg));
+      buildHoofAndDewclaw(fl.x * 0.96, footZ, s * 0.05);
+    }
+
+    // 后左/后右腿（大腿根收束深嵌后臀内侧零台阶端盖，自然舒展的鹿科飞节折角！）
+    const hindLegs: { x: number; zShift: number; stride: number }[] = [
+      { x: -0.142, zShift: -0.015, stride: -0.025 },
+      { x: 0.142, zShift: 0.025, stride: 0.035 },
+    ];
+    for (const hl of hindLegs) {
+      const s = hl.x < 0 ? -1 : 1;
+      const zHip = -0.36 + hl.zShift;
+      const footZ = zHip - 0.055 + hl.stride;
+      const legGeo = createSculptedTube(
+        [
+          [hl.x * 0.58, 1.04, zHip + 0.02],                     // 顶端收细深嵌后臀中心，彻底杜绝髋部端盖外露！
+          [hl.x * 0.88, 0.9, zHip + 0.015],                     // 饱满股部肌肉与臀廓浑然一体
+          [hl.x * 0.98, 0.72, zHip + 0.038],                    // 柔和前弓膝部（Stifle）
+          [hl.x * 0.98, 0.46, zHip - 0.085 + hl.stride * 0.4],  // 优雅自然飞节微折（Hock）
+          [hl.x * 0.96, 0.14, footZ - 0.022],                   // 球节
+          [hl.x * 0.96, 0.068, footZ],                          // 蹄冠
+        ],
+        [0.068, 0.104, 0.066, 0.037, 0.024, 0.026],
+        22,
+        12,
+        { ovalX: 0.84, ovalY: 1.12, capStart: true, capEnd: false },
+      );
+      parts.push(toColoredGeo(legGeo, tawnyFlankHex, shadeLeg));
+      buildHoofAndDewclaw(hl.x * 0.96, footZ, s * 0.06);
     }
 
     return mergeStrict(parts);
   }
 
   /**
-   * 以颈根 (0, 1.06, 0.46) 为枢轴原点雕塑抬颈、纤长鹿首、湿润鼻尖、眼睛与灵动双耳
+   * 以颈根 (0, 1.1, 0.38) 为枢轴原点雕塑优雅 S 弯长颈、柔顺冬毛喉鬃、写实驯鹿首吻、温润黑眸与微凹双耳
    */
   private buildReindeerHeadGeometry(): THREE.BufferGeometry {
     const parts: THREE.BufferGeometry[] = [];
-    const coatHex = 0x73523b;
-    const maneHex = 0xd6cab7;
+    const sableHex = 0x523928;
+    const coatHex = 0x7b5840;
+    const muzzleHex = 0xb9aa98;
+    const maneHex = 0xd2c6b3;
+    const innerEarHex = 0xcbb6a0;
+    const noseHex = 0x171210;
 
-    // 优雅微昂的脖颈
-    const neckCurve = new THREE.CatmullRomCurve3([
-      new THREE.Vector3(0, -0.04, -0.03),
-      new THREE.Vector3(0, 0.18, 0.11),
-      new THREE.Vector3(0, 0.42, 0.24),
-    ]);
-    const neck = new THREE.TubeGeometry(neckCurve, 10, 0.115, 9, false);
+    // 1) 优雅微向前昂的自然 S 弧肌肉脖颈（根部紧贴枢轴深嵌肩隆，低头啃雪脊线顺滑无凸起！）
+    const neck = createSculptedTube(
+      [
+        [0, -0.04, -0.05],
+        [0, 0.08, 0.04],
+        [0, 0.25, 0.17],
+        [0, 0.43, 0.28],
+      ],
+      [0.152, 0.128, 0.102, 0.088],
+      18,
+      14,
+      { ovalX: 0.84, ovalY: 1.12 },
+    );
     parts.push(
-      toColoredGeo(neck, coatHex, (_x, y, z, col) => {
-        const frontCream = THREE.MathUtils.smoothstep(z - y * 0.28, 0.04, 0.15);
-        col.lerp(new THREE.Color(maneHex), frontCream * 0.82);
+      toColoredGeo(neck, coatHex, (x, y, z, col) => {
+        const backDark = THREE.MathUtils.smoothstep(y * 0.62 - z, -0.02, 0.18);
+        col.lerp(new THREE.Color(sableHex), backDark * 0.48);
+        // 柔和过渡的温暖灰奶白颈前冬毛（绝不生硬发白）
+        const frontCream =
+          THREE.MathUtils.smoothstep(z - y * 0.42, 0.0, 0.18) *
+          (1 - THREE.MathUtils.smoothstep(Math.abs(x), 0.06, 0.15) * 0.65);
+        col.lerp(new THREE.Color(maneHex), frontCream * 0.72);
+        const fur = Math.sin(x * 26 + y * 22) * 0.022;
+        col.offsetHSL(0, 0, fur);
       }),
     );
 
-    // 颈前蓬松浅色冬鬃
-    const mane = new THREE.SphereGeometry(0.115, 8, 8);
-    mane.scale(0.8, 1.55, 0.72);
-    mane.rotateX(0.45);
-    mane.translate(0, 0.16, 0.17);
-    parts.push(toColoredGeo(mane, maneHex));
-
-    // 颅骨
-    const skull = new THREE.SphereGeometry(0.115, 10, 8);
-    skull.scale(0.92, 0.94, 1.32);
-    skull.translate(0, 0.47, 0.31);
-    parts.push(toColoredGeo(skull, coatHex));
-
-    // 修长鹿吻与浅灰绒鼻梁
-    const snout = new THREE.CylinderGeometry(0.052, 0.084, 0.27, 9);
-    snout.rotateX(Math.PI * 0.5 + 0.32);
-    snout.translate(0, 0.41, 0.49);
+    // 柔和垂坠的冬季喉鬃毛垂（自然贴合喉下弧线，无缝融入下颌与前胸）
+    const throatMane = createSculptedTube(
+      [
+        [0, -0.07, 0.04],
+        [0, 0.06, 0.17],
+        [0, 0.22, 0.25],
+        [0, 0.37, 0.3],
+      ],
+      [0.092, 0.082, 0.056, 0.036],
+      12,
+      10,
+      { ovalX: 0.82, ovalY: 0.96 },
+    );
     parts.push(
-      toColoredGeo(snout, 0x8b6c55, (_x, _y, z, col) => {
-        const tipT = THREE.MathUtils.smoothstep(z, 0.46, 0.61);
-        col.lerp(new THREE.Color(0xc2b6a6), tipT * 0.68);
+      toColoredGeo(throatMane, maneHex, (_x, y, _z, col) => {
+        const topBlend = THREE.MathUtils.smoothstep(y, 0.26, 0.38);
+        col.lerp(new THREE.Color(coatHex), topBlend * 0.42);
       }),
     );
 
-    // 黑色湿润鼻头
-    const nose = new THREE.SphereGeometry(0.048, 8, 6);
-    nose.scale(1.02, 0.85, 0.86);
-    nose.translate(0, 0.365, 0.62);
-    parts.push(toColoredGeo(nose, 0x221b18));
+    // 2) 真实北欧驯鹿头部比例：饱满温和颅顶 + 匀称柔顺微弓鼻梁 + 圆润绒毛鹿吻
+    const headProfile = createSculptedTube(
+      [
+        [0, 0.455, 0.22], // 后枕骨无缝承接颈顶
+        [0, 0.484, 0.31], // 宽润额颅
+        [0, 0.452, 0.41], // 温和微弓鼻梁
+        [0, 0.41, 0.51],  // 匀称中段吻部
+        [0, 0.382, 0.585], // 圆润绒毛唇吻
+      ],
+      [0.096, 0.112, 0.086, 0.068, 0.058],
+      18,
+      14,
+      { ovalX: 0.9, ovalY: 1.02 },
+    );
+    parts.push(
+      toColoredGeo(headProfile, coatHex, (x, y, z, col) => {
+        const crownDark =
+          THREE.MathUtils.smoothstep(y, 0.47, 0.56) *
+          THREE.MathUtils.smoothstep(0.48 - z, 0, 0.22);
+        col.lerp(new THREE.Color(sableHex), crownDark * 0.55);
+        const bridgeDark =
+          THREE.MathUtils.smoothstep(z, 0.36, 0.53) *
+          THREE.MathUtils.smoothstep(y, 0.41, 0.48) *
+          (1 - THREE.MathUtils.smoothstep(Math.abs(x), 0.03, 0.07));
+        col.lerp(new THREE.Color(sableHex), bridgeDark * 0.35);
+        // 驯鹿标志性绒毛浅灰白唇吻与下颌
+        const muzzleT = THREE.MathUtils.smoothstep(z, 0.48, 0.59);
+        col.lerp(new THREE.Color(muzzleHex), muzzleT * 0.72);
+        const chinCream =
+          THREE.MathUtils.smoothstep(0.41 - y, 0, 0.07) *
+          THREE.MathUtils.smoothstep(z, 0.36, 0.56);
+        col.lerp(new THREE.Color(maneHex), chinCream * 0.58);
+      }),
+    );
 
-    // 柔和深色双眸
+    // 3) 湿润黑亮宽润鼻头（紧贴绒吻前端）
+    const nose = new THREE.SphereGeometry(0.044, 10, 8);
+    nose.scale(1.12, 0.84, 0.82);
+    nose.translate(0, 0.384, 0.606);
+    parts.push(toColoredGeo(nose, noseHex));
+
+    // 4) 柔和贴合颅侧的深邃黑眸与微凹叶形双耳（外毛深栗 + 内耳廓暖浅绒，零眉毛鼓包）
     for (const side of [-1, 1]) {
-      const eye = new THREE.SphereGeometry(0.021, 6, 6);
-      eye.translate(side * 0.092, 0.495, 0.37);
-      parts.push(toColoredGeo(eye, 0x111014));
+      const eyeSocket = new THREE.SphereGeometry(0.025, 8, 7);
+      eyeSocket.scale(0.7, 0.9, 1.05);
+      eyeSocket.translate(side * 0.084, 0.474, 0.382);
+      parts.push(toColoredGeo(eyeSocket, 0x261b15));
 
-      // 灵动叶形双耳（向外微翘）
-      const ear = new THREE.SphereGeometry(0.052, 7, 6);
-      ear.scale(0.45, 1.55, 0.75);
-      ear.rotateZ(-side * 0.65);
-      ear.rotateX(-0.22);
-      ear.translate(side * 0.125, 0.57, 0.23);
-      parts.push(toColoredGeo(ear, 0x694a36));
+      const eye = new THREE.SphereGeometry(0.021, 9, 8);
+      eye.translate(side * 0.09, 0.474, 0.386);
+      parts.push(toColoredGeo(eye, 0x0a0a0f));
+
+      // 微凹警觉尖耳：饱满外耳壳 + 内耳廓微凹弧面，360° 自然立体
+      const earOuter = new THREE.SphereGeometry(0.056, 12, 9);
+      const ep = earOuter.attributes.position;
+      for (let i = 0; i < ep.count; i++) {
+        let ex = ep.getX(i);
+        let ey = ep.getY(i);
+        let ez = ep.getZ(i);
+        const tipT = THREE.MathUtils.clamp((ey + 0.056) / 0.112, 0, 1);
+        const taper = Math.sin(tipT * Math.PI * 0.88 + 0.12) * (1 - tipT * 0.35);
+        ex *= 0.72 * (0.45 + 0.65 * taper);
+        ey *= 1.62;
+        const cup =
+          ez > 0
+            ? -0.015 * Math.sin(tipT * Math.PI) * (1 - Math.min(1, Math.abs(ex) / 0.035))
+            : 0;
+        ez = ez * 0.42 + cup;
+        ep.setXYZ(i, ex, ey, ez);
+      }
+      ep.needsUpdate = true;
+      earOuter.computeVertexNormals();
+      earOuter.rotateZ(-side * 0.72);
+      earOuter.rotateY(side * 0.32);
+      earOuter.rotateX(-0.18);
+      earOuter.translate(side * 0.118, 0.545, 0.225);
+      parts.push(
+        toColoredGeo(earOuter, 0x624532, (x, y, z, col) => {
+          const frontFace = THREE.MathUtils.smoothstep(z, 0.22, 0.255);
+          const midEar =
+            THREE.MathUtils.smoothstep(y, 0.52, 0.58) *
+            (1 - THREE.MathUtils.smoothstep(Math.abs(x), 0.14, 0.19));
+          col.lerp(new THREE.Color(innerEarHex), frontFace * midEar * 0.85);
+        }),
+      );
     }
 
     return mergeStrict(parts);
   }
 
   /**
-   * 以颅顶角基 (0, 0.54, 0.27) 为本地原点的对称分叉曲线北欧驯鹿角（支持不同个体角幅缩放而零悬浮/穿模！）
+   * 以颅顶角基 (0, 0.555, 0.275) 为本地原点的宏伟曲线分叉北欧驯鹿角
+   * 包含角基珠环、C 弧主干、标志性前探分叉眉叉（Brow Tine）、中段副叉与优雅上冠多叉，由暖栗渐变为象牙骨色
    */
   private buildReindeerAntlerGeometry(): THREE.BufferGeometry {
     const parts: THREE.BufferGeometry[] = [];
-    const antlerHex = 0xcbbda5;
+    const baseChestnut = new THREE.Color(0x886b52);
+    const midWarmBone = new THREE.Color(0xcab99f);
+    const tipIvory = new THREE.Color(0xe8decb);
     const ox = 0;
-    const oy = 0.54;
-    const oz = 0.27;
+    const oy = 0.555;
+    const oz = 0.275;
 
-    const addBranch = (pts: [number, number, number][], rStart: number, rEnd: number, segs: number) => {
-      const curve = new THREE.CatmullRomCurve3(pts.map(([x, y, z]) => new THREE.Vector3(x - ox, y - oy, z - oz)));
-      const tube = new THREE.TubeGeometry(curve, segs, (rStart + rEnd) * 0.5, 6, false);
-      // 沿曲线微收尖，让鹿角自然纤细
-      const pos = tube.attributes.position;
-      const center = new THREE.Vector3();
-      const v = new THREE.Vector3();
-      const ringSize = 7; // radialSegments + 1
-      for (let i = 0; i <= segs; i++) {
-        const t = i / segs;
-        curve.getPointAt(t, center);
-        const taper = THREE.MathUtils.lerp(rStart, rEnd, t) / ((rStart + rEnd) * 0.5);
-        for (let j = 0; j < ringSize; j++) {
-          const idx = i * ringSize + j;
-          if (idx >= pos.count) continue;
-          v.fromBufferAttribute(pos, idx).sub(center).multiplyScalar(taper).add(center);
-          pos.setXYZ(idx, v.x, v.y, v.z);
-        }
+    const shadeAntler = (_x: number, y: number, z: number, col: THREE.Color) => {
+      const h = THREE.MathUtils.clamp((y + Math.max(0, z) * 0.45) / 0.78, 0, 1);
+      if (h < 0.45) {
+        col.copy(baseChestnut).lerp(midWarmBone, h / 0.45);
+      } else {
+        col.copy(midWarmBone).lerp(tipIvory, (h - 0.45) / 0.55);
       }
-      pos.needsUpdate = true;
-      tube.computeVertexNormals();
-      parts.push(toColoredGeo(tube, antlerHex));
+    };
+
+    const addBranch = (pts: [number, number, number][], radii: number[], segs: number) => {
+      const localPts = pts.map(([x, y, z]): [number, number, number] => [x - ox, y - oy, z - oz]);
+      const geo = createSculptedTube(localPts, radii, segs, 7, { capStart: true, capEnd: true });
+      parts.push(toColoredGeo(geo, 0xd8cbb4, shadeAntler));
     };
 
     for (const s of [-1, 1]) {
-      // 主角干：从额骨向后外扬再优美向前上方弯曲成 C 弧
+      // 额骨角基小珠环（Pedicle burr）
+      const burr = new THREE.TorusGeometry(0.024, 0.008, 6, 10);
+      burr.rotateX(Math.PI / 2 - 0.25);
+      burr.rotateZ(-s * 0.25);
+      burr.translate(s * 0.052, 0.01, 0);
+      parts.push(toColoredGeo(burr, 0x765b45));
+
+      // 主角干：自额顶向后外扬再优美向前上方收出修长琴弓 C 弧
       addBranch(
         [
-          [s * 0.055, 0.54, 0.27],
-          [s * 0.15, 0.74, 0.15],
-          [s * 0.28, 0.94, 0.15],
-          [s * 0.27, 1.12, 0.31],
-          [s * 0.19, 1.21, 0.47],
+          [s * 0.05, 0.545, 0.275],
+          [s * 0.145, 0.72, 0.15],
+          [s * 0.285, 0.93, 0.145],
+          [s * 0.295, 1.13, 0.29],
+          [s * 0.215, 1.24, 0.47],
+          [s * 0.145, 1.28, 0.56],
         ],
-        0.022,
-        0.008,
-        12,
+        [0.025, 0.021, 0.018, 0.015, 0.01, 0.0045],
+        16,
       );
-      // 驯鹿标志性前探眉叉（Brow tine）
+
+      // 驯鹿标志性前探眉叉（Brow Tine / 雪铲微掌叉，左右略带自然不对称感）
+      const browReach = s > 0 ? 0.56 : 0.5;
       addBranch(
         [
-          [s * 0.085, 0.62, 0.23],
-          [s * 0.095, 0.67, 0.38],
-          [s * 0.065, 0.7, 0.51],
+          [s * 0.082, 0.61, 0.23],
+          [s * 0.088, 0.665, 0.38],
+          [s * 0.055, 0.705, browReach],
         ],
-        0.015,
-        0.007,
-        6,
+        [0.016, 0.013, 0.005],
+        8,
       );
-      // 中段前伸副叉（Bez tine）
+      if (s > 0) {
+        addBranch(
+          [
+            [0.082, 0.675, 0.42],
+            [0.032, 0.75, 0.51],
+          ],
+          [0.011, 0.0045],
+          5,
+        );
+      }
+
+      // 中段前伸副叉（Bez Tine）+ 副分叉
       addBranch(
         [
-          [s * 0.21, 0.84, 0.15],
-          [s * 0.24, 0.91, 0.3],
-          [s * 0.2, 0.97, 0.42],
+          [s * 0.215, 0.835, 0.15],
+          [s * 0.245, 0.915, 0.31],
+          [s * 0.195, 0.99, 0.455],
         ],
-        0.014,
-        0.006,
-        6,
+        [0.015, 0.011, 0.0045],
+        8,
       );
-      // 上端双冠叉
       addBranch(
         [
-          [s * 0.28, 1.01, 0.21],
-          [s * 0.35, 1.17, 0.22],
+          [s * 0.235, 0.905, 0.29],
+          [s * 0.285, 1.01, 0.37],
         ],
-        0.012,
-        0.005,
+        [0.01, 0.004],
         5,
       );
+
+      // 后上端优雅三冠叉（Crown Forks）
       addBranch(
         [
-          [s * 0.25, 1.1, 0.3],
-          [s * 0.31, 1.25, 0.38],
+          [s * 0.295, 1.01, 0.205],
+          [s * 0.375, 1.15, 0.19],
+          [s * 0.405, 1.24, 0.23],
         ],
-        0.011,
-        0.005,
+        [0.013, 0.009, 0.004],
+        7,
+      );
+      addBranch(
+        [
+          [s * 0.28, 1.115, 0.295],
+          [s * 0.34, 1.255, 0.355],
+          [s * 0.335, 1.32, 0.42],
+        ],
+        [0.012, 0.008, 0.004],
+        7,
+      );
+      addBranch(
+        [
+          [s * 0.235, 1.205, 0.41],
+          [s * 0.265, 1.315, 0.485],
+        ],
+        [0.01, 0.004],
         5,
       );
     }
@@ -498,6 +878,9 @@ export class LivingWorld {
     this.reindeerBodyMesh = new THREE.InstancedMesh(bodyGeo, coatMat, count);
     this.reindeerHeadMesh = new THREE.InstancedMesh(headGeo, coatMat, count);
     this.reindeerAntlerMesh = new THREE.InstancedMesh(antlerGeo, antlerMat, count);
+    this.reindeerBodyMesh.name = 'reindeer_body';
+    this.reindeerHeadMesh.name = 'reindeer_head';
+    this.reindeerAntlerMesh.name = 'reindeer_antlers';
 
     for (const m of [this.reindeerBodyMesh, this.reindeerHeadMesh, this.reindeerAntlerMesh]) {
       m.castShadow = true;
@@ -910,142 +1293,917 @@ export class LivingWorld {
     this.group.add(this.carolersGroup);
   }
 
-  // ==================== 4. 环湖主干道远景冬夜巡航轿车 ====================
+  // ==================== 4. 环湖主干道北欧冬季豪华旅行 SUV（Volvo V90 Cross Country） ====================
+
+  /**
+   * 雕塑高精度冬季多辐轮毂：圆润倒角宽胎面冬季胎 + 凹面五双辐银色合金轮辋 + 制动盘/卡钳 + 中心轮毂盖
+   * side = +1 表示左轮（轮辋朝 +X），side = -1 表示右轮（轮辋朝 -X）
+   */
+  private buildPassingCarWheelGeometry(side: 1 | -1): THREE.BufferGeometry {
+    const parts: THREE.BufferGeometry[] = [];
+    const R = PASSING_CAR_WHEEL_RADIUS;
+    const tireDark = 0x111317;
+    const tireTread = 0x1a1e24;
+    const alloySilver = 0xd6dfe9;
+    const alloyBright = 0xe8eef6;
+    const innerBarrel = 0x262d38;
+    const rotorSteel = 0x677180;
+    const caliperDark = 0x2c333f;
+
+    // 1) 圆润倒角宽胎面冬季轮胎（LatheGeometry 绕 X 轴旋转，告别生硬直筒）
+    const tireProfile = [
+      new THREE.Vector2(0.228, -0.104),
+      new THREE.Vector2(0.285, -0.122),
+      new THREE.Vector2(0.348, -0.118),
+      new THREE.Vector2(R - 0.006, -0.098),
+      new THREE.Vector2(R, -0.052),
+      new THREE.Vector2(R, 0.052),
+      new THREE.Vector2(R - 0.006, 0.098),
+      new THREE.Vector2(0.348, 0.118),
+      new THREE.Vector2(0.285, 0.122),
+      new THREE.Vector2(0.228, 0.104),
+      new THREE.Vector2(0.214, 0.088),
+      new THREE.Vector2(0.214, -0.088),
+      new THREE.Vector2(0.228, -0.104),
+    ];
+    const tireGeo = new THREE.LatheGeometry(tireProfile, 24);
+    // Lathe 轴为 Y，绕 Z 旋 -90° 后 Y 映射到 +X（轮轴方向）
+    tireGeo.rotateZ(-Math.PI / 2);
+    parts.push(
+      toColoredGeo(tireGeo, tireDark, (x, y, z, col) => {
+        const rad = Math.hypot(y, z);
+        const onTread = THREE.MathUtils.smoothstep(rad, 0.345, R);
+        const treadRib = 0.5 + 0.5 * Math.sin(Math.atan2(y, z) * 24 + Math.abs(x) * 18);
+        col.lerp(new THREE.Color(tireTread), onTread * (0.45 + 0.35 * treadRib));
+      }),
+    );
+
+    // 2) 外圈精车银色轮辋唇边 + 深灰内桶
+    const rimLip = new THREE.TorusGeometry(0.23, 0.015, 8, 22);
+    rimLip.rotateY(Math.PI / 2);
+    rimLip.translate(side * 0.096, 0, 0);
+    parts.push(toColoredGeo(rimLip, alloyBright));
+
+    const barrel = new THREE.CylinderGeometry(0.216, 0.216, 0.175, 18, 1, true);
+    barrel.rotateZ(Math.PI / 2);
+    barrel.translate(-side * 0.006, 0, 0);
+    parts.push(toColoredGeo(barrel, innerBarrel));
+
+    // 3) 轮辐后方通风刹车盘与深灰卡钳（转轮时透出精致机械层次）
+    const rotor = new THREE.CylinderGeometry(0.168, 0.168, 0.022, 16);
+    rotor.rotateZ(Math.PI / 2);
+    rotor.translate(side * 0.014, 0, 0);
+    parts.push(toColoredGeo(rotor, rotorSteel));
+
+    const caliper = new THREE.BoxGeometry(0.052, 0.095, 0.062);
+    caliper.translate(side * 0.024, 0.03, -0.125);
+    parts.push(toColoredGeo(caliper, caliperDark));
+
+    // 4) 北欧五双辐凹面银色合金轮辐（10 根纤细斜辐组成 5 组优雅 V 辐）
+    const spokeCount = 5;
+    for (let i = 0; i < spokeCount; i++) {
+      const baseAngle = (i / spokeCount) * Math.PI * 2;
+      for (const pair of [-1, 1]) {
+        const a0 = baseAngle + pair * 0.12;
+        const a1 = baseAngle + pair * 0.2;
+        const p0: [number, number, number] = [
+          side * 0.064,
+          Math.cos(a0) * 0.056,
+          Math.sin(a0) * 0.056,
+        ];
+        const p1: [number, number, number] = [
+          side * 0.094,
+          Math.cos(a1) * 0.224,
+          Math.sin(a1) * 0.224,
+        ];
+        const spoke = createSculptedTube([p0, p1], [0.014, 0.011], 3, 6, {
+          capStart: true,
+          capEnd: true,
+        });
+        parts.push(toColoredGeo(spoke, alloySilver));
+      }
+    }
+
+    // 5) 中心银色轮毂凸台、5 颗轮毂螺栓与深色徽标盖
+    const hubBoss = new THREE.CylinderGeometry(0.062, 0.07, 0.042, 12);
+    hubBoss.rotateZ(Math.PI / 2);
+    hubBoss.translate(side * 0.066, 0, 0);
+    parts.push(toColoredGeo(hubBoss, alloySilver));
+
+    const hubCap = new THREE.CylinderGeometry(0.031, 0.031, 0.012, 12);
+    hubCap.rotateZ(Math.PI / 2);
+    hubCap.translate(side * 0.088, 0, 0);
+    parts.push(toColoredGeo(hubCap, 0x1a222c));
+
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * Math.PI * 2 + 0.31;
+      const lug = new THREE.CylinderGeometry(0.007, 0.007, 0.018, 6);
+      lug.rotateZ(Math.PI / 2);
+      lug.translate(side * 0.082, Math.cos(a) * 0.044, Math.sin(a) * 0.044);
+      parts.push(toColoredGeo(lug, 0x3b4452));
+    }
+
+    return mergeStrict(parts);
+  }
+
+  /**
+   * 采样主干道在指定曲线参数 t 与车道偏置上的精确雪路表面高度及轮距横向坡度（严格匹配 town.ts 5 点微拱路面带）
+   */
+  private samplePassingCarRoadPoint(
+    tCurve: number,
+    laneOffset: number,
+  ): {
+    wx: number;
+    wy: number;
+    wz: number;
+    fx: number;
+    fz: number;
+    hLeftTrack: number;
+    hRightTrack: number;
+  } {
+    const tWrapped = ((tCurve % 1) + 1) % 1;
+    const p = this.mainLoop.getPointAt(tWrapped);
+    const tan = this.mainLoop.getTangentAt(tWrapped);
+    const len = Math.hypot(tan.x, tan.z) || 1;
+    const fx = tan.x / len;
+    const fz = tan.z / len;
+    const rx = -fz;
+    const rz = fx;
+
+    const roadLiftAt = (lat: number): number => {
+      const absU = Math.min(0.5, Math.abs(lat) / 8.4);
+      if (absU <= 0.34) {
+        return THREE.MathUtils.lerp(0.086, 0.072, absU / 0.34);
+      }
+      return THREE.MathUtils.lerp(0.072, 0.012, (absU - 0.34) / 0.16);
+    };
+
+    const wx = p.x + rx * laneOffset;
+    const wz = p.z + rz * laneOffset;
+    const trackHalf = 0.85;
+    // 本地 +X 为左轮（-rx 方向），本地 -X 为右轮（+rx 方向）
+    const lx = wx - rx * trackHalf;
+    const lz = wz - rz * trackHalf;
+    const rtx = wx + rx * trackHalf;
+    const rtz = wz + rz * trackHalf;
+
+    const hLeftTrack = getTerrainHeight(lx, lz) + roadLiftAt(laneOffset - trackHalf);
+    const hRightTrack = getTerrainHeight(rtx, rtz) + roadLiftAt(laneOffset + trackHalf);
+    const hCenter = getTerrainHeight(wx, wz) + roadLiftAt(laneOffset);
+    const wy = Math.max(hCenter, (hLeftTrack + hRightTrack) * 0.5);
+    return { wx, wy, wz, fx, fz, hLeftTrack, hRightTrack };
+  }
 
   private buildPassingWinterCar(): void {
     const net = getRoadNetwork();
     this.mainLoop = net.mainLoop;
     this.mainLoopLength = Math.max(100, this.mainLoop.getLength());
+    this.passingCarGroup.name = 'passing_touring_suv';
 
-    const bodyParts: THREE.BufferGeometry[] = [];
-    const paintHex = 0x1a2533; // 深午夜冬蓝灰金属漆
-    const trimHex = 0x11151b;
-    const glassHex = 0x0d1722;
-    const snowCapHex = 0xc9d7e6;
-    const rimHex = 0x808b9a;
+    const paintParts: THREE.BufferGeometry[] = [];
+    const trimSnowParts: THREE.BufferGeometry[] = [];
+    const glassParts: THREE.BufferGeometry[] = [];
+    const ambientLitParts: THREE.BufferGeometry[] = [];
+    const hlParts: THREE.BufferGeometry[] = [];
+    const tlParts: THREE.BufferGeometry[] = [];
 
-    // 车身下盘与流线前舱/后备箱（车头朝 +Z）
-    const lowerChassis = new THREE.BoxGeometry(1.82, 0.56, 4.38);
-    lowerChassis.translate(0, 0.58, 0);
-    bodyParts.push(toColoredGeo(lowerChassis, paintHex));
+    // 北欧深松林青黛金属清漆（夜色下依然泛出高贵深邃松绿/蓝灰质感，绝不发死黑！）+ 曜石黑滑雪箱 + 拉丝铝饰件 + 越野哑光炭灰包围
+    const paintHex = 0x1e4c46;
+    const paintLowerHex = 0x12302d;
+    const paintHighlightHex = 0x316b64;
+    const skiBoxBlack = 0x11161f;
+    const brushedAluminum = 0xc8d2de;
+    const darkChrome = 0x525d6d;
+    const claddingCharcoal = 0x1c2129;
+    const interiorDark = 0x15181f;
+    const interiorLeather = 0x4b3424;
+    const snowWhite = 0xe4eef8;
+    const snowShadow = 0xa2b8d0;
 
-    // 微倾前引擎盖
-    const hood = new THREE.BoxGeometry(1.74, 0.18, 1.38);
-    hood.rotateX(0.08);
-    hood.translate(0, 0.87, 1.35);
-    bodyParts.push(toColoredGeo(hood, paintHex));
+    const shadeCarPaint = (_x: number, y: number, z: number, col: THREE.Color) => {
+      const lowShade = THREE.MathUtils.smoothstep(0.56 - y, 0, 0.28);
+      col.lerp(new THREE.Color(paintLowerHex), lowShade * 0.5);
+      const crest = THREE.MathUtils.smoothstep(y, 0.86, 1.06) * (1 - THREE.MathUtils.smoothstep(Math.abs(z), 2.15, 2.44));
+      col.lerp(new THREE.Color(paintHighlightHex), crest * 0.4);
+    };
 
-    // 座舱温室（梯形斜柱）
-    const cabin = new THREE.CylinderGeometry(0.84, 1.08, 0.54, 4);
-    cabin.rotateY(Math.PI / 4);
-    cabin.scale(1.12, 1.0, 1.56);
-    cabin.translate(0, 1.12, -0.18);
-    bodyParts.push(toColoredGeo(cabin, glassHex));
+    // ---------- A. 雕塑流线车身下盘（ExtrudeGeometry 侧轮廓 + 真实圆形轮拱切口 + 3D 曲面收腰/机盖穹顶） ----------
+    const wheelR = PASSING_CAR_WHEEL_RADIUS;
+    const archR = 0.48; // 倒角外扩 0.042 后保留充裕真实轮拱开口，搭配轮眉形成清晰悬架间隙且零蹭胎
+    const archCy = wheelR;
+    const axleZ = 1.46;
 
-    // 车顶金属盖与薄薄一层雪夜积雪
-    const roof = new THREE.BoxGeometry(1.38, 0.08, 1.72);
-    roof.translate(0, 1.39, -0.2);
-    bodyParts.push(toColoredGeo(roof, snowCapHex));
+    const lowerProfile = new THREE.Shape();
+    lowerProfile.moveTo(-2.31, 0.3);
+    // 后轮拱入口钝角倒切 -> 真实半圆轮拱切口（无锐角倒角尖刺）
+    lowerProfile.lineTo(-axleZ - archR - 0.03, 0.29);
+    lowerProfile.lineTo(-axleZ - archR, archCy);
+    lowerProfile.absarc(-axleZ, archCy, archR, Math.PI, 0, true);
+    lowerProfile.lineTo(-axleZ + archR + 0.03, 0.29);
+    // 越野底盘侧裙门槛
+    lowerProfile.lineTo(axleZ - archR - 0.03, 0.29);
+    lowerProfile.lineTo(axleZ - archR, archCy);
+    // 前轮拱真实半圆切口
+    lowerProfile.absarc(axleZ, archCy, archR, Math.PI, 0, true);
+    lowerProfile.lineTo(axleZ + archR + 0.03, 0.29);
+    // 前唇 -> 挺拔北欧直瀑车头 -> 修长流畅下倾引擎盖 -> 贯穿腰线 -> 微倾旅行车尾门
+    lowerProfile.lineTo(2.26, 0.31);
+    lowerProfile.quadraticCurveTo(2.38, 0.38, 2.38, 0.58);
+    lowerProfile.quadraticCurveTo(2.38, 0.76, 2.26, 0.835);
+    lowerProfile.quadraticCurveTo(1.74, 0.935, 1.07, 1.005);
+    lowerProfile.lineTo(-0.25, 1.015);
+    lowerProfile.quadraticCurveTo(-1.35, 1.028, -2.21, 1.042);
+    lowerProfile.quadraticCurveTo(-2.35, 0.88, -2.38, 0.66);
+    lowerProfile.quadraticCurveTo(-2.39, 0.44, -2.31, 0.3);
 
-    // 前后深色保险杠
-    const frontBumper = new THREE.BoxGeometry(1.86, 0.24, 0.24);
-    frontBumper.translate(0, 0.36, 2.18);
-    bodyParts.push(toColoredGeo(frontBumper, trimHex));
-    const rearBumper = new THREE.BoxGeometry(1.86, 0.26, 0.24);
-    rearBumper.translate(0, 0.38, -2.18);
-    bodyParts.push(toColoredGeo(rearBumper, trimHex));
+    const lowerBody = new THREE.ExtrudeGeometry(lowerProfile, {
+      steps: 10,
+      depth: 1.66,
+      bevelEnabled: true,
+      bevelThickness: 0.125,
+      bevelSize: 0.042,
+      bevelSegments: 4,
+      curveSegments: 18,
+    });
+    lowerBody.translate(0, 0, -0.83);
+    lowerBody.rotateY(-Math.PI / 2);
 
-    // 四只冬季轮胎与银色轮毂
-    const wheelCoords: [number, number][] = [
-      [-0.86, 1.36],
-      [0.86, 1.36],
-      [-0.86, -1.32],
-      [0.86, -1.32],
-    ];
-    for (const [wx, wz] of wheelCoords) {
-      const tire = new THREE.CylinderGeometry(0.34, 0.34, 0.24, 10);
-      tire.rotateZ(Math.PI / 2);
-      tire.translate(wx, 0.34, wz);
-      bodyParts.push(toColoredGeo(tire, 0x14161a));
+    // 3D 汽车曲面雕塑形变：温和圆润前/后翼子板收窄 + 引擎盖拱顶 + 极平滑车侧金属面（消除对角三角面折痕！）
+    const lbPos = lowerBody.attributes.position;
+    for (let i = 0; i < lbPos.count; i++) {
+      let x = lbPos.getX(i);
+      let y = lbPos.getY(i);
+      let z = lbPos.getZ(i);
 
-      const rim = new THREE.CylinderGeometry(0.19, 0.19, 0.26, 8);
-      rim.rotateZ(Math.PI / 2);
-      rim.translate(wx, 0.34, wz);
-      bodyParts.push(toColoredGeo(rim, rimHex));
+      const noseT = THREE.MathUtils.smoothstep(z, 1.72, 2.42);
+      const tailT = THREE.MathUtils.smoothstep(-z, 1.76, 2.43);
+      const tuckT = THREE.MathUtils.smoothstep(0.42 - y, 0, 0.18);
+      const xFrac = THREE.MathUtils.clamp(Math.abs(x) / 0.94, 0, 1);
+
+      x *= (1 - 0.1 * noseT * noseT) * (1 - 0.08 * tailT * tailT) * (1 - 0.022 * tuckT);
+      if (noseT > 0) z -= 0.072 * noseT * xFrac * xFrac;
+      if (tailT > 0) z += 0.062 * tailT * xFrac * xFrac;
+
+      // 引擎盖柔和弧形隆起 + 侧翼子板顺滑过渡
+      if (z > 1.04 && y > 0.78) {
+        const across = 1 - THREE.MathUtils.clamp((x / 0.92) ** 2, 0, 1);
+        const along =
+          THREE.MathUtils.smoothstep(z, 1.04, 1.46) * (1 - THREE.MathUtils.smoothstep(z, 2.1, 2.38));
+        y += 0.036 * across * along;
+      }
+      lbPos.setXYZ(i, x, y, z);
+    }
+    lbPos.needsUpdate = true;
+    lowerBody.computeVertexNormals();
+    paintParts.push(toColoredGeo(lowerBody, paintHex, shadeCarPaint));
+
+    // ---------- B. 越野暗色下包围、轮拱外扩眉翼与深邃内轮旋（carTrimSnowMesh） ----------
+    const underCore = new THREE.BoxGeometry(1.24, 0.56, 4.22);
+    underCore.translate(0, 0.54, 0.0);
+    trimSnowParts.push(toColoredGeo(underCore, 0x0e1116));
+
+    // 四只越野 Cross Country 哑光外扩轮拱防擦眉翼 + 侧面下门槛护板
+    for (const sx of [-1, 1]) {
+      for (const az of [axleZ, -axleZ]) {
+        const archPts: [number, number, number][] = [];
+        const steps = 12;
+        for (let k = 0; k <= steps; k++) {
+          const ang = THREE.MathUtils.lerp(Math.PI + 0.14, -0.14, k / steps);
+          archPts.push([sx * 0.945, archCy + Math.sin(ang) * 0.448, az + Math.cos(ang) * 0.448]);
+        }
+        const archFlare = createSculptedTube(archPts, [0.036, 0.04, 0.036], 16, 8, {
+          ovalX: 1.05,
+          ovalY: 1.1,
+        });
+        trimSnowParts.push(toColoredGeo(archFlare, claddingCharcoal));
+      }
+
+      // 越野下侧裙防擦条 + 拉丝铝侧槛饰条
+      const rocker = new THREE.BoxGeometry(0.08, 0.11, 1.98);
+      rocker.translate(sx * 0.915, 0.305, 0);
+      trimSnowParts.push(toColoredGeo(rocker, claddingCharcoal));
+
+      const rockerSilver = new THREE.BoxGeometry(0.026, 0.028, 1.88);
+      rockerSilver.translate(sx * 0.946, 0.305, 0);
+      paintParts.push(toColoredGeo(rockerSilver, brushedAluminum));
+
+      // 纤细车身同色门把手 + 极细银色上沿饰线（精致不抢戏）
+      for (const hz of [0.22, -0.74]) {
+        const handleBody = new THREE.BoxGeometry(0.028, 0.024, 0.145);
+        handleBody.translate(sx * 0.948, 0.875, hz);
+        paintParts.push(toColoredGeo(handleBody, paintHighlightHex));
+
+        const handleLine = new THREE.BoxGeometry(0.03, 0.008, 0.135);
+        handleLine.translate(sx * 0.952, 0.885, hz);
+        paintParts.push(toColoredGeo(handleLine, brushedAluminum));
+      }
     }
 
-    const sedanBodyMat = new THREE.MeshStandardMaterial({
+    // 前后保险杠下围暗色越野包边 + 拉丝银色越野护板（严丝合缝贴实车头 +2.42 / 车尾 -2.42 曲面！）
+    const frontLowerLip = new THREE.BoxGeometry(1.48, 0.11, 0.14);
+    frontLowerLip.translate(0, 0.31, 2.345);
+    trimSnowParts.push(toColoredGeo(frontLowerLip, claddingCharcoal));
+
+    const frontSkid = new THREE.BoxGeometry(1.02, 0.084, 0.09);
+    frontSkid.rotateX(0.24);
+    frontSkid.translate(0, 0.302, 2.388);
+    paintParts.push(toColoredGeo(frontSkid, brushedAluminum));
+
+    const rearLowerValance = new THREE.BoxGeometry(1.5, 0.15, 0.14);
+    rearLowerValance.translate(0, 0.335, -2.355);
+    trimSnowParts.push(toColoredGeo(rearLowerValance, claddingCharcoal));
+
+    const rearDiffuserSilver = new THREE.BoxGeometry(1.08, 0.09, 0.075);
+    rearDiffuserSilver.rotateX(-0.14);
+    rearDiffuserSilver.translate(0, 0.322, -2.405);
+    paintParts.push(toColoredGeo(rearDiffuserSilver, brushedAluminum));
+
+    for (const sx of [-0.48, 0.48]) {
+      const exhaustOuter = new THREE.BoxGeometry(0.16, 0.062, 0.09);
+      exhaustOuter.translate(sx, 0.328, -2.412);
+      paintParts.push(toColoredGeo(exhaustOuter, brushedAluminum));
+
+      const exhaustHole = new THREE.BoxGeometry(0.125, 0.04, 0.032);
+      exhaustHole.translate(sx, 0.328, -2.448);
+      trimSnowParts.push(toColoredGeo(exhaustHole, 0x090b0e));
+    }
+
+    // ---------- C. 流线旅行车温室玻璃、雕塑支柱、镀铬窗框与温暖座舱内景 ----------
+    const glassProfile = new THREE.Shape();
+    glassProfile.moveTo(-2.22, 1.015);
+    glassProfile.lineTo(1.06, 0.99);
+    glassProfile.quadraticCurveTo(0.68, 1.28, 0.26, 1.495);
+    glassProfile.quadraticCurveTo(-0.55, 1.54, -1.87, 1.485);
+    glassProfile.lineTo(-2.22, 1.015);
+
+    const glassCore = new THREE.ExtrudeGeometry(glassProfile, {
+      steps: 6,
+      depth: 1.54,
+      bevelEnabled: true,
+      bevelThickness: 0.03,
+      bevelSize: 0.015,
+      bevelSegments: 2,
+      curveSegments: 12,
+    });
+    glassCore.translate(0, 0, -0.77);
+    glassCore.rotateY(-Math.PI / 2);
+
+    // 温室上收内倾（Tumblehome）与前后风挡柔和弧度
+    const gPos = glassCore.attributes.position;
+    for (let i = 0; i < gPos.count; i++) {
+      let x = gPos.getX(i);
+      const y = gPos.getY(i);
+      let z = gPos.getZ(i);
+      const hT = THREE.MathUtils.clamp((y - 0.99) / 0.53, 0, 1);
+      const tumble = THREE.MathUtils.lerp(1.0, 0.805, hT);
+      const cornerCurve = Math.min(1, (Math.abs(x) / 0.8) ** 2);
+      if (z > 0.35) z -= cornerCurve * 0.065;
+      if (z < -1.8) z += cornerCurve * 0.055;
+      x *= tumble;
+      gPos.setXYZ(i, x, y, z);
+    }
+    gPos.needsUpdate = true;
+    glassCore.computeVertexNormals();
+    glassParts.push(toPlainGeo(glassCore));
+
+    // 车身同色雕塑车顶盖 + 一体化运动尾翼
+    const roofProfile = new THREE.Shape();
+    roofProfile.moveTo(-2.03, 1.475);
+    roofProfile.lineTo(-1.82, 1.468);
+    roofProfile.quadraticCurveTo(-0.62, 1.522, 0.27, 1.482);
+    roofProfile.lineTo(0.24, 1.515);
+    roofProfile.quadraticCurveTo(-0.58, 1.562, -1.88, 1.516);
+    roofProfile.lineTo(-2.05, 1.498);
+    roofProfile.closePath();
+
+    const roofCap = new THREE.ExtrudeGeometry(roofProfile, {
+      steps: 6,
+      depth: 1.24,
+      bevelEnabled: true,
+      bevelThickness: 0.06,
+      bevelSize: 0.015,
+      bevelSegments: 3,
+      curveSegments: 12,
+    });
+    roofCap.translate(0, 0, -0.62);
+    roofCap.rotateY(-Math.PI / 2);
+    const rPos = roofCap.attributes.position;
+    for (let i = 0; i < rPos.count; i++) {
+      const rx = rPos.getX(i);
+      let ry = rPos.getY(i);
+      const across = 1 - THREE.MathUtils.clamp((rx / 0.68) ** 2, 0, 1);
+      ry += 0.022 * across;
+      rPos.setY(i, ry);
+    }
+    rPos.needsUpdate = true;
+    roofCap.computeVertexNormals();
+    paintParts.push(toColoredGeo(roofCap, paintHex, shadeCarPaint));
+
+    // 左右雕塑 A 柱、D 柱、车顶纵梁、哑光 B/C 柱及拉丝铝镀铬侧窗框（DLO）
+    for (const sx of [-1, 1]) {
+      // 车身同色斜 A 柱
+      const aPillar = createSculptedTube(
+        [
+          [sx * 0.79, 1.0, 1.03],
+          [sx * 0.725, 1.25, 0.65],
+          [sx * 0.65, 1.495, 0.25],
+        ],
+        [0.038, 0.034, 0.032],
+        8,
+        7,
+      );
+      paintParts.push(toColoredGeo(aPillar, paintHex, shadeCarPaint));
+
+      // 标志性旅行车厚实前倾 D 柱
+      const dPillar = createSculptedTube(
+        [
+          [sx * 0.78, 1.025, -2.14],
+          [sx * 0.72, 1.26, -2.0],
+          [sx * 0.645, 1.49, -1.85],
+        ],
+        [0.058, 0.052, 0.044],
+        8,
+        7,
+        { ovalX: 0.75, ovalY: 1.35 },
+      );
+      paintParts.push(toColoredGeo(dPillar, paintHex, shadeCarPaint));
+
+      // 哑光隐藏式 B 柱与 C 柱立柱饰板
+      const bPillar = createSculptedTube(
+        [
+          [sx * 0.795, 1.005, -0.18],
+          [sx * 0.66, 1.505, -0.22],
+        ],
+        [0.036, 0.032],
+        4,
+        6,
+        { ovalX: 0.48, ovalY: 1.4 },
+      );
+      trimSnowParts.push(toColoredGeo(bPillar, claddingCharcoal));
+
+      const cPillar = createSculptedTube(
+        [
+          [sx * 0.792, 1.018, -1.18],
+          [sx * 0.658, 1.502, -1.2],
+        ],
+        [0.034, 0.03],
+        4,
+        6,
+        { ovalX: 0.48, ovalY: 1.35 },
+      );
+      trimSnowParts.push(toColoredGeo(cPillar, claddingCharcoal));
+
+      // 北欧精致拉丝铝侧窗环绕镀铬饰条（下沿腰线 + 上沿窗弧）
+      const lowerChrome = createSculptedTube(
+        [
+          [sx * 0.818, 1.002, 0.96],
+          [sx * 0.818, 1.015, -0.2],
+          [sx * 0.812, 1.032, -1.98],
+        ],
+        [0.013, 0.013, 0.013],
+        10,
+        6,
+      );
+      paintParts.push(toColoredGeo(lowerChrome, brushedAluminum));
+
+      const upperChrome = createSculptedTube(
+        [
+          [sx * 0.79, 1.02, 0.95],
+          [sx * 0.675, 1.475, 0.24],
+          [sx * 0.672, 1.505, -0.78],
+          [sx * 0.668, 1.475, -1.82],
+          [sx * 0.795, 1.04, -2.0],
+        ],
+        [0.011, 0.012, 0.012, 0.012, 0.011],
+        16,
+        6,
+      );
+      paintParts.push(toColoredGeo(upperChrome, brushedAluminum));
+
+      // 流线后视镜（哑光支座 + 车身漆壳 + 暗色反光镜面）
+      const mirrorStalk = new THREE.BoxGeometry(0.11, 0.036, 0.065);
+      mirrorStalk.rotateZ(sx * 0.22);
+      mirrorStalk.translate(sx * 0.915, 1.035, 0.76);
+      trimSnowParts.push(toColoredGeo(mirrorStalk, claddingCharcoal));
+
+      const mirrorCap = new THREE.SphereGeometry(0.088, 10, 8);
+      mirrorCap.scale(1.18, 0.66, 0.78);
+      mirrorCap.translate(sx * 1.005, 1.065, 0.745);
+      paintParts.push(toColoredGeo(mirrorCap, paintHex, shadeCarPaint));
+    }
+
+    // 隐约透出暗色车窗的温馨座舱内部（座椅头枕 + 方向盘 + 暖琥珀仪表/中控微光）
+    const cabinFloor = new THREE.BoxGeometry(1.26, 0.08, 2.24);
+    cabinFloor.translate(0, 0.95, -0.45);
+    trimSnowParts.push(toColoredGeo(cabinFloor, interiorDark));
+
+    const dashTop = new THREE.BoxGeometry(1.22, 0.14, 0.42);
+    dashTop.translate(0, 1.02, 0.65);
+    trimSnowParts.push(toColoredGeo(dashTop, interiorDark));
+
+    // 左驾方向盘轮廓（本地 +X 为车身左侧）
+    const steerRing = new THREE.TorusGeometry(0.145, 0.018, 6, 14);
+    steerRing.rotateX(0.32);
+    steerRing.translate(0.35, 1.13, 0.42);
+    trimSnowParts.push(toColoredGeo(steerRing, 0x1d2128));
+
+    // 前排与后排真皮座椅头枕
+    for (const sx of [-0.34, 0.34]) {
+      const frontBack = new THREE.BoxGeometry(0.38, 0.34, 0.11);
+      frontBack.rotateX(-0.18);
+      frontBack.translate(sx, 1.13, -0.14);
+      trimSnowParts.push(toColoredGeo(frontBack, interiorLeather));
+
+      const frontHeadrest = new THREE.BoxGeometry(0.2, 0.14, 0.09);
+      frontHeadrest.translate(sx, 1.35, -0.17);
+      trimSnowParts.push(toColoredGeo(frontHeadrest, interiorLeather));
+
+      const rearHeadrest = new THREE.BoxGeometry(0.22, 0.13, 0.09);
+      rearHeadrest.translate(sx * 1.05, 1.31, -1.04);
+      trimSnowParts.push(toColoredGeo(rearHeadrest, interiorLeather));
+    }
+
+    // 暖琥珀座舱氛围光（仪表屏 + 沃尔沃竖屏中控 + 仪表台/扶手箱暖光，透过暗色玻璃流露冬夜暖意！）
+    const dashCluster = new THREE.BoxGeometry(0.36, 0.11, 0.04);
+    dashCluster.rotateX(-0.22);
+    dashCluster.translate(0.34, 1.12, 0.62);
+    ambientLitParts.push(toColoredGeo(dashCluster, 0xffb34d));
+
+    const centerScreen = new THREE.BoxGeometry(0.18, 0.22, 0.035);
+    centerScreen.rotateX(-0.18);
+    centerScreen.translate(0.0, 1.1, 0.64);
+    ambientLitParts.push(toColoredGeo(centerScreen, 0xffc676));
+
+    const dashGlowStrip = new THREE.BoxGeometry(1.16, 0.042, 0.05);
+    dashGlowStrip.translate(0, 1.055, 0.74);
+    ambientLitParts.push(toColoredGeo(dashGlowStrip, 0xff9b3a));
+
+    const consoleWarm = new THREE.BoxGeometry(0.24, 0.05, 0.72);
+    consoleWarm.translate(0, 1.01, 0.08);
+    ambientLitParts.push(toColoredGeo(consoleWarm, 0xc97428));
+
+    // 车顶暖琥珀阅读灯微晕（映亮前排座椅肩部轮廓）
+    const domeWarm = new THREE.BoxGeometry(0.3, 0.025, 0.16);
+    domeWarm.translate(0, 1.44, 0.06);
+    ambientLitParts.push(toColoredGeo(domeWarm, 0xffbe68));
+
+    // ---------- D. 拉丝铝行李架纵轨 + 曜石黑空气动力学滑雪箱 + 轻盈风吹积雪 ----------
+    for (const sx of [-1, 1]) {
+      const rail = createSculptedTube(
+        [
+          [sx * 0.56, 1.555, 0.18],
+          [sx * 0.56, 1.602, -0.42],
+          [sx * 0.56, 1.592, -1.25],
+          [sx * 0.56, 1.548, -1.8],
+        ],
+        [0.018, 0.02, 0.02, 0.017],
+        14,
+        7,
+      );
+      paintParts.push(toColoredGeo(rail, brushedAluminum));
+
+      for (const fz of [0.1, -0.78, -1.72]) {
+        const foot = new THREE.BoxGeometry(0.04, 0.065, 0.085);
+        foot.translate(sx * 0.56, 1.555, fz);
+        trimSnowParts.push(toColoredGeo(foot, claddingCharcoal));
+      }
+    }
+
+    // 两根低风阻横杆
+    for (const cz of [-0.22, -1.26]) {
+      const bar = new THREE.BoxGeometry(1.12, 0.026, 0.055);
+      bar.translate(0, 1.602, cz);
+      trimSnowParts.push(toColoredGeo(bar, claddingCharcoal));
+    }
+
+    // 流线空气动力学 Thule 风格车顶滑雪箱（ExtrudeGeometry 翼型侧轮廓 + 车头尖锥收窄）
+    const skiBoxShape = new THREE.Shape();
+    skiBoxShape.moveTo(-1.86, 1.615);
+    skiBoxShape.lineTo(0.06, 1.615);
+    skiBoxShape.quadraticCurveTo(0.26, 1.622, 0.24, 1.665);
+    skiBoxShape.quadraticCurveTo(-0.08, 1.84, -0.58, 1.872);
+    skiBoxShape.quadraticCurveTo(-1.32, 1.868, -1.8, 1.79);
+    skiBoxShape.quadraticCurveTo(-1.92, 1.74, -1.86, 1.615);
+
+    const skiBox = new THREE.ExtrudeGeometry(skiBoxShape, {
+      steps: 6,
+      depth: 0.62,
+      bevelEnabled: true,
+      bevelThickness: 0.085,
+      bevelSize: 0.032,
+      bevelSegments: 4,
+      curveSegments: 14,
+    });
+    skiBox.translate(0, 0, -0.31);
+    skiBox.rotateY(-Math.PI / 2);
+
+    const sbPos = skiBox.attributes.position;
+    for (let i = 0; i < sbPos.count; i++) {
+      let sx = sbPos.getX(i);
+      const sy = sbPos.getY(i);
+      const sz = sbPos.getZ(i);
+      const noseTaper = THREE.MathUtils.smoothstep(sz, -0.35, 0.28);
+      const tailTaper = THREE.MathUtils.smoothstep(-sz, 1.35, 1.92);
+      const crownTaper = THREE.MathUtils.clamp((sy - 1.61) / 0.28, 0, 1);
+      sx *= (1 - 0.36 * noseTaper * noseTaper) * (1 - 0.14 * tailTaper * tailTaper) * (1 - 0.14 * crownTaper);
+      sbPos.setX(i, sx);
+    }
+    sbPos.needsUpdate = true;
+    skiBox.computeVertexNormals();
+    paintParts.push(toColoredGeo(skiBox, skiBoxBlack));
+
+    // 滑雪箱两侧极细拉丝铝腰线徽饰
+    for (const sx of [-1, 1]) {
+      const boxTrim = new THREE.BoxGeometry(0.016, 0.018, 1.24);
+      boxTrim.translate(sx * 0.368, 1.685, -0.82);
+      paintParts.push(toColoredGeo(boxTrim, brushedAluminum));
+    }
+
+    // 轻盈风吹冬夜积雪点缀（贴合滑雪箱拱顶、车顶左右槽及后尾翼上缘，柔软哑光雪质感清晰可见）
+    const skiSnow = new THREE.SphereGeometry(0.31, 16, 10);
+    skiSnow.scale(0.9, 0.14, 2.7);
+    skiSnow.translate(0, 1.884, -0.84);
+    trimSnowParts.push(
+      toColoredGeo(skiSnow, snowWhite, (x, y, z, col) => {
+        const edge =
+          THREE.MathUtils.smoothstep(Math.abs(x), 0.15, 0.29) +
+          THREE.MathUtils.smoothstep(1.885 - y, 0, 0.035);
+        const tailDrift = THREE.MathUtils.smoothstep(-z, 1.08, 1.72) * 0.22;
+        col.lerp(new THREE.Color(snowShadow), Math.min(0.6, edge * 0.4 + tailDrift));
+      }),
+    );
+
+    for (const sx of [-1, 1]) {
+      const roofSnow = new THREE.SphereGeometry(0.14, 12, 8);
+      roofSnow.scale(0.85, 0.15, 5.2);
+      roofSnow.translate(sx * 0.47, 1.555, -0.88);
+      trimSnowParts.push(
+        toColoredGeo(roofSnow, snowWhite, (_x, y, _z, col) => {
+          col.lerp(new THREE.Color(snowShadow), THREE.MathUtils.smoothstep(1.56 - y, 0, 0.03) * 0.42);
+        }),
+      );
+    }
+    const spoilerSnow = new THREE.BoxGeometry(1.06, 0.026, 0.13);
+    spoilerSnow.translate(0, 1.522, -1.96);
+    trimSnowParts.push(toColoredGeo(spoilerSnow, 0xdce8f6));
+
+    // ---------- E. 前脸直瀑暗铬格栅、双 LED 雷神之锤大灯、尾部北欧号牌与 L 形 LED 尾灯 ----------
+    // 前格栅深色凹腔 + 拉丝银边框 + 11 条直瀑暗铬格栅 + 经典斜杠徽标（精准浮出 +2.422 前鼻表面 1.5~2.2cm，零掩埋零悬空！）
+    const grilleBack = new THREE.BoxGeometry(0.82, 0.27, 0.07);
+    grilleBack.translate(0, 0.655, 2.392);
+    trimSnowParts.push(toColoredGeo(grilleBack, 0x0b0e12));
+
+    const grilleTop = new THREE.BoxGeometry(0.86, 0.026, 0.048);
+    grilleTop.translate(0, 0.795, 2.412);
+    paintParts.push(toColoredGeo(grilleTop, brushedAluminum));
+    const grilleBot = new THREE.BoxGeometry(0.82, 0.025, 0.048);
+    grilleBot.translate(0, 0.515, 2.415);
+    paintParts.push(toColoredGeo(grilleBot, brushedAluminum));
+    for (const sx of [-0.42, 0.42]) {
+      const grilleSide = new THREE.BoxGeometry(0.028, 0.29, 0.048);
+      grilleSide.rotateZ(sx * 0.08);
+      grilleSide.translate(sx, 0.655, 2.412);
+      paintParts.push(toColoredGeo(grilleSide, brushedAluminum));
+    }
+    for (let s = -5; s <= 5; s++) {
+      const slat = new THREE.BoxGeometry(0.016, 0.255, 0.036);
+      slat.translate(s * 0.068, 0.655, 2.422);
+      paintParts.push(toColoredGeo(slat, darkChrome));
+    }
+    const diagSash = new THREE.BoxGeometry(0.022, 0.36, 0.02);
+    diagSash.rotateZ(-1.02);
+    diagSash.translate(0, 0.655, 2.438);
+    paintParts.push(toColoredGeo(diagSash, brushedAluminum));
+
+    const frontBadge = new THREE.CylinderGeometry(0.048, 0.048, 0.02, 12);
+    frontBadge.rotateX(Math.PI / 2);
+    frontBadge.translate(0, 0.655, 2.444);
+    paintParts.push(toColoredGeo(frontBadge, brushedAluminum));
+
+    // 下进气口暗色横条
+    const lowerIntake = new THREE.BoxGeometry(1.16, 0.095, 0.055);
+    lowerIntake.translate(0, 0.425, 2.4);
+    trimSnowParts.push(toColoredGeo(lowerIntake, 0x0b0e12));
+
+    // 左右凹陷双 LED 大灯灯碗 + 沃尔沃“雷神之锤” T 形暖白 DRL 日行灯（严丝合缝贴齐前角曲面，侧视零外凸！）
+    for (const sx of [-1, 1]) {
+      const housing = new THREE.BoxGeometry(0.36, 0.145, 0.1);
+      housing.rotateY(-sx * 0.24);
+      housing.translate(sx * 0.635, 0.725, 2.332);
+      trimSnowParts.push(toColoredGeo(housing, 0x0c1016));
+
+      // 主光透镜（外侧 + 内侧双目 LED）
+      const projOuter = new THREE.BoxGeometry(0.098, 0.065, 0.04);
+      projOuter.rotateY(-sx * 0.26);
+      projOuter.translate(sx * 0.69, 0.73, 2.362);
+      hlParts.push(toPlainGeo(projOuter));
+
+      const projInner = new THREE.BoxGeometry(0.095, 0.06, 0.04);
+      projInner.rotateY(-sx * 0.18);
+      projInner.translate(sx * 0.565, 0.728, 2.392);
+      hlParts.push(toPlainGeo(projInner));
+
+      // 标志性横向 T 形“雷神之锤” LED 日行灯带
+      const drlBar = new THREE.BoxGeometry(0.31, 0.024, 0.036);
+      drlBar.rotateY(-sx * 0.24);
+      drlBar.translate(sx * 0.632, 0.725, 2.382);
+      hlParts.push(toPlainGeo(drlBar));
+
+      const drlHammerHead = new THREE.BoxGeometry(0.028, 0.1, 0.038);
+      drlHammerHead.rotateY(-sx * 0.16);
+      drlHammerHead.translate(sx * 0.49, 0.725, 2.412);
+      hlParts.push(toPlainGeo(drlHammerHead));
+    }
+
+    // 尾部发光北欧车牌（精准浮出 -2.412 尾门表面 1.8cm，清晰锐利、零掩埋零悬空！）
+    const plateFrame = new THREE.BoxGeometry(0.5, 0.125, 0.042);
+    plateFrame.translate(0, 0.71, -2.408);
+    trimSnowParts.push(toColoredGeo(plateFrame, claddingCharcoal));
+
+    const plateFace = new THREE.BoxGeometry(0.46, 0.098, 0.022);
+    plateFace.translate(0, 0.71, -2.426);
+    ambientLitParts.push(toColoredGeo(plateFace, 0xd8e4f0));
+
+    const euBand = new THREE.BoxGeometry(0.054, 0.098, 0.024);
+    euBand.translate(0.203, 0.71, -2.429);
+    ambientLitParts.push(toColoredGeo(euBand, 0x2456b2));
+
+    for (const cx of [0.11, 0.05, -0.01, -0.08, -0.14, -0.19]) {
+      const glyph = new THREE.BoxGeometry(0.027, 0.05, 0.026);
+      glyph.translate(cx, 0.71, -2.431);
+      ambientLitParts.push(toColoredGeo(glyph, 0x202630));
+    }
+
+    // 标志性沃尔沃 V90 璀璨宝石红纵横 L 形 LED 尾灯（完整贴齐左右 D 柱与尾门肩线，刹车时平滑增亮 2.2 -> 4.2！）
+    for (const sx of [-1, 1]) {
+      // 沿 D 柱后缘清晰垂落的立体红宝石灯柱（左右完全对称可见，绝不被 D 柱遮挡）
+      const verticalBar = createSculptedTube(
+        [
+          [sx * 0.765, 0.875, -2.285],
+          [sx * 0.725, 1.15, -2.142],
+          [sx * 0.655, 1.435, -1.942],
+        ],
+        [0.032, 0.03, 0.024],
+        10,
+        7,
+      );
+      tlParts.push(toPlainGeo(verticalBar));
+
+      // 下沿向尾门中央横折的 L 形光导灯带（严丝合缝贴实尾门拐角，侧视零外凸）
+      const horizBar = new THREE.BoxGeometry(0.35, 0.06, 0.05);
+      horizBar.rotateY(sx * 0.18);
+      horizBar.translate(sx * 0.585, 0.875, -2.344);
+      tlParts.push(toPlainGeo(horizBar));
+
+      // 下保险杠反光红条
+      const lowerRefl = new THREE.BoxGeometry(0.22, 0.026, 0.042);
+      lowerRefl.rotateY(sx * 0.14);
+      lowerRefl.translate(sx * 0.62, 0.455, -2.392);
+      tlParts.push(toPlainGeo(lowerRefl));
+    }
+
+    // ---------- F. 按材质合批组装（极简 Draw Calls，零额外 PointLight！） ----------
+    const carPaintMat = new THREE.MeshPhysicalMaterial({
       vertexColors: true,
-      roughness: 0.36,
-      metalness: 0.52,
-      envMapIntensity: 1.05,
+      metalness: 0.62,
+      roughness: 0.24,
+      clearcoat: 0.9,
+      clearcoatRoughness: 0.12,
+      envMapIntensity: 1.3,
     });
-    const sedanBody = new THREE.Mesh(mergeStrict(bodyParts), sedanBodyMat);
-    sedanBody.castShadow = true;
-    sedanBody.receiveShadow = true;
-    this.passingCarGroup.add(sedanBody);
+    const carPaintMesh = new THREE.Mesh(mergeStrict(paintParts), carPaintMat);
+    carPaintMesh.name = 'passing_suv_paint';
+    carPaintMesh.castShadow = true;
+    carPaintMesh.receiveShadow = true;
+    this.passingCarGroup.add(carPaintMesh);
 
-    // 双暖白前大灯（合并为 1 Draw Call）
-    const hlGeos: THREE.BufferGeometry[] = [];
-    for (const sx of [-0.64, 0.64]) {
-      const lens = new THREE.BoxGeometry(0.34, 0.13, 0.08);
-      lens.translate(sx, 0.66, 2.19);
-      hlGeos.push(lens);
-    }
-    const hlMat = new THREE.MeshStandardMaterial({
-      color: 0xfff3d8,
-      emissive: new THREE.Color('#ffdfa0'),
-      emissiveIntensity: 3.1,
-      roughness: 0.15,
+    const carTrimSnowMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.84,
+      metalness: 0.05,
+      envMapIntensity: 0.55,
     });
-    const hlMesh = new THREE.Mesh(mergeStrict(hlGeos), hlMat);
+    const carTrimSnowMesh = new THREE.Mesh(mergeStrict(trimSnowParts), carTrimSnowMat);
+    carTrimSnowMesh.name = 'passing_suv_trim_snow';
+    carTrimSnowMesh.castShadow = true;
+    carTrimSnowMesh.receiveShadow = true;
+    this.passingCarGroup.add(carTrimSnowMesh);
+
+    const carAmbientLitMat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+    });
+    const carAmbientLitMesh = new THREE.Mesh(mergeStrict(ambientLitParts), carAmbientLitMat);
+    carAmbientLitMesh.name = 'passing_suv_cabin_and_plate';
+    this.passingCarGroup.add(carAmbientLitMesh);
+
+    const carGlassMat = new THREE.MeshPhysicalMaterial({
+      color: 0x0c1929,
+      metalness: 0.14,
+      roughness: 0.07,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.05,
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+      envMapIntensity: 1.5,
+    });
+    const carGlassMesh = new THREE.Mesh(mergeStrict(glassParts), carGlassMat);
+    carGlassMesh.name = 'passing_suv_glass';
+    carGlassMesh.renderOrder = 1;
+    carGlassMesh.userData.skipGTAO = true;
+    this.passingCarGroup.add(carGlassMesh);
+
+    const hlMat = new THREE.MeshStandardMaterial({
+      color: 0xfff5e0,
+      emissive: new THREE.Color('#ffdfa2'),
+      emissiveIntensity: 3.0,
+      roughness: 0.12,
+    });
+    const hlMesh = new THREE.Mesh(mergeStrict(hlParts), hlMat);
+    hlMesh.name = 'passing_suv_headlights';
     this.passingCarGroup.add(hlMesh);
 
-    // 双深红贯穿式尾灯（刹车礼让时自动增亮，1 Draw Call）
-    const tlGeos: THREE.BufferGeometry[] = [];
-    for (const sx of [-0.64, 0.64]) {
-      const tail = new THREE.BoxGeometry(0.38, 0.11, 0.08);
-      tail.translate(sx, 0.68, -2.19);
-      tlGeos.push(tail);
-    }
     this.passingCarTaillightMat = new THREE.MeshStandardMaterial({
-      color: 0xff4c38,
-      emissive: new THREE.Color('#ff2214'),
-      emissiveIntensity: 2.5,
-      roughness: 0.2,
+      color: 0xc40814,
+      emissive: new THREE.Color('#e00210'),
+      emissiveIntensity: 2.2,
+      roughness: 0.16,
     });
-    const tlMesh = new THREE.Mesh(mergeStrict(tlGeos), this.passingCarTaillightMat);
+    const tlMesh = new THREE.Mesh(mergeStrict(tlParts), this.passingCarTaillightMat);
+    tlMesh.name = 'passing_suv_taillights';
     this.passingCarGroup.add(tlMesh);
 
-    // 前大灯柔和光晕精灵（1 Draw Call）
-    const hlGlow = new THREE.Sprite(
+    // 4 个独立旋转多辐轮毂子网格（每帧严格按车速绕 X 轴滚动，严丝合缝贴合路面 y=0）
+    const wheelGeoLeft = this.buildPassingCarWheelGeometry(1);
+    const wheelGeoRight = this.buildPassingCarWheelGeometry(-1);
+    const wheelMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      metalness: 0.58,
+      roughness: 0.36,
+      envMapIntensity: 1.1,
+    });
+    const wheelSlots: { name: string; x: number; z: number; geo: THREE.BufferGeometry }[] = [
+      { name: 'wheel_fl', x: 0.85, z: axleZ, geo: wheelGeoLeft },
+      { name: 'wheel_fr', x: -0.85, z: axleZ, geo: wheelGeoRight },
+      { name: 'wheel_rl', x: 0.85, z: -axleZ, geo: wheelGeoLeft },
+      { name: 'wheel_rr', x: -0.85, z: -axleZ, geo: wheelGeoRight },
+    ];
+    for (const slot of wheelSlots) {
+      const wheel = new THREE.Mesh(slot.geo, wheelMat);
+      wheel.name = slot.name;
+      wheel.position.set(slot.x, wheelR, slot.z);
+      wheel.castShadow = true;
+      wheel.receiveShadow = true;
+      this.passingCarWheels.push(wheel);
+      this.passingCarGroup.add(wheel);
+    }
+
+    // 车底柔和接触阴影（牢牢锚定在雪路上，零悬浮感）
+    const carShadowGeo = new THREE.PlaneGeometry(2.42, 5.15);
+    carShadowGeo.rotateX(-Math.PI / 2);
+    const carShadowMat = new THREE.MeshBasicMaterial({
+      map: this.contactShadowTex,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+    });
+    const carShadowMesh = new THREE.Mesh(carShadowGeo, carShadowMat);
+    carShadowMesh.position.set(0, 0.03, 0);
+    carShadowMesh.userData.skipGTAO = true;
+    this.passingCarGroup.add(carShadowMesh);
+
+    // 前大灯柔和光晕精灵（随相机/玩家接近平滑淡出，绝不产生刺眼白雾眩光）
+    this.passingCarHlGlow = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.warmGlowTex,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.36,
         blending: THREE.AdditiveBlending,
         depthWrite: false,
       }),
     );
-    hlGlow.position.set(0, 0.68, 2.38);
-    hlGlow.scale.set(2.8, 1.5, 1);
-    hlGlow.userData.skipGTAO = true;
-    this.passingCarGroup.add(hlGlow);
+    this.passingCarHlGlow.position.set(0, 0.73, 2.52);
+    this.passingCarHlGlow.scale.set(2.45, 1.15, 1);
+    this.passingCarHlGlow.renderOrder = 2;
+    this.passingCarHlGlow.userData.skipGTAO = true;
+    this.passingCarGroup.add(this.passingCarHlGlow);
 
-    // 车头前方柔和路面暖光投射光斑（1 Draw Call，随车灯掠过雪路）
-    const poolGeo = new THREE.PlaneGeometry(5.6, 12.5);
+    // 车头前方柔和路面暖光投射光斑（贴近雪路表面，随车灯掠过雪路）
+    const poolGeo = new THREE.PlaneGeometry(5.8, 13.0);
     poolGeo.rotateX(-Math.PI / 2);
     const poolMat = new THREE.MeshBasicMaterial({
       map: createHeadlightPoolTexture(),
       transparent: true,
-      opacity: 0.5,
+      opacity: 0.48,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -2,
     });
     const poolMesh = new THREE.Mesh(poolGeo, poolMat);
-    poolMesh.position.set(0, 0.16, 7.6);
+    poolMesh.position.set(0, 0.09, 7.9);
     poolMesh.userData.skipGTAO = true;
     this.passingCarGroup.add(poolMesh);
 
@@ -1063,10 +2221,9 @@ export class LivingWorld {
     const tz = tan.z / tLen;
     const rightX = -tz;
     const rightZ = tx;
-    const laneOffset = 1.85;
 
-    const curX = pt.x + rightX * laneOffset;
-    const curZ = pt.z + rightZ * laneOffset;
+    const curX = pt.x + rightX * PASSING_CAR_LANE_OFFSET;
+    const curZ = pt.z + rightZ * PASSING_CAR_LANE_OFFSET;
 
     // 2) 检查与玩家及玩家车辆的距离（含车头前瞻 4m，确保 22m 内平滑礼让停车、绝不穿模碰撞）
     const lookAheadX = curX + tx * 4.0;
@@ -1091,37 +2248,65 @@ export class LivingWorld {
     const rate = targetSpeed < this.carSpeed ? 4.5 : 1.8;
     this.carSpeed = THREE.MathUtils.lerp(this.carSpeed, targetSpeed, Math.min(1, dt * rate));
     const braking = targetSpeed < 2.0 || targetSpeed < this.carSpeed - 0.9;
-    this.passingCarTaillightMat.emissiveIntensity = braking ? 4.2 : 2.4;
+    const targetTailEmissive = braking ? 4.2 : 2.2;
+    this.passingCarTaillightMat.emissiveIntensity = THREE.MathUtils.lerp(
+      this.passingCarTaillightMat.emissiveIntensity,
+      targetTailEmissive,
+      dt > 0 ? Math.min(1, dt * 10) : 1,
+    );
 
-    if (dt > 0 && this.carSpeed > 0.02) {
-      this.carCurveT = (this.carCurveT + (this.carSpeed * dt) / this.mainLoopLength) % 1;
+    if (dt > 0 && this.carSpeed > 0.005) {
+      const travelDist = this.carSpeed * dt;
+      this.carCurveT = (this.carCurveT + travelDist / this.mainLoopLength) % 1;
+      // 4 只轮毂严格按实际行驶速度绕 X 轴滚转（不打滑、零反旋）
+      const wheelSpinDelta = travelDist / PASSING_CAR_WHEEL_RADIUS;
+      for (let i = 0; i < this.passingCarWheels.length; i++) {
+        this.passingCarWheels[i].rotation.x += wheelSpinDelta;
+      }
     }
 
-    // 3) 贴地定位与前后坡度俯仰对齐
-    const pNow = this.mainLoop.getPointAt(this.carCurveT);
-    const tNow = this.mainLoop.getTangentAt(this.carCurveT);
-    const nLen = Math.hypot(tNow.x, tNow.z) || 1;
-    const fx = tNow.x / nLen;
-    const fz = tNow.z / nLen;
-    const rx = -fz;
-    const rz = fx;
+    // 3) 精准贴合雪路路面带高度与纵横坡度（四轮严丝合缝接地，零悬浮、零陷地）
+    const halfWheelbaseT = 1.46 / this.mainLoopLength;
+    const midSample = this.samplePassingCarRoadPoint(this.carCurveT, PASSING_CAR_LANE_OFFSET);
+    const frontSample = this.samplePassingCarRoadPoint(
+      this.carCurveT + halfWheelbaseT,
+      PASSING_CAR_LANE_OFFSET,
+    );
+    const rearSample = this.samplePassingCarRoadPoint(
+      this.carCurveT - halfWheelbaseT,
+      PASSING_CAR_LANE_OFFSET,
+    );
 
-    const wx = pNow.x + rx * laneOffset;
-    const wz = pNow.z + rz * laneOffset;
-    const wy = getTerrainHeight(wx, wz) + 0.08;
-    const hFront = getTerrainHeight(wx + fx * 1.4, wz + fz * 1.4);
-    const hRear = getTerrainHeight(wx - fx * 1.4, wz - fz * 1.4);
-    const pitch = Math.atan2(hRear - hFront, 2.8);
-    const yaw = Math.atan2(fx, fz);
+    const pitch = Math.atan2(rearSample.wy - frontSample.wy, 2.92);
+    const yaw = Math.atan2(midSample.fx, midSample.fz);
+    const roll = THREE.MathUtils.clamp(
+      Math.atan2(midSample.hLeftTrack - midSample.hRightTrack, 1.7),
+      -0.22,
+      0.22,
+    );
 
-    this.carWorldPos.set(wx, wy, wz);
+    this.carWorldPos.set(midSample.wx, midSample.wy, midSample.wz);
     this.passingCarGroup.position.copy(this.carWorldPos);
     this.passingCarGroup.rotation.order = 'YXZ';
-    this.passingCarGroup.rotation.set(pitch, yaw, 0);
+    this.passingCarGroup.rotation.set(pitch, yaw, roll);
 
-    // 85m 距离剔除
-    const distSq = (wx - playerPos.x) * (wx - playerPos.x) + (wz - playerPos.z) * (wz - playerPos.z);
-    this.passingCarGroup.visible = distSq <= CULL_DIST_SQ;
+    // 85m 距离剔除 + 近距离平滑淡出车灯光晕精灵，贴身赏车或错车无眩光
+    const dxP = midSample.wx - playerPos.x;
+    const dzP = midSample.wz - playerPos.z;
+    const distSq = dxP * dxP + dzP * dzP;
+    const isVisible = distSq <= CULL_DIST_SQ;
+    this.passingCarGroup.visible = isVisible;
+
+    if (isVisible) {
+      const glowX = midSample.wx + midSample.fx * 2.52;
+      const glowY = midSample.wy + 0.73;
+      const glowZ = midSample.wz + midSample.fz * 2.52;
+      const glowDist = Math.hypot(glowX - playerPos.x, glowY - (playerPos.y + 1.2), glowZ - playerPos.z);
+      const nearFade = THREE.MathUtils.smoothstep(glowDist, 3.2, 11.5);
+      const glowMat = this.passingCarHlGlow.material as THREE.SpriteMaterial;
+      glowMat.opacity = 0.36 * nearFade;
+      this.passingCarHlGlow.visible = nearFade > 0.02;
+    }
   }
 
   // ==================== 主更新循环 ====================
@@ -1190,12 +2375,12 @@ export class LivingWorld {
       r.neckPitch = THREE.MathUtils.lerp(r.neckPitch, targetPitch, Math.min(1, dt * 2.8));
       r.neckYaw = THREE.MathUtils.lerp(r.neckYaw, targetYaw, Math.min(1, dt * 2.4));
 
-      // 颈部枢轴在驯鹿局部空间 (0, 1.06, 0.46)
+      // 颈部枢轴在驯鹿肩胸交界 (0, 1.1, 0.38)（低头啃雪与抬头张望皆与肩隆自然衔接无断折）
       const sinB = Math.sin(r.baseYaw);
       const cosB = Math.cos(r.baseYaw);
-      const pivotX = r.x + sinB * 0.46 * r.scale;
-      const pivotY = r.y - 0.02 + 1.06 * r.scale;
-      const pivotZ = r.z + cosB * 0.46 * r.scale;
+      const pivotX = r.x + sinB * 0.38 * r.scale;
+      const pivotY = r.y - 0.02 + 1.1 * r.scale;
+      const pivotZ = r.z + cosB * 0.38 * r.scale;
 
       this.tmpEuler.set(r.neckPitch, r.neckYaw, Math.sin(elapsed * 1.1 + r.phase) * 0.035, 'YXZ');
       this.tmpQuatB.setFromEuler(this.tmpEuler);
@@ -1207,8 +2392,8 @@ export class LivingWorld {
       this.tmpObj.updateMatrix();
       this.reindeerHeadMesh.setMatrixAt(i, this.tmpObj.matrix);
 
-      // 鹿角严格锚定在颅顶角基 (0, 0.54, 0.27)，个体角幅缩放时零悬浮、零穿颈
-      this.tmpVecB.set(0, 0.54, 0.27).multiplyScalar(r.scale).applyQuaternion(headQuat);
+      // 鹿角严格锚定在颅顶角基 (0, 0.555, 0.275)，个体角幅缩放时零悬浮、零穿颈
+      this.tmpVecB.set(0, 0.555, 0.275).multiplyScalar(r.scale).applyQuaternion(headQuat);
       this.tmpObj.position.set(pivotX + this.tmpVecB.x, pivotY + this.tmpVecB.y, pivotZ + this.tmpVecB.z);
       this.tmpObj.quaternion.copy(headQuat);
       this.tmpObj.scale.setScalar(r.scale * r.antlerScale);
@@ -1216,7 +2401,7 @@ export class LivingWorld {
       this.reindeerAntlerMesh.setMatrixAt(i, this.tmpObj.matrix);
 
       // 更新鼻尖世界坐标用于发射寒夜呼气白雾
-      this.tmpVecB.set(0, 0.365, 0.65).multiplyScalar(r.scale).applyQuaternion(headQuat);
+      this.tmpVecB.set(0, 0.384, 0.63).multiplyScalar(r.scale).applyQuaternion(headQuat);
       r.noseWorld.set(pivotX + this.tmpVecB.x, pivotY + this.tmpVecB.y, pivotZ + this.tmpVecB.z);
     }
 

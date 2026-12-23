@@ -12,7 +12,6 @@ import type {
   HudSnapshot,
   InputState,
   LandmarkState,
-  PhotoFilter,
   PlayMode,
   QualityMode,
   QuestChecklistItem,
@@ -138,68 +137,115 @@ function nextPaintFrame(): Promise<void> {
  * - 保留椅子、树桩、岩石、建筑墙角、车内中控台与方向盘的扎实接触环境光遮蔽
  */
 class FilteredGTAOPass extends GTAOPass {
-  private visibilityBackup = new Map<THREE.Object3D, boolean>();
+  private hiddenObjects: THREE.Object3D[] = [];
+  private readonly tmpCamPos = new THREE.Vector3();
+  private readonly tmpSphere = new THREE.Sphere();
 
-  override overrideVisibility(): void {
-    const cache = this.visibilityBackup;
-    cache.clear();
-    this.scene.traverse((obj) => {
-      cache.set(obj, obj.visible);
-      if (!obj.visible) return;
-      if (
-        (obj as THREE.Points).isPoints ||
-        (obj as THREE.Line).isLine ||
-        (obj as THREE.Sprite).isSprite ||
-        obj.userData?.skipGTAO === true ||
-        obj.type === 'Reflector' ||
-        'getRenderTarget' in obj
-      ) {
-        obj.visible = false;
-        return;
-      }
-      if (obj instanceof THREE.Mesh) {
-        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-        if (mats.length > 0) {
-          let skipAll = true;
-          for (let i = 0; i < mats.length; i++) {
-            const m = mats[i];
-            if (!m) continue;
-            const isOverlayOrCutout =
-              m.transparent ||
-              m.depthWrite === false ||
-              m.blending === THREE.AdditiveBlending ||
-              m.alphaTest > 0;
-            if (!isOverlayOrCutout) {
-              skipAll = false;
-              break;
-            }
+  override renderOverride(
+    renderer: THREE.WebGLRenderer,
+    overrideMaterial: THREE.MeshNormalMaterial,
+    renderTarget: THREE.WebGLRenderTarget | null,
+    clearColor?: THREE.ColorRepresentation,
+    clearAlpha?: number,
+  ): void {
+    // GTAO 法线/深度 Pass 仅用于屏幕空间遮蔽，严禁触发第二轮完整方向光/聚光灯阴影贴图重绘（零着色器重编！）
+    const prevAutoUpdate = renderer.shadowMap.autoUpdate;
+    const prevNeedsUpdate = renderer.shadowMap.needsUpdate;
+    renderer.shadowMap.autoUpdate = false;
+    renderer.shadowMap.needsUpdate = false;
+    try {
+      super.renderOverride(renderer, overrideMaterial, renderTarget, clearColor, clearAlpha);
+    } finally {
+      renderer.shadowMap.autoUpdate = prevAutoUpdate;
+      renderer.shadowMap.needsUpdate = prevNeedsUpdate;
+    }
+  }
+
+  private visitForVisibility(obj: THREE.Object3D): void {
+    if (!obj.visible) return;
+    if (
+      (obj as THREE.Points).isPoints ||
+      (obj as THREE.Line).isLine ||
+      (obj as THREE.Sprite).isSprite ||
+      obj.userData?.skipGTAO === true ||
+      obj.type === 'Reflector' ||
+      'getRenderTarget' in obj
+    ) {
+      obj.visible = false;
+      this.hiddenObjects.push(obj);
+      return;
+    }
+    if (obj instanceof THREE.Mesh) {
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      if (mats.length > 0) {
+        let skipAll = true;
+        for (let i = 0; i < mats.length; i++) {
+          const m = mats[i];
+          if (!m) continue;
+          const isOverlayOrCutout =
+            m.transparent ||
+            m.depthWrite === false ||
+            m.blending === THREE.AdditiveBlending ||
+            m.alphaTest > 0;
+          if (!isOverlayOrCutout) {
+            skipAll = false;
+            break;
           }
-          if (skipAll) {
-            obj.visible = false;
+        }
+        if (skipAll) {
+          obj.visible = false;
+          this.hiddenObjects.push(obj);
+          return;
+        }
+      }
+
+      // 超过 45m 的远景叶子网格在 0.48m 半径的屏幕空间 GTAO 中不可见，跳过其法线/深度重绘以降低桌面端顶点与 Draw Call 开销
+      if (
+        obj.children.length === 0 &&
+        !(obj as THREE.InstancedMesh).isInstancedMesh &&
+        !(obj as THREE.SkinnedMesh).isSkinnedMesh
+      ) {
+        const geo = obj.geometry;
+        if (geo) {
+          if (geo.boundingSphere === null) {
+            geo.computeBoundingSphere();
+          }
+          if (geo.boundingSphere) {
+            this.tmpSphere.copy(geo.boundingSphere).applyMatrix4(obj.matrixWorld);
+            const surfaceDist =
+              this.tmpCamPos.distanceTo(this.tmpSphere.center) - this.tmpSphere.radius;
+            if (surfaceDist > 45) {
+              obj.visible = false;
+              this.hiddenObjects.push(obj);
+              return;
+            }
           }
         }
       }
-    });
+    }
+
+    const children = obj.children;
+    for (let i = 0; i < children.length; i++) {
+      this.visitForVisibility(children[i]);
+    }
+  }
+
+  override overrideVisibility(): void {
+    this.hiddenObjects.length = 0;
+    this.camera.getWorldPosition(this.tmpCamPos);
+    const children = this.scene.children;
+    for (let i = 0; i < children.length; i++) {
+      this.visitForVisibility(children[i]);
+    }
   }
 
   override restoreVisibility(): void {
-    const cache = this.visibilityBackup;
-    this.scene.traverse((obj) => {
-      const prev = cache.get(obj);
-      if (prev !== undefined) {
-        obj.visible = prev;
-      }
-    });
-    cache.clear();
+    for (let i = 0; i < this.hiddenObjects.length; i++) {
+      this.hiddenObjects[i].visible = true;
+    }
+    this.hiddenObjects.length = 0;
   }
 }
-
-const PHOTO_FILTER_INDEX: Record<PhotoFilter, number> = {
-  none: 0,
-  warm_film: 1,
-  nordic_cold: 2,
-  vintage_gold: 3,
-};
 
 export class ChristmasNightEngine {
   scene: THREE.Scene;
@@ -222,6 +268,7 @@ export class ChristmasNightEngine {
   private bloomPass: UnrealBloomPass | null = null;
   private gradePass: ShaderPass | null = null;
   private composerMsaaSamples = 0;
+  private postProcessingInitialized = false;
   private composerIsMobileProfile = false;
   private lastUsedComposer = false;
   private deferredAssetsLoaded = false;
@@ -280,8 +327,6 @@ export class ChristmasNightEngine {
   mode: PlayMode = 'drive';
   cockpitView = true;
   quality: QualityMode = 'cinematic';
-  photoMode = false;
-  photoFilter: PhotoFilter = 'none';
   landmarks: LandmarkState[] = [];
   private pinnedTargetId: string | null = null;
   private pinnedTargetWasDone = false;
@@ -291,10 +336,6 @@ export class ChristmasNightEngine {
   }
 
   private shareBlessing: ShareBlessing | null = null;
-  private photoOrbitYaw = 0;
-  private photoOrbitPitch = 0.22;
-  private photoOrbitDist = 5.5;
-  private photoPivot = new THREE.Vector3();
   private campfireOrbitAngle = 0.6;
   private campfireCamTarget = new THREE.Vector3();
   private savedWalkYawBeforeCampfire = 0;
@@ -399,7 +440,7 @@ export class ChristmasNightEngine {
       preserveDrawingBuffer: false,
     });
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.02;
+    this.renderer.toneMappingExposure = this.isMobile ? 1.08 : 1.02;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -444,8 +485,8 @@ export class ChristmasNightEngine {
     const moonShadowSize = this.isMobile ? 768 : 1024;
     this.moonLight.shadow.mapSize.set(moonShadowSize, moonShadowSize);
     this.moonLight.shadow.camera.near = 8;
-    this.moonLight.shadow.camera.far = 185;
-    const d = this.isMobile ? 48 : 58;
+    this.moonLight.shadow.camera.far = 165;
+    const d = 46;
     this.moonLight.shadow.camera.left = -d;
     this.moonLight.shadow.camera.right = d;
     this.moonLight.shadow.camera.top = d;
@@ -672,11 +713,9 @@ export class ChristmasNightEngine {
       }),
       getPerfStats: () => this.getPerfStats(),
       getPointLightCount: () => this.scenePointLightCount,
+      getQuality: () => this.getQuality(),
+      setQuality: (q: QualityMode) => this.setQuality(q),
       triggerMidnight: () => this.triggerMidnightNow(),
-      enterPhotoMode: () => this.enterPhotoMode(),
-      enterPhotoModeAtGingerbread: () => this.enterPhotoModeAtGingerbread(),
-      exitPhotoMode: () => this.exitPhotoMode(),
-      setPhotoFilter: (f: PhotoFilter) => this.setPhotoFilter(f),
       performInteract: () => this.performActiveInteraction(),
       buildSnowman: () => this.buildSnowmanNow(),
       makeSnowAngel: () => this.makeSnowAngelNow(),
@@ -685,7 +724,6 @@ export class ChristmasNightEngine {
       openSurpriseGift: () => this.activities.openSurpriseGiftNow(),
       triggerOpenSurpriseGift: () => this.triggerOpenSurpriseGift(),
       isDeferredLoaded: () => this.deferredAssetsLoaded,
-      renderSyncForCapture: () => this.renderSyncForCapture(),
     };
 
     return this.initDurationMs;
@@ -707,9 +745,9 @@ export class ChristmasNightEngine {
 
   private computeMaxDpr(q: QualityMode, width: number): number {
     if (this.isMobileProfile(width)) {
-      return q === 'cinematic' ? 1.25 : 1.0;
+      return q === 'cinematic' ? 1.05 : 1.0;
     }
-    return q === 'cinematic' ? 1.65 : 1.15;
+    return q === 'cinematic' ? 1.12 : 1.1;
   }
 
   private getBaseDpr(width = window.innerWidth): number {
@@ -742,15 +780,26 @@ export class ChristmasNightEngine {
     const h = window.innerHeight;
     const isWebGL2 = this.renderer.capabilities.isWebGL2;
     const mobileProfile = this.isMobileProfile(w);
+    this.postProcessingInitialized = true;
     this.composerIsMobileProfile = mobileProfile;
-    const targetSamples = mobileProfile ? 2 : 4;
+
+    // 移动端永久直出硬件 MSAA：严禁分配 EffectComposer / HalfFloatType 离屏缓冲 / GTAO / Bloom，节省显存与初始化耗时
+    if (mobileProfile) {
+      this.composer = null;
+      this.gtaoPass = null;
+      this.bloomPass = null;
+      this.gradePass = null;
+      this.composerMsaaSamples = 0;
+      return;
+    }
+
+    // 桌面端电影画质保留轻量 2x MSAA + FilteredGTAOPass + UnrealBloomPass + OutputPass + CinematicGradeShader
+    const targetSamples = 2;
     const samples = isWebGL2
       ? Math.min(targetSamples, this.renderer.capabilities.maxSamples || targetSamples)
       : 0;
     this.composerMsaaSamples = samples;
 
-    // 移动端仅在拍照滤镜启用时走轻量 3-Pass 管线（RenderPass -> OutputPass -> CinematicGradeShader，严禁分配 GTAO 与 11-Pass Bloom！）
-    // 桌面端电影画质保留完整 FilteredGTAOPass + UnrealBloomPass + OutputPass + CinematicGradeShader
     const rt = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
       samples,
@@ -760,86 +809,82 @@ export class ChristmasNightEngine {
     composer.addPass(new RenderPass(this.scene, this.camera));
 
     let gtao: FilteredGTAOPass | null = null;
-    let bloom: UnrealBloomPass | null = null;
+    if (isWebGL2) {
+      const gtaoW = Math.max(1, Math.min(448, Math.floor(w * 0.35)));
+      const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
+      gtao = new FilteredGTAOPass(this.scene, this.camera, gtaoW, gtaoH);
+      gtao.output = GTAOPass.OUTPUT.Default;
+      gtao.blendIntensity = 0.68;
+      gtao.updateGtaoMaterial({
+        radius: 0.48,
+        distanceExponent: 1.8,
+        thickness: 0.85,
+        samples: 4,
+        scale: 1.0,
+      });
+      gtao.updatePdMaterial({
+        lumaPhi: 10,
+        depthPhi: 2,
+        normalPhi: 3,
+        radius: 6,
+        radiusExponent: 1.8,
+        rings: 1,
+        samples: 4,
+      });
 
-    if (!mobileProfile) {
-      if (isWebGL2) {
-        const gtaoW = Math.max(1, Math.min(832, Math.floor(w * 0.65)));
-        const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
-        gtao = new FilteredGTAOPass(this.scene, this.camera, gtaoW, gtaoH);
-        gtao.output = GTAOPass.OUTPUT.Default;
-        gtao.blendIntensity = 0.68;
-        gtao.updateGtaoMaterial({
-          radius: 0.48,
-          distanceExponent: 1.8,
-          thickness: 0.85,
-          samples: 8,
-          scale: 1.0,
-        });
-        gtao.updatePdMaterial({
-          lumaPhi: 10,
-          depthPhi: 2,
-          normalPhi: 3,
-          radius: 6,
-          radiusExponent: 1.8,
-          rings: 2,
-          samples: 8,
-        });
-
-        // 防御性 NaN/定义域钳制：杜绝远距离零向量、0 底数 pow 或 acos 越界在 HalfFloatType + Bloom 中扩散成黑块
-        gtao.gtaoMaterial.fragmentShader = gtao.gtaoMaterial.fragmentShader
-          .replaceAll(
-            'if (abs(viewDelta.z) < thickness) {',
-            'if (abs(viewDelta.z) < thickness && dot(viewDelta, viewDelta) > 1e-7) {',
-          )
-          .replace(
-            'vec2 sinHorizons = sqrt(1. - cosHorizons * cosHorizons);',
-            'cosHorizons = clamp(cosHorizons, -0.9999, 0.9999);\nvec2 sinHorizons = sqrt(max(vec2(0.0), 1. - cosHorizons * cosHorizons));',
-          )
-          .replace(
-            'ao = pow(ao, scale);',
-            'ao = (ao >= 0.0 && ao <= 1.0) ? pow(max(ao, 1e-4), scale) : 1.0;',
-          );
-        gtao.gtaoMaterial.needsUpdate = true;
-
-        gtao.blendMaterial.fragmentShader = gtao.blendMaterial.fragmentShader.replace(
-          'gl_FragColor = vec4(mix(vec3(1.), texel.rgb, intensity), texel.a);',
-          `vec3 aoRgb = vec3(
-            (texel.r >= 0.0 && texel.r <= 1.0) ? texel.r : 1.0,
-            (texel.g >= 0.0 && texel.g <= 1.0) ? texel.g : 1.0,
-            (texel.b >= 0.0 && texel.b <= 1.0) ? texel.b : 1.0
-          );
-          gl_FragColor = vec4(mix(vec3(1.0), aoRgb, intensity), 1.0);`,
+      // 防御性 NaN/定义域钳制：杜绝远距离零向量、0 底数 pow 或 acos 越界在 HalfFloatType + Bloom 中扩散成黑块
+      gtao.gtaoMaterial.fragmentShader = gtao.gtaoMaterial.fragmentShader
+        .replaceAll(
+          'if (abs(viewDelta.z) < thickness) {',
+          'if (abs(viewDelta.z) < thickness && dot(viewDelta, viewDelta) > 1e-7) {',
+        )
+        .replace(
+          'vec2 sinHorizons = sqrt(1. - cosHorizons * cosHorizons);',
+          'cosHorizons = clamp(cosHorizons, -0.9999, 0.9999);\nvec2 sinHorizons = sqrt(max(vec2(0.0), 1. - cosHorizons * cosHorizons));',
+        )
+        .replace(
+          'ao = pow(ao, scale);',
+          'ao = (ao >= 0.0 && ao <= 1.0) ? pow(max(ao, 1e-4), scale) : 1.0;',
         );
-        gtao.blendMaterial.needsUpdate = true;
+      gtao.gtaoMaterial.needsUpdate = true;
 
-        gtao.enabled = this.quality === 'cinematic';
-        composer.addPass(gtao);
-      }
-
-      // 高阈值极克制 HDR Bloom（仅桌面端电影画质启用，并在入口清洗 NaN/Inf 杜绝全屏黑屏）
-      bloom = new UnrealBloomPass(
-        new THREE.Vector2(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5))),
-        0.28, // strength
-        0.44, // radius
-        0.95, // threshold
-      );
-      bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragmentShader.replace(
-        'vec4 texel = texture2D( tDiffuse, vUv );',
-        `vec4 texel = texture2D( tDiffuse, vUv );
-        texel.rgb = vec3(
-          (texel.r >= 0.0 && texel.r <= 65000.0) ? min(texel.r, 12.0) : 0.0,
-          (texel.g >= 0.0 && texel.g <= 65000.0) ? min(texel.g, 12.0) : 0.0,
-          (texel.b >= 0.0 && texel.b <= 65000.0) ? min(texel.b, 12.0) : 0.0
+      gtao.blendMaterial.fragmentShader = gtao.blendMaterial.fragmentShader.replace(
+        'gl_FragColor = vec4(mix(vec3(1.), texel.rgb, intensity), texel.a);',
+        `vec3 aoRgb = vec3(
+          (texel.r >= 0.0 && texel.r <= 1.0) ? texel.r : 1.0,
+          (texel.g >= 0.0 && texel.g <= 1.0) ? texel.g : 1.0,
+          (texel.b >= 0.0 && texel.b <= 1.0) ? texel.b : 1.0
         );
-        texel.a = (texel.a >= 0.0 && texel.a <= 1.0) ? texel.a : 1.0;`,
+        gl_FragColor = vec4(mix(vec3(1.0), aoRgb, intensity), 1.0);`,
       );
-      bloom.materialHighPassFilter.needsUpdate = true;
-      bloom.enabled = this.quality === 'cinematic';
-      composer.addPass(bloom);
+      gtao.blendMaterial.needsUpdate = true;
+
+      gtao.enabled = this.quality === 'cinematic';
+      composer.addPass(gtao);
     }
 
-    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出（同样做 NaN/Inf 安全防护），再由电影调色 Pass 做 LDR 暗角颗粒与胶片滤镜
+    // 高阈值极克制 HDR Bloom（仅桌面端电影画质启用，30% 分辨率并在入口清洗 NaN/Inf 杜绝全屏黑屏）
+    const bloom = new UnrealBloomPass(
+      new THREE.Vector2(Math.max(1, Math.floor(w * 0.3)), Math.max(1, Math.floor(h * 0.3))),
+      0.28, // strength
+      0.44, // radius
+      0.95, // threshold
+    );
+    bloom.materialHighPassFilter.fragmentShader = bloom.materialHighPassFilter.fragmentShader.replace(
+      'vec4 texel = texture2D( tDiffuse, vUv );',
+      `vec4 texel = texture2D( tDiffuse, vUv );
+      texel.rgb = vec3(
+        (texel.r >= 0.0 && texel.r <= 65000.0) ? min(texel.r, 12.0) : 0.0,
+        (texel.g >= 0.0 && texel.g <= 65000.0) ? min(texel.g, 12.0) : 0.0,
+        (texel.b >= 0.0 && texel.b <= 65000.0) ? min(texel.b, 12.0) : 0.0
+      );
+      texel.a = (texel.a >= 0.0 && texel.a <= 1.0) ? texel.a : 1.0;`,
+    );
+    bloom.materialHighPassFilter.needsUpdate = true;
+    bloom.enabled = this.quality === 'cinematic';
+    composer.addPass(bloom);
+
+    // 先由 OutputPass 完成 ACESFilmic 色调映射 + sRGB 输出（同样做 NaN/Inf 安全防护），再由电影调色 Pass 做 LDR 柔和对比与暗角
     const outputPass = new OutputPass();
     outputPass.material.fragmentShader = outputPass.material.fragmentShader.replace(
       'gl_FragColor = texture2D( tDiffuse, vUv );',
@@ -854,14 +899,17 @@ export class ChristmasNightEngine {
     );
     outputPass.material.needsUpdate = true;
     composer.addPass(outputPass);
+
     const grade = new ShaderPass(CinematicGradeShader);
+    if (grade.uniforms.uFilterMode) {
+      grade.uniforms.uFilterMode.value = 0;
+    }
     composer.addPass(grade);
 
     this.composer = composer;
     this.gtaoPass = gtao;
     this.bloomPass = bloom;
     this.gradePass = grade;
-    this.applyPhotoFilterUniform();
   }
 
   private refreshPerfStats(): void {
@@ -936,7 +984,7 @@ export class ChristmasNightEngine {
       this.adaptiveHighFpsStreakSec += windowSec;
       if (this.adaptiveHighFpsStreakSec >= 5.0) {
         this.adaptiveHighFpsStreakSec = 0;
-        const stepUp = currentDpr < 0.99 ? 1.0 : 1.25;
+        const stepUp = currentDpr < 0.99 ? 1.0 : 1.05;
         const nextDpr = Math.min(baseDpr, stepUp);
         if (Math.abs(nextDpr - currentDpr) > 0.01) {
           this.mobileAdaptiveDprCap = nextDpr >= baseDpr - 0.01 ? null : nextDpr;
@@ -1049,18 +1097,33 @@ export class ChristmasNightEngine {
     const w = window.innerWidth;
     const h = window.innerHeight;
     const portrait = h > w;
-    const baseFov = portrait ? 76 : 62;
-    if (this.photoMode) {
-      const t = THREE.MathUtils.clamp((this.photoOrbitDist - 1.4) / (16.0 - 1.4), 0, 1);
-      this.camera.fov = THREE.MathUtils.lerp(baseFov - 16, baseFov - 2, t);
-    } else {
-      this.camera.fov = baseFov;
-    }
+    this.camera.fov = portrait ? 76 : 62;
     this.camera.updateProjectionMatrix();
+  }
+
+  private syncQualityLighting(mobileProfile: boolean): void {
+    const isCinematic = this.quality === 'cinematic';
+    if (mobileProfile) {
+      // 移动端电影画质在零额外渲染开销下温和抬升曝光与环境反射通透度，配合 CSS 胶片暗角增强雪夜质感
+      this.renderer.toneMappingExposure = isCinematic ? 1.15 : 1.08;
+      this.scene.environmentIntensity = isCinematic ? 1.08 : 0.95;
+    } else {
+      this.renderer.toneMappingExposure = 1.02;
+      this.scene.environmentIntensity = isCinematic ? 1.02 : 0.95;
+    }
+  }
+
+  getQuality(): QualityMode {
+    return this.quality;
+  }
+
+  setQuality(q: QualityMode): void {
+    this.applyQuality(q);
   }
 
   applyQuality(q: QualityMode): void {
     this.quality = q;
+    this.latestPerfStats.quality = q;
     this.mobileAdaptiveDprCap = null;
     this.adaptiveAccumSec = 0;
     this.adaptiveFrameCount = 0;
@@ -1070,6 +1133,7 @@ export class ChristmasNightEngine {
     const mobileProfile = this.isMobileProfile(window.innerWidth);
     const dpr = this.getBaseDpr(window.innerWidth);
     this.renderer.setPixelRatio(dpr);
+    this.syncQualityLighting(mobileProfile);
 
     // 严禁在运行期切换 shadowMap.enabled / moonLight.castShadow / car mainSpotLight.castShadow，杜绝着色器重编译卡顿
     if (this.town) {
@@ -1083,6 +1147,9 @@ export class ChristmasNightEngine {
       this.bloomPass.enabled = isCinematic && !mobileProfile;
     }
     this.resize();
+    if (this.ready) {
+      this.emitHud();
+    }
   }
 
   private handleResize = (): void => {
@@ -1117,8 +1184,9 @@ export class ChristmasNightEngine {
 
     this.camera.aspect = w / Math.max(1, h);
     this.updateCameraProjectionFov();
+    this.syncQualityLighting(mobileProfile);
 
-    if (this.composer && mobileProfile !== this.composerIsMobileProfile) {
+    if (this.postProcessingInitialized && mobileProfile !== this.composerIsMobileProfile) {
       this.disposePostProcessing();
       this.setupPostProcessing();
     }
@@ -1133,13 +1201,16 @@ export class ChristmasNightEngine {
     if (this.gtaoPass) {
       this.gtaoPass.enabled =
         this.quality === 'cinematic' && !mobileProfile && this.renderer.capabilities.isWebGL2;
-      const gtaoW = Math.max(1, Math.min(832, Math.floor(w * 0.65)));
+      const gtaoW = Math.max(1, Math.min(448, Math.floor(w * 0.35)));
       const gtaoH = Math.max(1, Math.floor(h * (gtaoW / Math.max(1, w))));
       this.gtaoPass.setSize(gtaoW, gtaoH);
     }
     if (this.bloomPass) {
       this.bloomPass.enabled = this.quality === 'cinematic' && !mobileProfile;
-      this.bloomPass.setSize(Math.max(1, Math.floor(w * 0.5)), Math.max(1, Math.floor(h * 0.5)));
+      this.bloomPass.setSize(
+        Math.max(1, Math.floor(w * 0.3)),
+        Math.max(1, Math.floor(h * 0.3)),
+      );
     }
 
     // 限制 2D 挡风玻璃覆层最大分辨率（移动端 <= 480，桌面端 <= 640），并保持宽高比
@@ -1155,133 +1226,12 @@ export class ChristmasNightEngine {
     }
   }
 
-  private applyPhotoFilterUniform(): void {
-    if (this.gradePass?.uniforms?.uFilterMode) {
-      this.gradePass.uniforms.uFilterMode.value = PHOTO_FILTER_INDEX[this.photoFilter] ?? 0;
-    }
-  }
-
-  enterPhotoMode(): void {
-    if (!this.ready || !this.started || this.photoMode) return;
-    this.photoMode = true;
-    this.lookTouchActive = false;
-
-    if (this.mode === 'drive') {
-      // 隐藏内座舱覆层并展示完整车体外观，自由相机围绕车辆取景
-      this.car.setCockpitVisible(false, false);
-      this.clearWindshieldCanvas();
-      this.photoPivot.set(this.car.position.x, this.car.position.y + 1.05, this.car.position.z);
-      this.photoOrbitYaw = -this.car.heading + 0.48;
-      this.photoOrbitPitch = 0.22;
-      this.photoOrbitDist = 5.5;
-    } else if (this.activities?.getState().sittingCampfire) {
-      const cy = getTerrainHeight(CAMPFIRE_POS.x, CAMPFIRE_POS.z);
-      this.photoPivot.set(CAMPFIRE_POS.x, cy + 1.0, CAMPFIRE_POS.z);
-      this.photoOrbitYaw = this.campfireOrbitAngle;
-      this.photoOrbitPitch = 0.22;
-      this.photoOrbitDist = 5.5;
-    } else {
-      this.photoPivot.set(this.walkerPos.x, this.walkerPos.y + 1.25, this.walkerPos.z);
-      this.photoOrbitYaw = this.walkerYaw + 0.32;
-      this.photoOrbitPitch = 0.2;
-      this.photoOrbitDist = 5.5;
-    }
-
-    this.applyPhotoFilterUniform();
-    this.updateCameraProjectionFov();
-    this.updatePhotoCamera();
-    this.updateGiftOverlayProjection();
-    this.sound.playClick();
-    this.emitHud();
-  }
-
-  /**
-   * 聚焦圣诞广场礼盒处的 Jellycat 姜饼人玩偶进入实景合影模式
-   */
-  enterPhotoModeAtGingerbread(): void {
-    if (!this.ready || !this.started) return;
-    this.photoMode = true;
-    this.lookTouchActive = false;
-
-    if (this.mode === 'drive') {
-      this.car.setCockpitVisible(false, false);
-      this.clearWindshieldCanvas();
-    }
-
-    const gy = getTerrainHeight(SURPRISE_GIFT_POS.x, SURPRISE_GIFT_POS.z);
-    // 礼盒底座高 gy+0.14，开盒后姜饼人站立于局部 y=0.71（身高 0.72m -> 脚 gy+0.85，头顶 gy+1.57），居中对准红蝴蝶结与笑脸
-    this.photoPivot.set(SURPRISE_GIFT_POS.x, gy + 1.15, SURPRISE_GIFT_POS.z);
-    // 礼盒朝向 rotY=0.25，正面微俯视角将姜饼人与敞开的丝绒礼盒完整收入画面
-    this.photoOrbitYaw = 0.25;
-    this.photoOrbitPitch = 0.1;
-    this.photoOrbitDist = 1.68;
-
-    this.applyPhotoFilterUniform();
-    this.updateCameraProjectionFov();
-    this.updatePhotoCamera();
-    this.updateGiftOverlayProjection();
-    this.sound.playClick();
-    this.emitHud();
-  }
-
-  exitPhotoMode(): void {
-    if (!this.photoMode) return;
-    this.photoMode = false;
-    this.photoFilter = 'none';
-    this.applyPhotoFilterUniform();
-    this.updateCameraProjectionFov();
-
-    if (this.mode === 'drive') {
-      this.car.setCockpitVisible(this.cockpitView, true);
-      this.updateDriveCamera(0);
-    } else {
-      this.car.setCockpitVisible(false, false);
-      if (this.activities?.getState().sittingCampfire) {
-        this.updateCampfireCamera(0);
-      } else {
-        this.updateWalkCamera(0);
-      }
-    }
-    this.updateGiftOverlayProjection();
-    this.emitHud();
-  }
-
-  setPhotoFilter(filter: PhotoFilter): void {
-    this.photoFilter = filter;
-    this.applyPhotoFilterUniform();
-    this.sound.playClick();
-    this.emitHud();
-  }
-
-  adjustPhotoOrbit(dx: number, dy: number): void {
-    if (!this.photoMode) return;
-    const sens = 0.0052;
-    this.photoOrbitYaw -= dx * sens;
-    this.photoOrbitPitch = THREE.MathUtils.clamp(this.photoOrbitPitch + dy * sens * 0.85, -0.14, 1.15);
-  }
-
-  adjustPhotoZoom(delta: number): void {
-    if (!this.photoMode) return;
-    const step =
-      Math.abs(delta) > 10 ? Math.sign(delta) * Math.min(2.2, Math.abs(delta) * 0.012) : delta;
-    this.photoOrbitDist = THREE.MathUtils.clamp(this.photoOrbitDist + step, 1.4, 16.0);
-    this.updateCameraProjectionFov();
-  }
-
-  playPhotoShutter(): void {
-    this.sound.playShutterClick();
-  }
-
   beginLookDrag(): void {
     this.lookTouchActive = true;
     this.lookIdleTimer = 0;
   }
 
   applyLookDelta(dx: number, dy: number): void {
-    if (this.photoMode) {
-      this.adjustPhotoOrbit(dx, dy);
-      return;
-    }
     const sens = 0.0042;
     if (this.mode === 'drive') {
       this.lookYawOffset = THREE.MathUtils.clamp(this.lookYawOffset - dx * sens, -1.25, 1.25);
@@ -1300,7 +1250,6 @@ export class ChristmasNightEngine {
 
   exitCar(): void {
     if (this.mode === 'walk') return;
-    if (this.photoMode) this.exitPhotoMode();
     this.mode = 'walk';
     this.sound.playCarDoor();
 
@@ -1323,7 +1272,6 @@ export class ChristmasNightEngine {
 
   enterCar(): void {
     if (this.mode === 'drive') return;
-    if (this.photoMode) this.exitPhotoMode();
     if (this.activities?.getState().sittingCampfire) {
       this.activities.exitCampfireSit();
     }
@@ -1340,7 +1288,7 @@ export class ChristmasNightEngine {
 
   toggleCockpitView(): boolean {
     this.cockpitView = !this.cockpitView;
-    if (this.mode === 'drive' && !this.photoMode) {
+    if (this.mode === 'drive') {
       this.car.setCockpitVisible(this.cockpitView, true);
     }
     this.sound.playClick();
@@ -1402,7 +1350,6 @@ export class ChristmasNightEngine {
   }
 
   resetCarToSquare(): void {
-    if (this.photoMode) this.exitPhotoMode();
     if (this.activities?.getState().sittingCampfire) {
       this.activities.exitCampfireSit();
     }
@@ -1494,7 +1441,6 @@ export class ChristmasNightEngine {
    */
   teleportToPoint(x: number, z: number, label: string): void {
     if (!this.ready) return;
-    if (this.photoMode) this.exitPhotoMode();
     if (this.activities?.getState().sittingCampfire) {
       this.activities.exitCampfireSit();
     }
@@ -1659,7 +1605,6 @@ export class ChristmasNightEngine {
   fastTravelToLandmark(id: string): void {
     const lm = this.landmarks.find((l) => l.id === id);
     if (!lm) return;
-    if (this.photoMode) this.exitPhotoMode();
     if (this.activities?.getState().sittingCampfire) {
       this.activities.exitCampfireSit();
     }
@@ -1727,7 +1672,7 @@ export class ChristmasNightEngine {
   }
 
   performActiveInteraction(): void {
-    if (!this.ready || !this.started || this.photoMode) return;
+    if (!this.ready || !this.started) return;
     const prompt = this.getCurrentActivePrompt();
     if (!prompt) {
       this.interactWithNearbyLandmark();
@@ -1743,7 +1688,7 @@ export class ChristmasNightEngine {
   }
 
   buildSnowmanNow(): void {
-    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (!this.ready || !this.started || !this.activities) return;
     if (this.mode !== 'walk') {
       this.callbacks.onToast('🚶 请先下车到积雪地上再堆雪人');
       return;
@@ -1753,7 +1698,7 @@ export class ChristmasNightEngine {
   }
 
   makeSnowAngelNow(): void {
-    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (!this.ready || !this.started || !this.activities) return;
     if (this.mode !== 'walk') {
       this.callbacks.onToast('🚶 请先下车到积雪地上再做雪天使');
       return;
@@ -1763,7 +1708,7 @@ export class ChristmasNightEngine {
   }
 
   throwSnowballNow(): void {
-    if (!this.ready || !this.started || this.photoMode || !this.activities) return;
+    if (!this.ready || !this.started || !this.activities) return;
     if (this.mode !== 'walk') {
       this.callbacks.onToast('🚶 下车步行时才可以丢雪球哦');
       return;
@@ -1918,7 +1863,7 @@ export class ChristmasNightEngine {
 
   private updateGiftOverlayProjection(): void {
     const unboxed = !this.activities || this.activities.getState().gingerbreadUnboxed;
-    if (!this.started || this.photoMode || unboxed) {
+    if (!this.started || unboxed) {
       this.giftOverlayScratch.visible = false;
       this.latestGiftOverlay = null;
       if (this.lastSentGiftOverlayVisible) {
@@ -2057,7 +2002,7 @@ export class ChristmasNightEngine {
       gingerbreadUnboxed: false,
       midnightWaveProgress: 0,
     };
-    const activePrompt = this.photoMode ? null : this.getCurrentActivePrompt();
+    const activePrompt = this.getCurrentActivePrompt();
     const quests = this.activities ? this.activities.getQuestChecklist(this.landmarks) : [];
     this.syncPinnedTargetCompletion(quests);
     const activeGuide = this.activities
@@ -2081,6 +2026,7 @@ export class ChristmasNightEngine {
       headlight: this.car.headlightMode,
       wiperOn: this.car.wiperOn,
       cockpitView: this.cockpitView,
+      quality: this.quality,
       weather: this.atmosphere.weather,
       radioChannel: this.sound.radioChannel,
       nearbyLandmark: nearby,
@@ -2097,8 +2043,6 @@ export class ChristmasNightEngine {
       giftsTotal: actState.giftsTotal,
       treeLit: actState.treeLit,
       sittingCampfire: actState.sittingCampfire,
-      photoMode: this.photoMode,
-      photoFilter: this.photoFilter,
       snowmenCount: actState.snowmenCount,
       gingerbreadUnboxed: actState.gingerbreadUnboxed,
       activePrompt,
@@ -2118,8 +2062,6 @@ export class ChristmasNightEngine {
     if (!this.lightPool) return;
     if (!this.started) {
       this.tmpLightFocus.set(SQUARE_POS.x, 2.0, SQUARE_POS.z);
-    } else if (this.photoMode) {
-      this.tmpLightFocus.copy(this.photoPivot);
     } else {
       this.tmpLightFocus.copy(this.getCurrentPlayerPos());
     }
@@ -2142,30 +2084,17 @@ export class ChristmasNightEngine {
 
   private syncNearCameraOverdraw(): void {
     if (!this.car || !this.activities) return;
-    const isInsideCar = this.started && this.mode === 'drive' && !this.photoMode;
+    const isInsideCar = this.started && this.mode === 'drive';
     this.car.updateHeadlightNearCameraFade(this.camera.position, isInsideCar);
     this.activities.updateCameraProximity(this.camera.position);
-  }
-
-  /**
-   * 关闭 preserveDrawingBuffer 后，在截屏/冲印明信片前同步渲染 1 帧，
-   * 保证紧随其后的同步 ctx.drawImage(sceneCanvas, ...) 捕获到完整实景画面
-   */
-  renderSyncForCapture(): void {
-    if (!this.ready) return;
-    this.syncNearCameraOverdraw();
-    this.renderCurrentFrame();
   }
 
   private renderCurrentFrame(): void {
     this.renderer.info.reset();
     const mobileProfile = this.isMobileProfile();
-    // 移动端游玩期永久直出硬件 MSAA（零 11-Pass Bloom），仅拍照滤镜走轻量 3-Pass Composer
+    // 移动端永久直出硬件 MSAA（零 EffectComposer / 零 GTAO / 零 Bloom），桌面端仅电影画质启用轻量后处理
     const useComposer =
-      this.composer !== null &&
-      (mobileProfile
-        ? this.photoMode && this.photoFilter !== 'none'
-        : this.quality === 'cinematic' || (this.photoMode && this.photoFilter !== 'none'));
+      !mobileProfile && this.composer !== null && this.quality === 'cinematic';
     this.lastUsedComposer = useComposer;
 
     if (useComposer && this.composer) {
@@ -2184,20 +2113,20 @@ export class ChristmasNightEngine {
     const radioLabel = RADIO_FULL_NAMES[this.sound.radioChannel];
     const prePlayerPos = this.getCurrentPlayerPos();
 
-    this.activities.update(dt, this.elapsed, this.started && !this.photoMode, prePlayerPos);
+    this.activities.update(dt, this.elapsed, this.started, prePlayerPos);
     const actState = this.activities.getState();
 
     this.car.update(
       dt,
       this.elapsed,
       this.input,
-      this.started && this.mode === 'drive' && !this.photoMode,
+      this.started && this.mode === 'drive',
       this.town.collisions,
       radioLabel,
       actState.clockText,
     );
 
-    if (this.started && this.mode === 'walk' && !this.photoMode) {
+    if (this.started && this.mode === 'walk') {
       if (actState.sittingCampfire) {
         if (Math.hypot(this.input.moveForward, this.input.moveRight) > 0.15) {
           this.exitCampfireSit();
@@ -2215,8 +2144,6 @@ export class ChristmasNightEngine {
       const cy = getTerrainHeight(cx, cz) + 8.0;
       this.camera.position.set(cx, cy, cz);
       this.camera.lookAt(SQUARE_POS.x, 6.2, SQUARE_POS.z - 4);
-    } else if (this.photoMode) {
-      this.updatePhotoCamera();
     } else if (this.mode === 'drive') {
       this.updateDriveCamera(dt);
     } else if (this.activities.getState().sittingCampfire) {
@@ -2236,7 +2163,7 @@ export class ChristmasNightEngine {
     }
 
     const hl = this.car.getHeadlightBeamInfo();
-    if (this.started && this.mode === 'drive' && !this.photoMode) {
+    if (this.started && this.mode === 'drive') {
       this.snowCarVelocity.set(this.car.vx, 0, this.car.vz);
     } else {
       this.snowCarVelocity.set(0, 0, 0);
@@ -2264,8 +2191,7 @@ export class ChristmasNightEngine {
       }
     }
 
-    const showWindshield =
-      this.started && this.mode === 'drive' && this.cockpitView && !this.photoMode;
+    const showWindshield = this.started && this.mode === 'drive' && this.cockpitView;
     if (showWindshield) {
       this.windshieldAccum += dt;
       if (this.windshieldAccum >= 0.05) {
@@ -2294,7 +2220,7 @@ export class ChristmasNightEngine {
     this.sound.update(
       dt,
       this.car.forwardSpeed * 3.6,
-      this.started && this.mode === 'drive' && !this.photoMode,
+      this.started && this.mode === 'drive',
       inCabin,
       distToCar,
       fireProx,
@@ -2305,7 +2231,7 @@ export class ChristmasNightEngine {
     this.syncNearCameraOverdraw();
     this.renderCurrentFrame();
 
-    if (this.started && !this.photoMode) {
+    if (this.started) {
       this.updateZoneBannerState(dt);
     }
     this.updateGiftOverlayProjection();
@@ -2318,19 +2244,6 @@ export class ChristmasNightEngine {
         this.emitHud();
       }
     }
-  }
-
-  private updatePhotoCamera(): void {
-    const cosP = Math.cos(this.photoOrbitPitch);
-    const ox = Math.sin(this.photoOrbitYaw) * cosP * this.photoOrbitDist;
-    const oy = Math.sin(this.photoOrbitPitch) * this.photoOrbitDist;
-    const oz = Math.cos(this.photoOrbitYaw) * cosP * this.photoOrbitDist;
-    const cx = this.photoPivot.x + ox;
-    const cz = this.photoPivot.z + oz;
-    const minY = getTerrainHeight(cx, cz) + 0.45;
-    const cy = Math.max(minY, this.photoPivot.y + oy);
-    this.camera.position.set(cx, cy, cz);
-    this.camera.lookAt(this.photoPivot);
   }
 
   private updateCampfireCamera(dt: number): void {
